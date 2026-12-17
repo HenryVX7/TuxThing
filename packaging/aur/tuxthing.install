@@ -1,0 +1,23 @@
+post_install() {
+  cat <<'MSG'
+==> TuxThing is installed. Finish the setup as your normal user (not root):
+      tuxthing setup
+    It enables the user service (tuxthing.service), waits for the Car Thing
+    and installs the screen loader + sleep daemon on it.
+==> The udev rule for the Car Thing was installed: replug it if it's connected.
+MSG
+}
+
+post_upgrade() {
+  cat <<'MSG'
+==> A running tuxthing.service restarts itself within ~10 s to load this version.
+    If the Car Thing parts changed, also run as your user: tuxthing setup --device-only
+MSG
+}
+
+pre_remove() {
+  cat <<'MSG'
+==> To put the Car Thing back to stock daemons before removing, run as your user:
+      tuxthing uninstall-device
+MSG
+}

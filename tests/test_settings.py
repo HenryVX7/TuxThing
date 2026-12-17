@@ -14,7 +14,7 @@ def test_defaults_match_spec():
         "knob": {"volume_step": 2, "target": "player"},
         "seek": {"step_s": 5, "idle_s": 5},
         "idle": {"auto_clock_s": 30, "dim_min": 10},
-        "device": {"sleep_after_min": 30, "wake_for_s": 30},
+        "device": {"sleep_after_min": 30, "wake_for_s": 30, "auto_repair": True},
         "mic": {"match": ""},
         "features": {"lyrics": True, "stats": True},
         "discord": {"enabled": False, "client_id": "", "demo": False},

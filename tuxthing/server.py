@@ -151,6 +151,8 @@ class Hub:
         self.mpris = mpris
         self.volume = volume
         self.device = device
+        if device is not None and hasattr(device, "on_attach"):
+            device.on_attach = self.on_device_attach
         self.mic = mic
         self.macros = macros
         self.lyrics = lyrics
@@ -210,7 +212,8 @@ class Hub:
             self.lyrics_check()
         if old["features"]["stats"] != new["features"]["stats"]:
             self.update_stats_sampler()
-        if old["device"] != new["device"]:
+        timing = ("sleep_after_min", "wake_for_s")
+        if any(old["device"].get(k) != new["device"].get(k) for k in timing):
             self.schedule_sleepd_push()
         if old.get("discord") != new.get("discord"):
             self.update_discord()
@@ -517,6 +520,62 @@ class Hub:
             except Exception as e:
                 log.warning("re-installing the sleep daemon failed: %s", e)
                 return False
+
+    # ------------------------------------------------------- auto repair (v8)
+    def on_device_attach(self, serial: str) -> None:
+        """DeviceManager callback: a Car Thing attached and its reverse rule is in place."""
+        self.spawn(self.check_device(serial))
+
+    async def check_device(self, serial: str) -> str:
+        """One read-only probe; reinstall if a set-up device is back on stock software.
+
+        Returns what happened (for tests/logs): "off", "unavailable", "unknown",
+        "ok", "not-set-up", "repaired" or "failed". Runs at most one install.
+        """
+        if not self.settings.get("device", "auto_repair"):
+            return "off"
+        mod = self.device_module
+        probe = getattr(self.device, "probe_install", None)
+        install = getattr(mod, "install_loader", None)
+        known = getattr(mod, "is_known_device", None)
+        remember = getattr(mod, "remember_device", None)
+        if None in (probe, install, known, remember):
+            return "unavailable"
+        async with self.device_lock:
+            try:
+                state = await asyncio.wait_for(probe(serial), 15)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.debug("install check on %s failed: %s", serial, type(e).__name__)
+                state = None
+            if not isinstance(state, dict) or not isinstance(state.get("loader"), bool):
+                log.debug("couldn't tell whether TuxThing is installed on %s", serial)
+                return "unknown"
+            if state["loader"]:
+                if state.get("sleepd"):   # a full install: remember it (migrates old setups)
+                    await asyncio.to_thread(remember, serial)
+                return "ok"
+            if not await asyncio.to_thread(known, serial):
+                log.info("Car Thing %s has no TuxThing loader and wasn't set up on this PC; "
+                         "run `tuxthing setup --device-only` to install it", serial)
+                return "not-set-up"
+            log.info("Car Thing %s is missing the TuxThing loader; reinstalling", serial)
+            d = self.settings.data["device"]
+            kwargs = call_kwargs(install, {"sleep_after_s": d["sleep_after_min"] * 60,
+                                           "wake_for_s": d["wake_for_s"], "serial": serial})
+            try:
+                await install(self.port, **kwargs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.warning("reinstalling TuxThing on the Car Thing failed (%s); "
+                            "will try again the next time it is plugged in", type(e).__name__)
+                return "failed"
+            await asyncio.to_thread(remember, serial)
+        log.info("Car Thing was back on its stock software (it may have switched system "
+                 "slots); TuxThing reinstalled it")
+        return "repaired"
 
     # ------------------------------------------------------------ helpers
     def spawn(self, coro) -> asyncio.Task:

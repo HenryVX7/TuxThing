@@ -24,12 +24,12 @@ TuxThing turns a Spotify Car Thing into a desk screen for your Linux PC. A small
 
 ## Supported distributions
 
-I have tested TuxThing on Arch Linux only. The other rows come from what TuxThing needs: Python 3.11 or newer, PipeWire or PulseAudio, a systemd user session, `adb` and udev. If you try one, open an issue with what happened.
+I use TuxThing on Arch Linux with a real Car Thing. I built and ran the Fedora package in clean Fedora 44 and 45 containers, without a Car Thing. The other rows come from what TuxThing needs: Python 3.11 or newer, PipeWire or PulseAudio, a systemd user session, `adb` and udev. If you try one, open an issue with what happened.
 
 | Distribution | Status | How to install |
 |---|---|---|
 | Arch, EndeavourOS, CachyOS, Manjaro | Tested on Arch | Arch package |
-| Fedora 39 and newer | Expected to work | From source |
+| Fedora 44 and 45 | Package tested in containers | Fedora package |
 | Debian 12+, Ubuntu 24.04+, Linux Mint 22+, Pop!_OS 24.04 | Expected to work | From source |
 | openSUSE Tumbleweed | Expected to work | From source |
 | Ubuntu 22.04, Linux Mint 21 | Needs Python 3.11 | From source, with a newer Python |
@@ -40,12 +40,32 @@ I have tested TuxThing on Arch Linux only. The other rows come from what TuxThin
 
 ### Arch
 
+Download `tuxthing-<version>-1-any.pkg.tar.zst` from the [latest release](https://github.com/HenryVX7/TuxThing/releases/latest) and install it:
+
+```sh
+sudo pacman -U ./tuxthing-*-any.pkg.tar.zst
+```
+
+To build the package yourself instead:
+
 ```sh
 git clone https://github.com/HenryVX7/TuxThing.git
-cd tuxthing
+cd TuxThing
 make package
 sudo pacman -U /tmp/tuxthing-pkg-build/tuxthing-*.pkg.tar.zst
 ```
+
+### Fedora
+
+Download the RPM for your Fedora release from the [latest release](https://github.com/HenryVX7/TuxThing/releases/latest), for example `tuxthing-<version>-1.fc45.noarch.rpm` on Fedora 45. dnf installs the dependencies with it:
+
+```sh
+sudo dnf install ./tuxthing-*.fc45.noarch.rpm
+```
+
+The spec file to build it yourself is in `packaging/fedora/`.
+
+### Then run setup
 
 Plug in the Car Thing, then run setup as your normal user:
 
@@ -191,7 +211,8 @@ The settings page and its API listen on 127.0.0.1 only, and the API rejects requ
 ```sh
 tuxthing uninstall-device   # turns the Car Thing's stock apps back on, removes the sleep daemon
 systemctl --user disable --now tuxthing
-sudo pacman -R tuxthing
+sudo pacman -R tuxthing      # Arch
+sudo dnf remove tuxthing     # Fedora
 ```
 
 The Car Thing keeps the TuxThing loader page until you reflash it or reinstall DeskThing.
@@ -227,7 +248,7 @@ make dev      # run from the checkout on port 8781, without touching the Car Thi
 tuxthing/        PC service: MPRIS, volume, mic, macros, lyrics, stats, settings API, adb device manager, setup
 web/             Car Thing UI (Chromium 69) and settings page, with node tests
 device/          loader page and sleep daemon that setup installs on the Car Thing
-packaging/       Arch PKGBUILD, systemd unit, udev rule, desktop entry
+packaging/       Arch PKGBUILD, AUR PKGBUILD, Fedora spec, systemd unit, udev rule, desktop entry
 skills/          agent skill for guided setup
 tests/           pytest suite
 ```

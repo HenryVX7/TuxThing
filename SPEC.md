@@ -448,3 +448,25 @@ updates must leave the server immediately (no broadcast debounce); target ≤ 25
   - The per-person volume panel keeps the bottom while someone is selected.
 - `MockVoice`: all four work. Leave ends the fake call (the page disappears) and the demo call
   rejoins after ~5 s; move switches between a few fictional channels; mute/deafen flip your entry.
+
+## v8: repair after a firmware slot switch (user-approved)
+
+Incident: repeated unplugging during boot made the Car Thing's bootloader switch from system slot `_a`
+to `_b` (`androidboot.slot_suffix=_b` in `/proc/cmdline`). Slot `_b` had the untouched stock
+firmware: no loader, no sleep daemon, superbird/swupdate/bluetoothd running.
+- Set-up record: `device.remember_device(serial)` keeps serials in `$XDG_STATE_HOME/tuxthing/devices.json`
+  (default `~/.local/state/tuxthing/`). Added when an install succeeds (`install_loader`, which setup and
+  Settings → Reinstall loader use, and `tuxthing setup` itself) and when an attach finds the loader and the
+  sleep daemon conf present (migrates existing users). `uninstall_device` removes the serial.
+- `DeviceManager.on_attach(serial)` fires once per attach (new appearance or new transport id of a
+  known serial; not on an adb server restart) right after `adb reverse` is applied. The Hub then runs
+  one read-only probe (`probe_install`: `grep` the loader + `test -f` the sleepd conf; no remount;
+  5 s timeout) under `device_lock`. Loader missing on a recorded serial → `install_loader(port,
+  sleep_after_s, wake_for_s, serial=…)` once; success logs "Car Thing was back on its stock software
+  (it may have switched system slots); TuxThing reinstalled it". A failure logs the error class and
+  waits for the next attach. Unknown serials are never installed on.
+- `[device] auto_repair = true` (bool) turns it off; Settings shows it under Clock & dimming. Changing
+  it doesn't re-push the sleep daemon (only `sleep_after_min` / `wake_for_s` do).
+- `tuxthing doctor`: loader missing + a stock daemon running → "The Car Thing is running its stock
+  Spotify software again (system slot _b)" with the fix (`tuxthing setup --device-only` or
+  Settings → System → Reinstall loader). The slot comes from `/proc/cmdline` (`_a` / `_b` only).

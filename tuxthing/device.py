@@ -14,6 +14,10 @@
   PC has been unreachable for a while. It also disables unused stock daemons
   (``disable_stock_daemons`` / ``restore_stock_daemons``) and removes the legacy
   ``ctp-sleepd`` program from older installs.
+* Set-up record (v8): ``remember_device`` / ``is_known_device`` keep the serials
+  TuxThing was installed on in ``$XDG_STATE_HOME/tuxthing/devices.json``.
+  ``DeviceManager.on_attach`` + ``probe_install`` let the service notice a
+  device that is back on stock firmware (e.g. after a system slot switch).
 * ``screenshot()`` (Chromium DevTools over ``adb forward``), ``reboot()``,
   ``uninstall_device()`` are used by the settings API / CLI.
 
@@ -131,6 +135,83 @@ STOCK_DAEMONS = ("superbird", "swupdate", "bluetoothd")
 PROTECTED_PROGRAMS = ("backlight", "chromium", "earlyoom", SLEEPD_PROGRAM,
                       LEGACY_SLEEPD_PROGRAM)
 SUPERVISORD_CONF = "/etc/supervisord.conf"
+
+LOADER_MARK = "tuxthing loader"      # <title> of device/loader/index.html
+PROBE_TIMEOUT = 5.0
+# One read-only `adb shell` (no remount): is the loader / sleep daemon conf there?
+PROBE_CMD = (f"if grep -q {shlex.quote(LOADER_MARK)} {WEBAPP_DIR}/index.html 2>/dev/null; "
+             "then echo loader=1; else echo loader=0; fi; "
+             f"if [ -f {SLEEPD_CONF_REMOTE} ]; then echo sleepd=1; else echo sleepd=0; fi")
+
+
+def parse_probe(out: str) -> dict[str, bool] | None:
+    """``PROBE_CMD`` output → {"loader": bool, "sleepd": bool}, None if unreadable."""
+    found = dict(re.findall(r"^(loader|sleepd)=([01])\s*$", out, flags=re.M))
+    if set(found) != {"loader", "sleepd"}:
+        return None
+    return {k: v == "1" for k, v in found.items()}
+
+
+# -- set-up devices record ----------------------------------------------------
+# Serials of Car Things TuxThing was installed on, so the service only repairs
+# (re-installs on) devices the user set up before. Lives in the user's state dir.
+
+KNOWN_DEVICES_MAX = 50
+
+
+def state_dir() -> Path:
+    """``$XDG_STATE_HOME/tuxthing``, else ``~/.local/state/tuxthing``."""
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "tuxthing"
+
+
+def known_devices_path() -> Path:
+    return state_dir() / "devices.json"
+
+
+def known_devices() -> list[str]:
+    try:
+        data = json.loads(known_devices_path().read_text())
+    except (OSError, ValueError):
+        return []
+    serials = data.get("serials") if isinstance(data, dict) else None
+    if not isinstance(serials, list):
+        return []
+    return [s for s in serials if isinstance(s, str) and s]
+
+
+def is_known_device(serial: str) -> bool:
+    return serial in known_devices()
+
+
+def _write_known(serials: list[str]) -> bool:
+    path = known_devices_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"version": 1, "serials": serials}, indent=1) + "\n")
+        os.replace(tmp, path)
+    except OSError as e:
+        log.warning("cannot write %s: %s", path, e)
+        return False
+    return True
+
+
+def remember_device(serial: str | None) -> bool:
+    """Record ``serial`` as set up. Never raises; True if the record holds it."""
+    if not serial:
+        return False
+    serials = known_devices()
+    if serial in serials:
+        return True
+    serials = (serials + [serial])[-KNOWN_DEVICES_MAX:]
+    return _write_known(serials)
+
+
+def forget_device(serial: str | None) -> None:
+    serials = known_devices()
+    if serial and serial in serials:
+        _write_known([s for s in serials if s != serial])
 
 
 def autostart_sed(program: str, enable: bool) -> str:
@@ -312,6 +393,14 @@ class _Adb:
             log.debug("adb reverse failed on %s: %s", serial, (err or out).strip())
         return rc == 0
 
+    async def probe_install(self, serial: str) -> dict[str, bool] | None:
+        """Read-only: {"loader": bool, "sleepd": bool}, or None if it couldn't tell."""
+        rc, out, err = await self("shell", PROBE_CMD, serial=serial, timeout=PROBE_TIMEOUT)
+        if rc != 0:
+            log.debug("install probe failed on %s (rc=%d): %s", serial, rc, (err or out).strip())
+            return None
+        return parse_probe(out)
+
     async def backlight(self, serial: str, on: bool) -> bool:
         rc, out, err = await self("shell", ON_CMD if on else DIM_CMD, serial=serial)
         if rc != 0:
@@ -355,6 +444,10 @@ class DeviceManager:
         self._last_kill: float | None = None
         self._adb_ok: bool | None = None
         self._lock = asyncio.Lock()
+        # Called with the serial once per attach (new appearance or re-enumeration),
+        # right after the reverse rule is applied. Must not block (spawn work).
+        self.on_attach: Callable[[str], None] | None = None
+        self._attach_pending: set[str] = set()
 
     # -- public API ---------------------------------------------------------
 
@@ -520,6 +613,7 @@ class DeviceManager:
             self._forget(gone)
         for s in sorted(set(superbirds) - self._present):
             log.info("Car Thing attached: %s", s)
+            self._attach_pending.add(s)
         self._present = set(superbirds)
 
         for serial, transport in sorted(superbirds.items()):
@@ -540,12 +634,24 @@ class DeviceManager:
             log.info("new adb transport for %s (%s → %s); re-applying reverse",
                      serial, self._applied[serial], transport)
             del self._applied[serial]
+            self._attach_pending.add(serial)    # re-enumerated (e.g. rebooted unseen)
         if not await self._adb.apply_reverse(serial, self.port):
             log.warning("adb reverse tcp:%d failed on %s; will retry", self.port, serial)
             return
         log.info("adb reverse tcp:%d tcp:%d applied on %s (transport %s)",
                  self.port, self.port, serial, transport)
         self._applied[serial] = transport
+        if serial in self._attach_pending:
+            self._attach_pending.discard(serial)
+            if self.on_attach is not None:
+                try:
+                    self.on_attach(serial)
+                except Exception:
+                    log.exception("on_attach callback failed")
+
+    async def probe_install(self, serial: str) -> dict[str, bool] | None:
+        """Read-only check whether the loader / sleep daemon conf are on the device."""
+        return await self._adb.probe_install(serial)
 
     async def _check_noperm(self, devices: dict[str, dict[str, str]]) -> bool:
         """Recover an adb server stuck on "no permissions". True if it was killed."""
@@ -575,6 +681,7 @@ class DeviceManager:
         self._present -= serials
         for s in serials:
             self._applied.pop(s, None)
+            self._attach_pending.discard(s)
 
     def _update_connected(self) -> None:
         now = any(s in self._applied for s in self._present)
@@ -732,9 +839,12 @@ async def install_loader(
     sleepd_dir: Path | str | None = None,
     sleep_after_s: int = SLEEPD_SLEEP_AFTER_S,
     wake_for_s: int = SLEEPD_WAKE_FOR_S,
+    serial: str | None = None,
 ) -> None:
     """Install device/loader/ as the Car Thing's webapp plus tuxthing-sleepd,
-    disable stock daemons, remove legacy ctp-sleepd, restart Chromium."""
+    disable stock daemons, remove legacy ctp-sleepd, restart Chromium.
+    ``serial`` = None picks the first Car Thing. On success the serial is
+    recorded as set up (``remember_device``)."""
     a = _Adb(adb, runner)
     src = Path(loader_dir) if loader_dir is not None else default_loader_dir()
     sleepd_src = Path(sleepd_dir) if sleepd_dir is not None else default_sleepd_dir()
@@ -742,7 +852,8 @@ async def install_loader(
         raise RuntimeError(f"loader not found: {src / 'index.html'}")
     _check_sleepd_src(sleepd_src)
 
-    serial = await _find_superbird(a)
+    if serial is None:
+        serial = await _find_superbird(a)
     log.info("installing loader on %s from %s", serial, src)
     inst = _Installer(a, serial)
 
@@ -760,6 +871,7 @@ async def install_loader(
     await inst.activate_sleepd()
     await inst.stop_start_stock(enable=False)
     await inst.sh("restart chromium", "supervisorctl restart chromium", timeout=30)
+    remember_device(serial)
     log.info("loader installed on %s", serial)
 
 
@@ -789,9 +901,11 @@ async def install_sleepd(
 
 
 async def uninstall_device(adb: str = "adb", *, runner: Runner | None = None) -> None:
-    """Restore stock daemons and remove the sleep daemon (new + legacy). Leaves the loader."""
+    """Restore stock daemons and remove the sleep daemon (new + legacy). Leaves the loader.
+    Also drops the serial from the set-up record, so the service won't repair it."""
     a = _Adb(adb, runner)
     serial = await _find_superbird(a)
+    forget_device(serial)
     log.info("uninstalling tuxthing device parts from %s", serial)
     inst = _Installer(a, serial)
     await inst.sh("remount / read-write", "mount -o remount,rw /")

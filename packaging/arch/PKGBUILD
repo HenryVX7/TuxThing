@@ -5,13 +5,13 @@
 # Works offline; no network access during build().
 
 pkgname=tuxthing
-pkgver=0.3.1
+pkgver=0.3.2
 pkgrel=1
 pkgdesc="Now-playing screen for a Spotify Car Thing driven by a Linux PC (MPRIS + PipeWire)"
 arch=('any')
 url="https://github.com/HenryVX7/TuxThing"
 license=('MIT')
-depends=('python' 'python-aiohttp' 'python-dbus-next' 'android-tools' 'pipewire-pulse' 'wireplumber')
+depends=('python' 'python-aiohttp' 'python-dbus-next' 'python-yarl' 'android-tools' 'pipewire-pulse' 'wireplumber')
 makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
 optdepends=('nvidia-utils: GPU load/temperature on the stats page')
 install=tuxthing.install

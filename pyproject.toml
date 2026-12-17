@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tuxthing"
-version = "0.3.1"
+version = "0.3.2"
 license = "MIT"
 license-files = ["LICENSE"]
 description = "Now-playing screen for a Spotify Car Thing driven by a Linux PC (MPRIS + PipeWire)"
@@ -12,6 +12,7 @@ requires-python = ">=3.11"
 dependencies = [
     "aiohttp>=3.9",
     "dbus-next>=0.2.3",
+    "yarl>=1.9",  # imported directly by tuxthing.device (also an aiohttp dependency)
 ]
 
 [project.optional-dependencies]

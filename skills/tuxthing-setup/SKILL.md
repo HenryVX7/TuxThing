@@ -21,7 +21,8 @@ Check: the user has confirmed all three.
 
 ## 2. Install the package
 
-- **Arch / pacman**: build and install from the repo: `make package` then `sudo pacman -U packaging/arch/*.pkg.tar.zst` (ask first: needs sudo). This installs the udev rule, the user service and the `tuxthing` command.
+- **Arch / pacman**: download `tuxthing-<version>-1-any.pkg.tar.zst` from the latest GitHub release, or build it with `make package`, then `sudo pacman -U <file>` (ask first: needs sudo). `make package` writes to `/tmp/tuxthing-pkg-build/`. This installs the udev rule, the user service and the `tuxthing` command.
+- **Fedora / dnf**: download the RPM for the user's Fedora release from the latest GitHub release, then `sudo dnf install ./<file>.rpm` (ask first: needs sudo). dnf pulls in the dependencies.
 - **From a git checkout (development)**: `python3 -m venv .venv && .venv/bin/pip install -e .` and install the udev rule from `packaging/arch/60-tuxthing.rules` into `/etc/udev/rules.d/` (sudo), then `sudo udevadm control --reload-rules`.
 
 Check: `tuxthing --version` prints a version.

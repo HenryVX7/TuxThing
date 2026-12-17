@@ -79,6 +79,8 @@ const FIELDS = [
     help: 'Backlight off when the PC has been unreachable this long.' },
   { sec: 'device', key: 'wake_for_s', type: 'int', min: 5, max: 600, label: 'Wake for', unit: 's',
     help: 'A touch or button wakes the sleeping screen this long.' },
+  { sec: 'device', key: 'auto_repair', type: 'bool', label: 'Reinstall automatically',
+    help: 'If the Car Thing starts its stock software again, TuxThing reinstalls itself when you plug it in.' },
   { sec: 'mic', key: 'match', type: 'mic', label: 'Microphone', wide: true,
     help: 'Which input the M button mutes.' },
   { sec: 'features', key: 'lyrics', type: 'bool', label: 'Lyrics page' },

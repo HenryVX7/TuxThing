@@ -1,0 +1,26 @@
+pkgbase = tuxthing
+	pkgdesc = Now-playing screen for a Spotify Car Thing driven by a Linux PC (MPRIS + PipeWire)
+	pkgver = 0.3.1
+	pkgrel = 1
+	url = https://github.com/HenryVX7/TuxThing
+	install = tuxthing.install
+	arch = any
+	license = MIT
+	checkdepends = python-pytest
+	checkdepends = python-pytest-asyncio
+	makedepends = python-build
+	makedepends = python-installer
+	makedepends = python-setuptools
+	makedepends = python-wheel
+	depends = python
+	depends = python-aiohttp
+	depends = python-dbus-next
+	depends = python-yarl
+	depends = android-tools
+	depends = pipewire-pulse
+	depends = wireplumber
+	optdepends = nvidia-utils: GPU load/temperature on the stats page
+	source = tuxthing-0.3.1.tar.gz::https://github.com/HenryVX7/TuxThing/archive/refs/tags/v0.3.1.tar.gz
+	sha256sums = 2be4c85f0a69fb25e828ca5ab891188a6d0c662dfad1bc048f86421c75930a85
+
+pkgname = tuxthing

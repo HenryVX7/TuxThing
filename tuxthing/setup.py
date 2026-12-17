@@ -42,6 +42,8 @@ _PKGS = {
     "aiohttp":  {"pacman": "python-aiohttp", "apt": "python3-aiohttp", "dnf": "python3-aiohttp", "zypper": "python3-aiohttp"},
     "dbus_next": {"pacman": "python-dbus-next", "apt": "python3-dbus-next", "dnf": "python3-dbus-next", "zypper": "python3-dbus-next"},
 }
+_REINSTALL = {"pacman": "sudo pacman -S tuxthing", "apt": "sudo apt install --reinstall tuxthing",
+              "dnf": "sudo dnf reinstall tuxthing", "zypper": "sudo zypper install -f tuxthing"}
 _INSTALL = {"pacman": "sudo pacman -S", "apt": "sudo apt install", "dnf": "sudo dnf install", "zypper": "sudo zypper install"}
 
 
@@ -51,6 +53,14 @@ def install_hint(which, *names: str) -> str:
         if which(pm):
             return _INSTALL[pm] + " " + " ".join(_PKGS[n][pm] for n in names)
     return "install " + ", ".join(names) + " with your package manager"
+
+
+def reinstall_hint(which) -> str:
+    """Command that reinstalls the tuxthing package (restores deleted packaged files)."""
+    for pm in ("pacman", "apt", "dnf", "zypper"):
+        if which(pm):
+            return _REINSTALL[pm]
+    return "reinstall the tuxthing package with your package manager"
 
 PKG_DIR = Path(__file__).resolve().parent
 _REPO = PKG_DIR.parent
@@ -253,7 +263,7 @@ def check_udev(ctx: Ctx, out: Out) -> bool:
         return True
     if ctx.packaged:
         out.fail(f"udev rule missing (expected /usr/lib/udev/rules.d/{UDEV_RULE_NAME})",
-                 "Reinstall the package: " + out.cmd("sudo pacman -S tuxthing"))
+                 "Reinstall the package: " + out.cmd(reinstall_hint(ctx.which)))
     else:
         out.fail("udev rule for the Car Thing is missing (adb would get 'no permissions')",
                  "Run this once, then unplug and replug the Car Thing:",
@@ -329,7 +339,7 @@ async def setup_service(ctx: Ctx, out: Out) -> bool:
                      out.cmd(f"rm {user_unit} && systemctl --user daemon-reload && tuxthing setup"))
         elif not ctx.packaged_unit.exists():
             out.fail(f"{ctx.packaged_unit} is missing",
-                     "Reinstall the package: " + out.cmd("sudo pacman -S tuxthing"))
+                     "Reinstall the package: " + out.cmd(reinstall_hint(ctx.which)))
             return False
         else:
             out.ok(f"Packaged service found ({ctx.packaged_unit})")
@@ -415,7 +425,7 @@ def device_timings(ctx: Ctx) -> tuple[int, int]:
         return dev.SLEEPD_SLEEP_AFTER_S, dev.SLEEPD_WAKE_FOR_S
 
 
-async def install_device(ctx: Ctx, out: Out) -> bool:
+async def install_device(ctx: Ctx, out: Out, serial: str | None = None) -> bool:
     sleep_after_s, wake_for_s = device_timings(ctx)
     out.info("Installing on the Car Thing (takes ~10 s; the screen restarts)…")
     dev_log = logging.getLogger("tuxthing.device")
@@ -429,6 +439,7 @@ async def install_device(ctx: Ctx, out: Out) -> bool:
         return False
     finally:
         dev_log.setLevel(old_level)
+    dev.remember_device(serial)     # lets the service repair it after a firmware reset
     out.ok("Loader page installed (the screen opens tuxthing when the PC is reachable)")
     mins = sleep_after_s // 60
     out.ok(f"Sleep daemon installed (screen off after {mins} min without the PC; "
@@ -480,7 +491,7 @@ async def setup_async(ctx: Ctx, out: Out, *, device_only: bool = False, wait: bo
     if adb_ok:
         out.head("Car Thing")
         serial = await wait_for_device(ctx, out, wait=wait)
-        if serial is not None and await install_device(ctx, out):
+        if serial is not None and await install_device(ctx, out, serial):
             out.head("Verifying")
             await verify(ctx, out, service_expected=not device_only or service_ok)
 
@@ -494,6 +505,12 @@ async def setup_async(ctx: Ctx, out: Out, *, device_only: bool = False, wait: bo
 
 
 # ---------------------------------------------------------------- doctor
+
+def parse_slot(cmdline: str) -> str | None:
+    """``_a`` / ``_b`` from ``androidboot.slot_suffix=`` in /proc/cmdline, else None."""
+    m = re.search(r"(?:^|\s)androidboot\.slot_suffix=(_a|_b)(?=\s|$)", cmdline or "")
+    return m.group(1) if m else None
+
 
 def _parse_supervisor_status(text: str) -> dict[str, str]:
     """`supervisorctl status` → {program: STATE}."""
@@ -599,15 +616,32 @@ async def doctor_async(ctx: Ctx, out: Out) -> int:
     # Read-only device checks.
     rc, text, _ = await a("shell", f"grep -c 'tuxthing loader' {dev.WEBAPP_DIR}/index.html",
                           serial=serial)
-    if rc == 0 and text.strip() not in ("", "0"):
+    loader = rc == 0 and text.strip() not in ("", "0")
+    rc, text, err = await a("shell", "supervisorctl status", serial=serial)
+    progs = _parse_supervisor_status(text)
+    stock_running = [p for p in dev.STOCK_DAEMONS if progs.get(p) == "RUNNING"]
+    # Stock firmware is back: no loader, stock daemons running, no sleep daemon at all.
+    stock_back = (not loader and bool(stock_running) and dev.SLEEPD_PROGRAM not in progs
+                  and dev.LEGACY_SLEEPD_PROGRAM not in progs)
+
+    if loader:
         out.ok("Loader page installed")
+    elif stock_back:
+        _, cmdline, _ = await a("shell", "cat /proc/cmdline", serial=serial)
+        slot = parse_slot(cmdline)
+        out.fail("The Car Thing is running its stock Spotify software again"
+                 + (f" (system slot {slot})" if slot else ""),
+                 "Interrupted boots probably made it switch to its other system slot, "
+                 "which still has the stock software.",
+                 "Fix: " + out.cmd("tuxthing setup --device-only")
+                 + " or Settings → System → Reinstall loader")
     else:
         out.fail("Loader page not installed", "Run " + out.cmd("tuxthing setup --device-only"))
 
-    rc, text, err = await a("shell", "supervisorctl status", serial=serial)
-    progs = _parse_supervisor_status(text)
     if not progs:
         out.warn(f"Couldn't read supervisorctl status: {(err or text).strip()[:200]}")
+    elif stock_back:
+        pass   # sleep daemon missing and stock daemons running: explained above
     else:
         sleepd = progs.get(dev.SLEEPD_PROGRAM)
         if sleepd == "RUNNING":
@@ -618,7 +652,7 @@ async def doctor_async(ctx: Ctx, out: Out) -> int:
         if dev.LEGACY_SLEEPD_PROGRAM in progs:
             out.warn(f"Old {dev.LEGACY_SLEEPD_PROGRAM} still installed on the device",
                      "Run " + out.cmd("tuxthing setup --device-only") + " to remove it")
-        running = [p for p in dev.STOCK_DAEMONS if progs.get(p) == "RUNNING"]
+        running = stock_running
         if running:
             out.warn("Stock daemons running: " + ", ".join(running)
                      + " (superbird alone uses ~60% of a CPU core)",

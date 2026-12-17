@@ -40,6 +40,8 @@ class FakeAdb:
         self.conf_path: Path | None = None   # host copy of /etc/supervisord.conf for sed
         self.cdp_port = 0                    # what `adb forward tcp:0 tcp:2222` reports
         self.forward_fail = False
+        self.probes = 0
+        self.probe_fail = False
 
     def _tid(self) -> int:
         self.next_tid += 1
@@ -170,6 +172,12 @@ class FakeAdb:
                 return 1, "", "failed"
             if cmd == f"cat {dev.VERSION_FILE}":
                 return (0, "VERSION v8.9.2\n", "") if d["superbird"] else (1, "", "No such file")
+            if cmd == dev.PROBE_CMD:
+                self.probes += 1
+                if self.probe_fail:
+                    return 124, "", "timeout"
+                return 0, (f"loader={int(d.get('loader', True))}\n"
+                           f"sleepd={int(d.get('sleepd', True))}\n"), ""
             if cmd == f"cat {dev.BACKLIGHT_PATH}":
                 return 0, f"{d['brightness']}\n", ""
             if cmd.startswith("sed -i ") and self.conf_path is not None:

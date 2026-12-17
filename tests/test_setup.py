@@ -41,6 +41,7 @@ class FakeSystem:
         self.adb_frames: list[list[str]] = [[CT_LINE]]   # successive `adb devices -l` results
         self.supervisor = SUPERVISOR_OK
         self.loader_installed = True
+        self.cmdline = "console=ttyS0,115200 androidboot.slot_suffix=_a rootwait\n"
         self.device_connected = True
         self.clients = 1
         self.token = "tok123"
@@ -83,6 +84,8 @@ class FakeSystem:
                 return 0, self.supervisor, ""
             if cmd.startswith("grep -c 'tuxthing loader'"):
                 return (0, "1\n", "") if self.loader_installed else (1, "0\n", "")
+            if cmd == "cat /proc/cmdline":
+                return 0, self.cmdline, ""
             # only read-only commands are allowed from doctor/setup directly
             raise AssertionError(f"unexpected device shell command {cmd!r}")
         return 1, "", f"unexpected adb {args}"
@@ -250,6 +253,30 @@ def test_missing_udev_rule_packaged(env) -> None:
     assert "sudo pacman -S tuxthing" in text
 
 
+def test_missing_udev_rule_packaged_fedora(env) -> None:
+    sysm, ctx, installs, tmp = env
+    ctx.udev_dirs = (tmp / "nothing",)
+    ctx.repo = None
+    ctx.which = lambda name: None if name in ("pacman", "apt") else f"/usr/bin/{name}"
+    ctx.packaged_unit.parent.mkdir(parents=True)
+    ctx.packaged_unit.write_text("[Unit]\n")
+    rc, text = run_setup(ctx)
+    assert rc == 1
+    assert "sudo dnf reinstall tuxthing" in text
+    assert "pacman" not in text
+
+
+def test_missing_packaged_unit_hint_follows_package_manager(env) -> None:
+    sysm, ctx, installs, tmp = env
+    ctx.repo = None
+    ctx.which = lambda name: None if name in ("pacman", "apt") else f"/usr/bin/{name}"
+    rc, text = run_setup(ctx)
+    assert rc == 1
+    assert "is missing" in text
+    assert "sudo dnf reinstall tuxthing" in text
+    assert "pacman" not in text
+
+
 def test_udev_rule_detection(tmp_path: Path) -> None:
     d = tmp_path / "r"
     d.mkdir()
@@ -385,6 +412,18 @@ def test_install_hints_follow_the_package_manager() -> None:
     assert st.install_hint(only("dnf"), "pactl") == "sudo dnf install pulseaudio-utils"
     assert st.install_hint(only("zypper"), "dbus_next") == "sudo zypper install python3-dbus-next"
     assert st.install_hint(lambda n: None, "adb") == "install adb with your package manager"
+    assert st.install_hint(only("dnf"), "adb", "dbus_next") == \
+        "sudo dnf install android-tools python3-dbus-next"
+
+
+def test_reinstall_hints_follow_the_package_manager() -> None:
+    def only(pm):
+        return lambda name: f"/usr/bin/{pm}" if name == pm else None
+    assert st.reinstall_hint(only("pacman")) == "sudo pacman -S tuxthing"
+    assert st.reinstall_hint(only("dnf")) == "sudo dnf reinstall tuxthing"
+    assert st.reinstall_hint(only("apt")) == "sudo apt install --reinstall tuxthing"
+    assert st.reinstall_hint(only("zypper")) == "sudo zypper install -f tuxthing"
+    assert "package manager" in st.reinstall_hint(lambda n: None)
 
 
 def test_timings_default_without_config(env) -> None:
@@ -548,3 +587,87 @@ def test_doctor_no_device_even_after_other_failures(env) -> None:
     rc, text = run_doctor(ctx)                 # service also missing -> earlier failures
     assert rc == 1
     assert "[FAIL] No Car Thing connected" in text
+
+
+# ------------------------------------------------------- v8: stock firmware is back
+
+SUPERVISOR_STOCK = """\
+backlight                        RUNNING   pid 301, uptime 0:01:00
+bluetoothd                       RUNNING   pid 305, uptime 0:01:00
+chromium                         RUNNING   pid 302, uptime 0:01:00
+earlyoom                         RUNNING   pid 303, uptime 0:01:00
+superbird                        RUNNING   pid 306, uptime 0:01:00
+swupdate                         RUNNING   pid 307, uptime 0:01:00
+"""
+
+
+def test_doctor_stock_firmware_back_with_slot(env) -> None:
+    sysm, ctx, installs, tmp = env
+    _healthy(sysm, ctx)
+    sysm.loader_installed = False
+    sysm.supervisor = SUPERVISOR_STOCK
+    sysm.cmdline = "console=ttyS0 androidboot.slot_suffix=_b rootwait\n"
+    rc, text = run_doctor(ctx)
+    print(text)
+    assert rc == 1
+    assert "[FAIL] The Car Thing is running its stock Spotify software again (system slot _b)" in text
+    assert "switch to its other system slot" in text
+    assert "tuxthing setup --device-only or Settings → System → Reinstall loader" in text
+    # one explanation instead of three separate complaints
+    assert "Loader page not installed" not in text
+    assert "Sleep daemon tuxthing-sleepd is not installed" not in text
+    assert "Stock daemons running" not in text
+    assert installs == []                       # still read-only
+
+
+@pytest.mark.parametrize("cmdline", ["console=ttyS0 rootwait", "androidboot.slot_suffix=_c",
+                                     "androidboot.slot_suffix=_b$(reboot)", ""])
+def test_doctor_stock_firmware_back_without_valid_slot(env, cmdline) -> None:
+    sysm, ctx, installs, tmp = env
+    _healthy(sysm, ctx)
+    sysm.loader_installed = False
+    sysm.supervisor = SUPERVISOR_STOCK
+    sysm.cmdline = cmdline
+    rc, text = run_doctor(ctx)
+    assert "[FAIL] The Car Thing is running its stock Spotify software again\n" in text
+    assert "system slot" not in text.split("software again", 1)[1].splitlines()[0]
+
+
+def test_parse_slot() -> None:
+    assert st.parse_slot("a=1 androidboot.slot_suffix=_a b=2") == "_a"
+    assert st.parse_slot("androidboot.slot_suffix=_b") == "_b"
+    assert st.parse_slot("androidboot.slot_suffix=_bb") is None
+    assert st.parse_slot("xandroidboot.slot_suffix=_a") is None
+    assert st.parse_slot("") is None
+
+
+def test_doctor_loader_missing_but_not_stock(env) -> None:
+    """Loader gone but the sleep daemon is there: the generic message, not 'stock is back'."""
+    sysm, ctx, installs, tmp = env
+    _healthy(sysm, ctx)
+    sysm.loader_installed = False
+    rc, text = run_doctor(ctx)
+    assert "[FAIL] Loader page not installed" in text
+    assert "stock Spotify software" not in text
+
+
+def test_setup_records_the_device(env, monkeypatch, tmp_path) -> None:
+    state = tmp_path / "xdg-state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    sysm, ctx, installs, tmp = env
+    assert run_setup(ctx, device_only=True)[0] in (0, 1)
+    assert installs
+    assert dev.known_devices() == [SERIAL]
+    assert (state / "tuxthing" / "devices.json").is_file()
+
+
+def test_setup_failed_install_does_not_record(env) -> None:
+    sysm, ctx, installs, tmp = env
+
+    async def boom(port, sleep_after_s, wake_for_s):
+        raise RuntimeError("adb push failed")
+
+    ctx.install = boom
+    rc, text = run_setup(ctx, device_only=True)
+    assert rc == 1
+    assert dev.known_devices() == []

@@ -29,6 +29,13 @@ Use only `adb reverse tcp:8780 tcp:8780` to add the port mapping. `adb reverse -
 - The Car Thing runs its own ambient-light brightness daemon (`supervisorctl status backlight`); TuxThing pauses it while dimmed. Brightness 0 is how "off" works on this panel; `bl_power` has no effect.
 - Sleep-without-PC is the on-device `tuxthing-sleepd` program: `adb shell supervisorctl status tuxthing-sleepd` should be RUNNING. Re-run `tuxthing setup --device-only` to reinstall it.
 
+## Stock Spotify screen is back after replugging
+
+Unplugging the Car Thing while it boots can make it switch to its other system slot, which still has the stock software. `tuxthing doctor` then reports "running its stock Spotify software again" and shows the slot (`_a` or `_b`).
+
+- The service reinstalls TuxThing on its own the next time a Car Thing set up on this PC is plugged in (Settings → Clock & dimming → Reinstall automatically).
+- To fix it by hand, run `tuxthing setup --device-only` or use Settings → System → Reinstall loader.
+
 ## Knob changes the wrong volume
 
 The knob follows the player on screen and falls back to system volume when that player has no audio stream. Switch to system-only in Settings → Knob & volume if preferred.
