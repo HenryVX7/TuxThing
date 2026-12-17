@@ -10,9 +10,8 @@ MSG
 
 post_upgrade() {
   cat <<'MSG'
-==> Restart the service to run the new version (as your user):
-      systemctl --user restart tuxthing.service
-    If the Car Thing parts changed, also run: tuxthing setup --device-only
+==> A running tuxthing.service restarts itself within ~10 s to load this version.
+    If the Car Thing parts changed, also run as your user: tuxthing setup --device-only
 MSG
 }
 

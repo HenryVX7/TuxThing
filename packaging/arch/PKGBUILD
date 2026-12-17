@@ -5,7 +5,7 @@
 # Works offline; no network access during build().
 
 pkgname=tuxthing
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Now-playing screen for a Spotify Car Thing driven by a Linux PC (MPRIS + PipeWire)"
 arch=('any')
@@ -40,4 +40,9 @@ package() {
     "$pkgdir/usr/share/applications/tuxthing-settings.desktop"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+  # Build version for `tuxthing --version`; the running service watches this file and
+  # restarts itself when an upgrade changes it.
+  printf '%s\n' "$pkgver-$pkgrel" > "$pkgdir/usr/share/$pkgname/VERSION"
+  chmod 644 "$pkgdir/usr/share/$pkgname/VERSION"
 }

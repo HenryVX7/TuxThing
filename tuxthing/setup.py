@@ -34,6 +34,24 @@ UDEV_RULE_NAME = "60-tuxthing.rules"
 USB_VENDOR, USB_PRODUCT = "1d6b", "1014"     # DeskThing/superbird adb gadget
 PY_MODULES = ("aiohttp", "dbus_next")
 
+# Package names per package manager, for install hints.
+_PKGS = {
+    "adb":      {"pacman": "android-tools", "apt": "adb", "dnf": "android-tools", "zypper": "android-tools"},
+    "pactl":    {"pacman": "libpulse", "apt": "pulseaudio-utils", "dnf": "pulseaudio-utils", "zypper": "pulseaudio-utils"},
+    "wpctl":    {"pacman": "wireplumber", "apt": "wireplumber", "dnf": "wireplumber", "zypper": "wireplumber"},
+    "aiohttp":  {"pacman": "python-aiohttp", "apt": "python3-aiohttp", "dnf": "python3-aiohttp", "zypper": "python3-aiohttp"},
+    "dbus_next": {"pacman": "python-dbus-next", "apt": "python3-dbus-next", "dnf": "python3-dbus-next", "zypper": "python3-dbus-next"},
+}
+_INSTALL = {"pacman": "sudo pacman -S", "apt": "sudo apt install", "dnf": "sudo dnf install", "zypper": "sudo zypper install"}
+
+
+def install_hint(which, *names: str) -> str:
+    """`sudo <pm> install <pkgs>` for the first package manager found (pacman, apt, dnf, zypper)."""
+    for pm in ("pacman", "apt", "dnf", "zypper"):
+        if which(pm):
+            return _INSTALL[pm] + " " + " ".join(_PKGS[n][pm] for n in names)
+    return "install " + ", ".join(names) + " with your package manager"
+
 PKG_DIR = Path(__file__).resolve().parent
 _REPO = PKG_DIR.parent
 
@@ -205,18 +223,21 @@ async def check_deps(ctx: Ctx, out: Out, *, service: bool) -> bool:
     if adb_path:
         out.ok(f"adb found ({adb_path})")
     else:
-        out.fail("adb not found", "Install it: " + out.cmd("sudo pacman -S android-tools"))
+        out.fail("adb not found", "Install it: " + out.cmd(install_hint(ctx.which, "adb")))
     if service:
-        for tool, pkg in (("pactl", "libpulse"), ("wpctl", "wireplumber")):
-            if ctx.which(tool):
-                out.ok(f"{tool} found")
-            else:
-                out.fail(f"{tool} not found (needed for volume control)",
-                         "Install it: " + out.cmd(f"sudo pacman -S {pkg}"))
+        if ctx.which("pactl"):
+            out.ok("pactl found")
+        else:
+            out.fail("pactl not found (needed for volume and mic control)",
+                     "Install it: " + out.cmd(install_hint(ctx.which, "pactl")))
+        if ctx.which("wpctl"):
+            out.ok("wpctl found")
+        else:
+            out.ok("wpctl not found: system volume uses pactl instead")
         missing = [m for m in PY_MODULES if not ctx.module_available(m)]
         if missing:
             if ctx.packaged:
-                hint = "sudo pacman -S " + " ".join("python-" + m.replace("_", "-") for m in missing)
+                hint = install_hint(ctx.which, *missing)
             else:
                 hint = f"{ctx.repo}/.venv/bin/pip install -e {ctx.repo}"
             out.fail("Python modules missing: " + ", ".join(missing), "Install: " + out.cmd(hint))

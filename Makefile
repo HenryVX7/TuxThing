@@ -1,13 +1,14 @@
 # tuxthing — dev / test / packaging shortcuts.
 SHELL := /bin/bash
 PY ?= .venv/bin/python
-VERSION := $(shell sed -n 's/^version *= *"\(.*\)"/\1/p' pyproject.toml | head -n1)
+# Package version from git (0.1.0 on a release tag, 0.1.0.r3.g1a2b3c4 after it); see scripts/pkgver.sh
+VERSION := $(shell scripts/pkgver.sh)
 BUILD_DIR ?= $(or $(TMPDIR),/tmp)/tuxthing-pkg-build
 # -d: runtime depends (python-aiohttp, ...) aren't needed to build an `any`
 # package; pacman resolves them at install time. Override to e.g. "-f -s".
 MAKEPKG_FLAGS ?= -f -d
 
-.PHONY: test package dev clean
+.PHONY: test package dev clean release
 
 test:
 	$(PY) -m pytest -q
@@ -34,3 +35,9 @@ package:
 clean:
 	rm -rf "$(BUILD_DIR)" build dist tuxthing.egg-info
 	find . -path ./.venv -prune -o -name __pycache__ -type d -prune -exec rm -rf {} +
+
+# make release RELEASE=0.2.0  -> bump, tag + push GitLab (origin), mirror to the public
+# branch, scrub check, tag + push GitHub. See scripts/release.sh.
+release:
+	@test -n "$(RELEASE)" || { echo "usage: make release RELEASE=x.y.z"; exit 2; }
+	scripts/release.sh "$(RELEASE)"

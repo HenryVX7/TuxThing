@@ -58,6 +58,20 @@ class FakeWpctl:
     async def _pactl(self, argv):
         if argv[1:] == ["-f", "json", "list", "sink-inputs"]:
             return 0, json.dumps(self.sink_inputs)
+        # PulseAudio-style system sink (the wpctl-less fallback); shares level/muted with wpctl.
+        if argv[1:] == ["get-sink-volume", "@DEFAULT_SINK@"]:
+            pct = round(self.level * 100)
+            return 0, f"Volume: front-left: 1 / {pct:3d}% / 0.00 dB,   front-right: 1 / {pct:3d}% / 0.00 dB\n        balance 0.00\n"
+        if argv[1:] == ["get-sink-mute", "@DEFAULT_SINK@"]:
+            return 0, "Mute: " + ("yes" if self.muted else "no") + "\n"
+        if argv[1] == "set-sink-volume" and argv[2] == "@DEFAULT_SINK@":
+            pct = argv[3]
+            assert pct.endswith("%") and pct[:-1].isdigit() and 0 <= int(pct[:-1]) <= 100, pct  # absolute, capped
+            self.level = int(pct[:-1]) / 100
+            return 0, ""
+        if argv[1] == "set-sink-mute" and argv[2] == "@DEFAULT_SINK@":
+            self.muted = (not self.muted) if argv[3] == "toggle" else argv[3] == "1"
+            return 0, ""
         si = self._si(argv[2]) if len(argv) > 2 else None
         if si is None:
             return 1, ""
@@ -477,3 +491,43 @@ async def test_change_callback_on_target_switch():
     fake.sink_inputs = [sink_input(846, "Spotify", level=76)]
     assert await v.refresh() is True  # same level, different target -> still a change
     assert len(changes) == 2
+
+
+# ------------------------------------------------- PulseAudio (no wpctl) fallback
+from tuxthing import volume as volmod  # noqa: E402
+
+
+def test_parse_pactl_volume():
+    out = "Volume: front-left: 26214 /  40% / -23.88 dB,   front-right: 26214 /  40% / -23.88 dB\n"
+    assert volmod.parse_pactl_volume(out) == 40
+    assert volmod.parse_pactl_volume("garbage") is None
+    assert volmod.parse_pactl_volume("Volume: front-left: 1 / 153% / 11 dB") == 100
+
+
+async def test_pactl_backend_reads_steps_and_mutes_without_wpctl():
+    fake = FakeWpctl(level=0.96, muted=True)
+    v = Volume(runner=fake, step_percent=2, system_backend="pactl")
+    await v.refresh()
+    assert (v.level, v.muted, v.target) == (96, True, "system")
+    await v.apply_steps(3)                      # up while muted: unmute, then clamp at 100
+    await v.refresh()
+    assert (v.level, v.muted) == (100, False)
+    await v.apply_steps(-5)
+    await v.refresh()
+    assert v.level == 90
+    await v.apply_mute_toggle()
+    await v.refresh()
+    assert v.muted is True
+    assert not any(c[0] == "wpctl" for c in fake.calls)
+    assert ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"] in fake.calls
+    assert ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "100%"] in fake.calls
+
+
+def test_backend_autodetect_only_for_the_real_runner(monkeypatch):
+    monkeypatch.setattr(volmod.shutil, "which", lambda name: None)
+    assert Volume().system_backend == "pactl"                       # real runner, no wpctl
+    assert Volume(runner=FakeWpctl()).system_backend == "wpctl"     # injected runner: stable default
+    monkeypatch.setattr(volmod.shutil, "which", lambda name: "/usr/bin/" + name)
+    assert Volume().system_backend == "wpctl"
+    with pytest.raises(ValueError):
+        Volume(runner=FakeWpctl(), system_backend="alsa")

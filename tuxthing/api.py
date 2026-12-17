@@ -21,7 +21,7 @@ from typing import Any
 
 from aiohttp import web
 
-from . import __version__
+from .version import full_version
 
 log = logging.getLogger(__name__)
 
@@ -209,7 +209,7 @@ async def api_status(request: web.Request) -> web.Response:
     state = hub.build_state()
     return web.json_response(
         {
-            "version": __version__,
+            "version": full_version(),
             "uptime_s": int(time.monotonic() - hub.started_at),
             "device": _device_status(hub),
             "players": state["players"],

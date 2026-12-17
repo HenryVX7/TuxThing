@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import re
+import shutil
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
@@ -20,7 +21,9 @@ from .streams import StreamMatch, resolve_player_streams
 
 log = logging.getLogger(__name__)
 
-SINK = "@DEFAULT_AUDIO_SINK@"
+SINK = "@DEFAULT_AUDIO_SINK@"   # wpctl (PipeWire/WirePlumber)
+PA_SINK = "@DEFAULT_SINK@"      # pactl fallback (PulseAudio, or PipeWire without wpctl)
+_PA_PCT_RE = re.compile(r"/\s*(\d+)%")
 PLAYER, SYSTEM = "player", "system"
 
 # runner(argv) -> (returncode, stdout)
@@ -51,6 +54,19 @@ async def run_command(argv: list[str], timeout: float = 5.0) -> tuple[int, str]:
 
 
 _VOL_RE = re.compile(r"Volume:\s*([0-9]*\.?[0-9]+)")
+
+
+def parse_pactl_volume(text: str) -> int | None:
+    """Parse `pactl get-sink-volume` output -> percent 0..100 (first channel)."""
+    m = _PA_PCT_RE.search(text)
+    if not m:
+        return None
+    return max(0, min(100, int(m.group(1))))
+
+
+def detect_system_backend() -> str:
+    """'wpctl' when WirePlumber's CLI exists, else 'pactl' (PulseAudio protocol)."""
+    return "wpctl" if shutil.which("wpctl") else "pactl"
 
 
 def parse_volume(text: str) -> tuple[int, bool] | None:
@@ -109,8 +125,15 @@ class Volume:
         on_change: Callable[[], None] | None = None,
         on_applied: Callable[[list[tuple[Any, int]]], None] | None = None,
         player_provider: PlayerProvider | None = None,
+        system_backend: str = "auto",
     ) -> None:
         self._run = runner
+        if system_backend == "auto":
+            # Detect only for the real runner; injected (test) runners default to wpctl.
+            system_backend = detect_system_backend() if runner is run_command else "wpctl"
+        if system_backend not in ("wpctl", "pactl"):
+            raise ValueError(f"unknown system volume backend {system_backend!r}")
+        self.system_backend = system_backend
         self.step_percent = step_percent
         self.on_change = on_change
         self.on_applied = on_applied
@@ -163,6 +186,13 @@ class Volume:
 
     # ------------------------------------------------------------------ reads
     async def _read_system(self) -> tuple[int, bool] | None:
+        if self.system_backend == "pactl":
+            rc, out = await self._run(["pactl", "get-sink-volume", PA_SINK])
+            level = parse_pactl_volume(out) if rc == 0 else None
+            if level is None:
+                return None
+            rc, out = await self._run(["pactl", "get-sink-mute", PA_SINK])
+            return level, rc == 0 and "yes" in out.lower()
         rc, out = await self._run(["wpctl", "get-volume", SINK])
         return parse_volume(out) if rc == 0 else None
 
@@ -208,10 +238,24 @@ class Volume:
         if steps > 0:
             parsed = await self._read_system() if not self.known or self.target != SYSTEM else (self.level, self.muted)
             if parsed is not None and parsed[1]:
-                await self._run(["wpctl", "set-mute", SINK, "0"])
+                await self._set_system_mute("0")
         amount = abs(steps) * self.step_percent
+        if self.system_backend == "pactl":
+            # pactl's relative steps don't cap at 100%: compute an absolute, clamped level.
+            current = await self._read_system()
+            base = current[0] if current is not None else self.level
+            new = max(0, min(100, base + (amount if steps > 0 else -amount)))
+            await self._run(["pactl", "set-sink-volume", PA_SINK, f"{new}%"])
+            return
         sign = "+" if steps > 0 else "-"
         await self._run(["wpctl", "set-volume", "-l", "1.0", SINK, f"{amount}%{sign}"])
+
+    async def _set_system_mute(self, value: str) -> None:
+        """value: "0", "1" or "toggle"."""
+        if self.system_backend == "pactl":
+            await self._run(["pactl", "set-sink-mute", PA_SINK, value])
+        else:
+            await self._run(["wpctl", "set-mute", SINK, value])
 
     async def apply_mute_toggle(self, target: Target | None = None) -> None:
         tgt = target or await self.resolve_target()
@@ -223,7 +267,7 @@ class Volume:
             for idx in m.indices:
                 await self._run(["pactl", "set-sink-input-mute", str(idx), value])
             return
-        await self._run(["wpctl", "set-mute", SINK, "toggle"])
+        await self._set_system_mute("toggle")
 
     # ------------------------------------------------------------------ queue
     def enqueue_step(self, conn: Any, ack_id: int, steps: int) -> None:

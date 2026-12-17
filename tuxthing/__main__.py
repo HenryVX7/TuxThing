@@ -18,7 +18,8 @@ import logging
 import signal
 import sys
 
-from . import __version__, config
+from . import config
+from .version import RESTART_EXIT_CODE, full_version, watch_for_upgrade
 
 log = logging.getLogger("tuxthing")
 
@@ -58,7 +59,7 @@ async def _await(aw):
     return await aw
 
 
-async def serve(port: int, use_device: bool = True) -> None:
+async def serve(port: int, use_device: bool = True) -> int:
     from aiohttp import web
 
     from .api import install_log_buffer
@@ -113,6 +114,14 @@ async def serve(port: int, use_device: bool = True) -> None:
         tasks.append(asyncio.ensure_future(device.run()))
 
     stop = asyncio.Event()
+    exit_code = 0
+
+    def _upgraded(old: str, new: str) -> None:
+        nonlocal exit_code
+        exit_code = RESTART_EXIT_CODE
+        stop.set()
+
+    tasks.append(asyncio.ensure_future(watch_for_upgrade(_upgraded)))
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -134,6 +143,7 @@ async def serve(port: int, use_device: bool = True) -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
     await mpris.stop()
     await runner.cleanup()
+    return exit_code
 
 
 def _device_call(name: str, *args, **kwargs) -> int:
@@ -182,7 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("command", nargs="?", default="serve", choices=COMMANDS, metavar="COMMAND",
                         help="one of: " + ", ".join(COMMANDS) + " (default: serve)")
-    parser.add_argument("--version", action="version", version=f"tuxthing {__version__}")
+    parser.add_argument("--version", action="version", version=f"tuxthing {full_version()}")
     parser.add_argument("--port", type=int, default=config.DEFAULT_PORT, help="local port (default 8780)")
     parser.add_argument("--no-device", action="store_true", help="serve: don't manage the Car Thing via adb")
     parser.add_argument("--device-only", action="store_true", help="setup: only set up the Car Thing")
@@ -222,10 +232,9 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "install-sleepd":
         return _device_call("install_sleepd", args.port, **_sleepd_kwargs())
     try:
-        asyncio.run(serve(args.port, use_device=not args.no_device))
+        return asyncio.run(serve(args.port, use_device=not args.no_device)) or 0
     except KeyboardInterrupt:
-        pass
-    return 0
+        return 0
 
 
 if __name__ == "__main__":

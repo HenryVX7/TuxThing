@@ -367,14 +367,24 @@ def test_packaged_mode_clean(env) -> None:
 
 def test_missing_deps(env) -> None:
     sysm, ctx, installs, tmp = env
-    ctx.which = lambda name: None
+    ctx.which = lambda name: "/usr/bin/pacman" if name == "pacman" else None
     ctx.module_available = lambda m: m != "dbus_next"
     rc, text = run_setup(ctx)
     assert rc == 1
     assert "sudo pacman -S android-tools" in text
-    assert "sudo pacman -S wireplumber" in text
+    assert "sudo pacman -S libpulse" in text                  # pactl is required
+    assert "wpctl not found: system volume uses pactl instead" in text  # wpctl is optional
     assert "Python modules missing: dbus_next" in text
     assert installs == []                                     # no adb → no device steps
+
+
+def test_install_hints_follow_the_package_manager() -> None:
+    def only(pm):
+        return lambda name: f"/usr/bin/{pm}" if name == pm else None
+    assert st.install_hint(only("apt"), "adb", "aiohttp") == "sudo apt install adb python3-aiohttp"
+    assert st.install_hint(only("dnf"), "pactl") == "sudo dnf install pulseaudio-utils"
+    assert st.install_hint(only("zypper"), "dbus_next") == "sudo zypper install python3-dbus-next"
+    assert st.install_hint(lambda n: None, "adb") == "install adb with your package manager"
 
 
 def test_timings_default_without_config(env) -> None:

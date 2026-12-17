@@ -18,10 +18,26 @@ TuxThing turns a Spotify Car Thing into a desk screen for your Linux PC. A small
 ## Requirements
 
 - A Car Thing flashed with DeskThing or ThingLabs firmware. TuxThing does not flash firmware; follow the [DeskThing guide](https://deskthing.app) or [superbird-tool](https://github.com/Car-Thing-Hax-Community/superbird-tool) first.
-- Linux with PipeWire and a systemd user session. The package targets Arch.
+- Linux with PipeWire or PulseAudio, Python 3.11 or newer, and a systemd user session. See [Supported distributions](#supported-distributions).
 - Close the DeskThing desktop app before you start. It ships its own `adb`, and the two fight over the device.
 
+## Supported distributions
+
+I have tested TuxThing on Arch Linux only. The other rows come from what TuxThing needs: Python 3.11 or newer, PipeWire or PulseAudio, a systemd user session, `adb` and udev. If you try one, open an issue with what happened.
+
+| Distribution | Status | How to install |
+|---|---|---|
+| Arch, EndeavourOS, CachyOS, Manjaro | Tested on Arch | Arch package |
+| Fedora 39 and newer | Expected to work | From source |
+| Debian 12+, Ubuntu 24.04+, Linux Mint 22+, Pop!_OS 24.04 | Expected to work | From source |
+| openSUSE Tumbleweed | Expected to work | From source |
+| Ubuntu 22.04, Linux Mint 21 | Needs Python 3.11 | From source, with a newer Python |
+| NixOS, Fedora Silverblue, Bazzite, SteamOS | Needs extra work | Add the udev rule through your system configuration |
+| Distros without systemd (Void, Alpine, Artix, Gentoo with OpenRC) | Runs, without service management | Start `tuxthing serve` from your init system; `tuxthing setup` can't manage the service |
+
 ## Install
+
+### Arch
 
 ```sh
 git clone https://github.com/HenryVX7/TuxThing.git
@@ -35,6 +51,29 @@ Plug in the Car Thing, then run setup as your normal user:
 ```sh
 tuxthing setup
 ```
+
+### Other distributions (from source)
+
+Install the dependencies. Package names can differ between releases.
+
+```sh
+sudo dnf install python3-aiohttp python3-dbus-next android-tools pulseaudio-utils      # Fedora
+sudo apt install python3-aiohttp python3-dbus-next adb pulseaudio-utils               # Debian, Ubuntu, Mint
+sudo zypper install python3-aiohttp python3-dbus-next android-tools pulseaudio-utils  # openSUSE
+```
+
+Clone into `~/Applications/tuxthing`, since the user service from a checkout expects that path. Then install the udev rule and run setup from the checkout:
+
+```sh
+git clone https://github.com/HenryVX7/TuxThing.git ~/Applications/tuxthing
+cd ~/Applications/tuxthing
+python3 -m venv --system-site-packages .venv && .venv/bin/pip install --no-deps -e .
+sudo install -m644 packaging/arch/60-tuxthing.rules /etc/udev/rules.d/60-tuxthing.rules
+sudo udevadm control --reload-rules
+.venv/bin/tuxthing setup
+```
+
+### What setup does
 
 Setup enables the user service, waits for the Car Thing, installs the loader page and sleep daemon on it, turns off the unused stock apps, and checks the result. You can run it again at any time. Run `tuxthing doctor` when something looks wrong; it explains each problem and how to fix it.
 
