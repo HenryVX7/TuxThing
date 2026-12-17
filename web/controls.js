@@ -456,6 +456,8 @@
     var cfg = mergeConfig(DEFAULT_CONFIG, opts.config);
     var device = !!opts.device;
     var connected = false;
+    var offlineSince = t0;
+    var lastStateAt = t0;
     var offset = typeof opts.timeOffset === 'number' && isFinite(opts.timeOffset) ? opts.timeOffset : 0;
     var tzOffsetMin = typeof opts.tzOffsetMinutes === 'number' && isFinite(opts.tzOffsetMinutes) ? opts.tzOffsetMinutes : null;
 
@@ -468,12 +470,13 @@
     var player = null; // local copy; position may be optimistic during/after seek
     var mic = null;    // {present, muted, name} | null
 
-    var page = 'nowplaying';
+    var resume = (device && opts.resume) || {};
+    var page = PAGES.indexOf(resume.page) >= 0 ? resume.page : 'nowplaying';
     var pages = PAGES.slice(); // enabled pages (hello.config.pages)
     var pageDir = 1;
     var lyricsOff = false;
-    var clockAuto = false;
-    var dimmed = false;
+    var clockAuto = resume.clockAuto === true;
+    var dimmed = resume.dimmed === true;
     var notPlayingSince = t0;
     var lastInputAt = t0;
 
@@ -1182,6 +1185,7 @@
 
     function onHello(msg, now) {
       updateOffset(msg, now);
+      lastStateAt = now;
       if (msg && msg.config) cfg = mergeConfig(cfg, msg.config);
       connected = true;
       pendingVol = []; // acks are per connection
@@ -1192,6 +1196,7 @@
 
     function onState(msg, now) {
       if (!msg) return;
+      lastStateAt = now;
       updateOffset(msg, now);
       var before = hasState ? volumeDisplay() : null;
 
@@ -1348,6 +1353,7 @@
     }
 
     function onDisconnect(now) {
+      if (connected) offlineSince = now;
       connected = false;
       pendingVol = [];
       seek = null;
@@ -1501,6 +1507,11 @@
       isScrubbing: function () { return !!scrub; },
       isArmed: function () { return armed; },
       isConnected: function () { return connected; },
+      recoveryDue: function (now) {
+        // Silence for several periodic states can mean a half-open USB tunnel.
+        return device && (connected ? now - lastStateAt >= 30000 : now - offlineSince >= 15000);
+      },
+      recoveryState: function () { return { page: page, clockAuto: clockAuto, dimmed: dimmed }; },
       pendingVolume: function () { return pendingVol.slice(); },
       volumeDisplay: volumeDisplay,
       positionMs: positionMs

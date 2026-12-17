@@ -7,6 +7,20 @@
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+<nav id="preview-nav" aria-label="Desktop preview">
+  <a href="/settings">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg>
+    Back to settings
+  </a>
+  <strong>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>
+    Desktop preview
+  </strong>
+  <button id="help-toggle" type="button" aria-controls="help" aria-expanded="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="1" y="5" width="22" height="14" rx="2"/><path d="M5 9h.1M9.6 9h.1M14.3 9h.1M19 9h.1M5 12h.1M9.6 12h.1M14.3 12h.1M19 12h.1M8 15h8"/></svg>
+    Keyboard controls
+  </button>
+</nav>
 <div id="stage" class="view-clock">
   <div id="bg"><img id="bg-img" alt=""></div>
 
@@ -124,19 +138,23 @@
   <div id="dim"></div>
 </div>
 
-<div id="help">
-  <span class="k">1</span> prev
-  <span class="k">2</span> play/pause (hold: mute)
-  <span class="k">3</span> next
-  <span class="k">4</span> switch player
-  (hold <span class="k">1</span><span class="k">3</span><span class="k">4</span>: macro)
-  <span class="k">M</span> mic mute
-  <span class="k">Enter</span> play/pause (hold: seek)
-  <span class="k">Esc</span> back
-  <span class="k">&uarr;&rarr;</span>/<span class="k">&darr;&larr;</span>/wheel knob
-  <span class="k">PgUp</span>/<span class="k">PgDn</span> or <span class="k">[</span>/<span class="k">]</span> page &middot; drag to swipe, click art/bar/volume
-  <button id="help-close" type="button" title="Hide">&times;</button>
-</div>
+<aside id="help" aria-label="Keyboard controls" hidden>
+  <div>
+    <h2>Playback</h2>
+    <div><kbd>1</kbd> Previous track &nbsp; <kbd>3</kbd> Next track</div>
+    <div><kbd>2</kbd> Play / pause &middot; hold to mute</div>
+    <div><kbd>4</kbd> Switch player &nbsp; <kbd>M</kbd> Toggle mic mute</div>
+    <div>Hold <kbd>1</kbd> <kbd>3</kbd> or <kbd>4</kbd> to run a macro</div>
+  </div>
+  <div>
+    <h2>Navigation</h2>
+    <div><kbd>PgUp</kbd> <kbd>PgDn</kbd> or <kbd>[</kbd> <kbd>]</kbd> Switch pages</div>
+    <div><kbd>&larr;</kbd> <kbd>&darr;</kbd> <kbd>&uarr;</kbd> <kbd>&rarr;</kbd> or scroll to turn the knob</div>
+    <div><kbd>Enter</kbd> Play / pause &middot; hold to seek</div>
+    <div><kbd>Esc</kbd> Back / cancel seek</div>
+  </div>
+  <p>Drag across the preview to swipe. Click the artwork, progress bar or volume indicator to interact.</p>
+</aside>
 
 <script src="/static/controls.js"></script>
 <script src="/static/app.js"></script>

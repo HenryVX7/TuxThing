@@ -2,7 +2,8 @@
 
 Security (mandatory, every /api request and the token-bearing /settings page):
 - ``Host`` must be ``127.0.0.1:<port>`` or ``localhost:<port>`` (anti DNS-rebinding),
-- /api: header ``X-TuxThing-Token`` must equal the per-process token (constant time),
+- /api: ``X-TuxThing-Token`` (second offered subprotocol on the mirror WebSocket)
+  must equal the per-process token (constant time),
 - if an ``Origin`` header is present it must be ``http://127.0.0.1:<port>`` or
   ``http://localhost:<port>``,
 - never any CORS headers. Anything else -> 403.
@@ -106,6 +107,13 @@ def origin_ok(request: web.Request) -> bool:
 
 def token_ok(request: web.Request) -> bool:
     given = request.headers.get(TOKEN_HEADER, "")
+    if request.path == "/api/device/mirror":
+        # Browser WebSockets cannot set custom headers. Never put credentials in URLs
+        # or echo them as the selected protocol.
+        protocol, _, given = request.headers.get("Sec-WebSocket-Protocol", "").partition(",")
+        if protocol != "tuxthing":
+            return False
+        given = given.strip()
     return hmac.compare_digest(given.encode(), request.app[TOKEN_KEY].encode())
 
 
@@ -276,7 +284,16 @@ async def api_test_macro(request: web.Request) -> web.Response:
         if msg.get("phase") == "failed" or msg.get("type") == "toast":
             failed.set()
 
-    started = await hub.macros.run(slot, report)
+    if request.can_read_body:
+        body = await _json_body(request)
+        if not isinstance(body, dict) or not isinstance(body.get("expected"), str):
+            return web.json_response({"error": "expected a saved command"}, status=400)
+        try:
+            started = await hub.macros.run(slot, report, expected=body["expected"])
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=409)
+    else:
+        started = await hub.macros.run(slot, report)
     if started:
         # Give quick failures (typo, missing binary) a moment to show up.
         try:
@@ -335,6 +352,69 @@ async def api_screenshot(request: web.Request) -> web.Response:
     return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "no-store"})
 
 
+class Mirror:
+    """One device stream, with a single pending frame per viewer."""
+
+    def __init__(self, hub):
+        self.hub = hub
+        self.viewers = {}
+        self.latest = None
+        self.task = None
+
+    def publish(self, frame):
+        self.latest = frame
+        for queue in self.viewers.values():
+            if queue.full():
+                queue.get_nowait()
+            queue.put_nowait(frame)
+
+    async def capture(self):
+        try:
+            await self.hub.device_module.screencast(self.publish)
+        except Exception as exc:
+            log.debug("mirror unavailable: %s", exc)
+        self.publish(None)
+
+    async def send(self, ws, queue):
+        try:
+            while (frame := await queue.get()) is not None:
+                await ws.send_bytes(frame)
+                await asyncio.sleep(0.2)
+        finally:
+            await ws.close()
+
+    async def watch(self, request):
+        ws = web.WebSocketResponse(protocols=("tuxthing",), heartbeat=15)
+        await ws.prepare(request)
+        if not getattr(self.hub.device, "connected", False):
+            await ws.close(code=4004)
+            return ws
+        queue = asyncio.Queue(maxsize=1)
+        self.viewers[ws] = queue
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self.capture())
+        elif self.latest is not None:
+            queue.put_nowait(self.latest)
+        sender = asyncio.create_task(self.send(ws, queue))
+        try:
+            async for _ in ws:
+                break  # receive-only for clients
+        finally:
+            del self.viewers[ws]
+            sender.cancel()
+            pending = [sender]
+            if not self.viewers and self.task is not None:
+                task, self.task = self.task, None
+                self.latest = None
+                task.cancel()
+                pending.append(task)
+            await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
+        return ws
+
+    async def shutdown(self, app):
+        await asyncio.gather(*(ws.close() for ws in list(self.viewers)))
+
+
 DEVICE_ACTIONS = {
     "reinstall": ("install_loader", "Loader re-installed"),
     "restore-stock": ("restore_stock_daemons", "Stock daemons restored"),
@@ -389,5 +469,8 @@ def setup(app: web.Application, hub, token: str | None = None, log_buffer: LogBu
     r.add_get("/api/mics", api_mics)
     r.add_get("/api/logs", api_logs)
     r.add_get("/api/device/screenshot", api_screenshot)
+    mirror = Mirror(hub)
+    r.add_get("/api/device/mirror", mirror.watch)
+    app.on_shutdown.append(mirror.shutdown)
     r.add_post("/api/device/{action}", api_device_action)
     return token

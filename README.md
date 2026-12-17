@@ -125,23 +125,20 @@ When the screen shows the idle clock or sits dimmed, your first touch or press w
 
 ## Settings
 
-Open **TuxThing Settings** from your app menu, or go to <http://127.0.0.1:8780/settings>. Changes apply as you type.
+Open **TuxThing Settings** from your app menu, or go to <http://127.0.0.1:8780/settings>. Press `/` to search for a setting. Try `volume step` or `sleep`.
 
-- Knob step, knob target (player or system), seek step, idle clock and dim timers, sleep timer
-- Microphone for the M button
-- Lyrics and stats on or off
-- Macros, with a Test button
-- Device actions: reinstall, turn the stock apps off or on, reboot
-- Live screen mirror and recent logs
+In **Overview**, you can watch the live screen or pause the mirror. Choose **Open desktop preview** to try the controls with your mouse and keyboard. Use **Back to settings** to return in the same tab.
 
 ![Settings page with status and a live mirror of the Car Thing](docs/screenshots/settings.png)
 
 <details>
-<summary>More of the settings page: timers, microphone, features and macros</summary>
+<summary>Button macros</summary>
 
-![Settings page: knob, idle, microphone, features and macros](docs/screenshots/settings-macros.png)
+![Macros for buttons 1, 3 and 4](docs/screenshots/settings-macros.png)
 
 </details>
+
+You can change the knob, timers, microphone and screen pages without pressing Save. For button commands, choose **Save macros** or **Discard changes**. **Test** runs the saved command on your PC.
 
 TuxThing stores settings in `~/.config/tuxthing/config.toml` and macros in `~/.config/tuxthing/macros.toml`. You can edit both by hand; the service picks up changes within 2 seconds.
 

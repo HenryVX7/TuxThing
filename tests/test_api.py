@@ -5,6 +5,7 @@ import logging
 import tomllib
 
 import pytest
+from aiohttp import WSServerHandshakeError
 
 from tuxthing import __version__
 from tuxthing.api import LogBuffer
@@ -143,7 +144,9 @@ async def test_macros_get_put_test(env):
     on_disk = tomllib.loads(env["macros_path"].read_text())["macros"]
     assert set(on_disk) == {"3", "4"}
 
-    r = await c.post("/api/macros/test/4", headers=hdr(c))
+    r = await c.post("/api/macros/test/4", headers=hdr(c), json={"expected": "true"})
+    assert r.status == 409
+    r = await c.post("/api/macros/test/4", headers=hdr(c), json={"expected": "exit 7"})
     assert await r.json() == {"phase": "failed", "code": 7}
     r = await c.post("/api/macros/test/1", headers=hdr(c))
     assert (await r.json())["phase"] == "not_set"
@@ -214,6 +217,49 @@ async def test_screenshot_cached_and_404(env):
     env["device"].connected = False
     r = await c.get("/api/device/screenshot", headers=hdr(c))
     assert r.status == 404
+
+
+async def test_mirror_auth_and_disconnect(env):
+    c = env["client"]
+    path = "/api/device/mirror"
+    for token, origin in [("invalid", None), (TOKEN, "http://evil.example")]:
+        with pytest.raises(WSServerHandshakeError) as err:
+            await c.ws_connect(path, protocols=("tuxthing", token), origin=origin)
+        assert err.value.status == 403
+    env["device"].connected = False
+    ws = await c.ws_connect(path, protocols=("tuxthing", TOKEN))
+    assert ws.protocol == "tuxthing"
+    await ws.receive(timeout=1)
+    assert ws.close_code == 4004
+
+
+async def test_mirror_shares_capture_and_keeps_last_frame(env):
+    c = env["client"]
+    streams = []
+    stopped = asyncio.Event()
+
+    async def screencast(publish):
+        streams.append(publish)
+        try:
+            publish(b"first")
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    env["device_module"].screencast = screencast
+    path = "/api/device/mirror"
+    a = await c.ws_connect(path, protocols=("tuxthing", TOKEN))
+    assert await a.receive_bytes(timeout=1) == b"first"
+    b = await c.ws_connect(path, protocols=("tuxthing", TOKEN))
+    assert await b.receive_bytes(timeout=1) == b"first"
+    assert len(streams) == 1
+    await a.close()
+    streams[0](b"transient")
+    streams[0](b"final")
+    assert await b.receive_bytes(timeout=1) == b"final"
+    assert not stopped.is_set()
+    await b.close()
+    await asyncio.wait_for(stopped.wait(), 1)
 
 
 async def test_device_actions(env):

@@ -218,13 +218,15 @@ class Macros:
         return self.macros.get(slot)
 
     # ----------------------------------------------------------------- run
-    async def run(self, slot: int, report: Report) -> bool:
+    async def run(self, slot: int, report: Report, *, expected: str | None = None) -> bool:
         """Run macro ``slot``; ``report`` gets toast / macro_result messages.
 
         Returns once the macro is started (the failure watch continues in the
         background). Returns False if the slot is unconfigured or spawn failed.
         """
         macro = self.get(slot)
+        if expected is not None and (macro is None or macro.command != expected):
+            raise ValueError("Saved command changed. Reload settings before testing.")
         if macro is None:
             await report({"type": "toast", "text": f"Macro {slot} not set"})
             return False

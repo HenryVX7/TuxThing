@@ -1529,6 +1529,44 @@ def _clear_forwards():
 
 
 @pytest.mark.asyncio
+async def test_screencast_ack_and_stop(fake: FakeAdb) -> None:
+    stopped = asyncio.Event()
+    jpeg = b"\xff\xd8frame\xff\xd9"
+
+    class Cast(FakeCdp):
+        async def ws(self, request):
+            ws = _web.WebSocketResponse()
+            await ws.prepare(request)
+            start = await ws.receive_json()
+            assert start["method"] == "Page.startScreencast"
+            assert start["params"]["format"] == "jpeg"
+            await ws.send_json({"id": start["id"], "result": {}})
+            for sid in (7, 8):
+                await ws.send_json({"method": "Page.screencastFrame", "params": {
+                    "sessionId": sid, "data": _b64.b64encode(jpeg).decode()}})
+                ack = await ws.receive_json()
+                assert ack["method"] == "Page.screencastFrameAck"
+                assert ack["params"]["sessionId"] == sid
+            assert (await ws.receive_json())["method"] == "Page.stopScreencast"
+            stopped.set()
+            return ws
+
+    cdp = Cast()
+    fake.cdp_port = await cdp.start()
+    fake.add(SERIAL, hint=True)
+    frames = asyncio.Queue()
+    task = asyncio.create_task(dev.screencast(frames.put_nowait, runner=fake))
+    try:
+        for _ in range(2):
+            assert await asyncio.wait_for(frames.get(), 2) == jpeg
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await cdp.stop()
+    assert stopped.is_set()
+
+
+@pytest.mark.asyncio
 async def test_screenshot_via_cdp_reuses_forward(fake: FakeAdb) -> None:
     cdp = FakeCdp()
     fake.cdp_port = await cdp.start()

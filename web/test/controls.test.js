@@ -7,6 +7,20 @@ const CTP = require('../controls.js');
 const T0 = 1000000;
 const SERVER_T0 = 1797444437563;
 
+test('device recovery waits through failed retries and ignores stale health replies', () => {
+  const ctl = CTP.createControls({ device: true, now: T0 });
+  ctl.onHello({}, T0);
+  ctl.onDisconnect(T0 + 1000);
+  ctl.onDisconnect(T0 + 12000);
+  assert.strictEqual(ctl.recoveryDue(T0 + 15000), false);
+  assert.strictEqual(ctl.recoveryDue(T0 + 16000), true);
+  ctl.onHello({}, T0 + 16100);
+  assert.strictEqual(ctl.recoveryDue(T0 + 16200), false);
+  ctl.onDisconnect(T0 + 16300);
+  assert.strictEqual(ctl.recoveryDue(T0 + 16400), false);
+  assert.strictEqual(CTP.createControls({ now: T0 }).recoveryDue(T0 + 60000), false);
+});
+
 function mkPlayer(over) {
   return Object.assign({
     id: 'org.mpris.MediaPlayer2.spotify', name: 'Spotify', status: 'Playing',
@@ -308,6 +322,31 @@ test('seek abandoned if track changes; optimistic position kept while seeking', 
 });
 
 // ------------------------------------------------------------------ clock / wake / dim
+
+test('recovery preserves the idle clock, backlight and wake-only input', () => {
+  const paused = { player: mkPlayer({ status: 'Paused' }) };
+  const old = setup({ device: true, state: paused });
+  const now = T0 + 600000;
+  old.tick(now);
+  const ctl = CTP.createControls({ device: true, resume: old.recoveryState(), now });
+  ctl.onHello({}, now);
+  ctl.onState(mkState(paused), now);
+  assert.strictEqual(ctl.render(now).clockAuto, true);
+  assert(ctl.takeCommands().some(c => c.type === 'backlight' && !c.on));
+  ctl.knob(1, now + 1);
+  assert.deepStrictEqual(ctl.takeCommands(), [{ type: 'backlight', on: true }]);
+});
+
+test('stalled established socket recovers unless a fresh state arrives', () => {
+  const ctl = setup({ device: true });
+  ctl.pageStep(1, T0 + 5);
+  assert.strictEqual(ctl.recoveryDue(T0 + 29999), false);
+  assert.strictEqual(ctl.recoveryDue(T0 + 30000), true);
+  const fresh = CTP.createControls({ device: true, resume: ctl.recoveryState() });
+  assert.strictEqual(fresh.getPage(), 'lyrics');
+  ctl.onState(mkState(), T0 + 30001);
+  assert.strictEqual(ctl.recoveryDue(T0 + 30002), false);
+});
 
 test('auto-clock after 30 s paused, returns to now-playing on play', () => {
   const ctl = setup({ state: { player: mkPlayer({ status: 'Paused' }) } });

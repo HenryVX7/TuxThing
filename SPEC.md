@@ -234,7 +234,8 @@ stats = true             # false = stats page hidden
 - Served on the same 127.0.0.1 server. `GET /settings` → `web/settings/index.html` with a per-process random
   token injected (e.g. `<meta name="tuxthing-token" content="…">`). Static assets under `/static/settings/…`.
 - Every `/api/*` request MUST: have `Host` = `127.0.0.1:<port>` or `localhost:<port>` (anti DNS-rebinding);
-  carry header `X-TuxThing-Token: <token>` (constant-time compare); if an `Origin` header is present it must be
+  carry header `X-TuxThing-Token: <token>` (mirror WebSocket: `Sec-WebSocket-Protocol: tuxthing, <token>`
+  instead, negotiating only `tuxthing`; constant-time compare); if an `Origin` header is present it must be
   `http://127.0.0.1:<port>` or `http://localhost:<port>`. No CORS headers ever. Otherwise 403.
   The Car Thing UI (`/`, `/ws`, `/art`, `/icon`, `/static`) is unchanged and does not use `/api`.
 - Endpoints (JSON):
@@ -242,11 +243,14 @@ stats = true             # false = stats page hidden
     current_player, volume: <state.volume>, mic: <state.mic>, clients: n}`
   - `GET /api/config` / `PUT /api/config` (full or partial object; validated + clamped; returns saved config)
   - `GET /api/macros` / `PUT /api/macros` (`{"1": {"label","command"}, "3": …, "4": …}`; empty command = unset)
-  - `POST /api/macros/test/{slot}` → runs it, returns `{phase, code?}` like macro_result
+  - `POST /api/macros/test/{slot}` → runs it, returns `{phase, code?}` like macro_result.
+    Settings sends `{expected: command}`; return 409 without running if the saved command changed.
   - `GET /api/mics` → `[{name, description, is_default, muted}]` (non-monitor sources)
   - `GET /api/logs?n=200` → recent log lines from an in-memory ring buffer (no journal dependency)
   - `GET /api/device/screenshot` → `image/png` of the Car Thing screen (via agent B's `device.screenshot()`),
-    404 when not connected. Cache ≥ 1 s so polling every 2 s is cheap.
+    404 when not connected. Cache ≥ 1 s.
+  - `WS /api/device/mirror` → binary JPEG frames, up to 5 fps per viewer. Visible settings panels share
+    one CDP screencast. Stop it when the last viewer leaves.
   - `POST /api/device/{reinstall,restore-stock,disable-stock,reboot}` → `{ok, message}` (calls agent B's functions)
 
 ### Device / setup / packaging (owner: agent B)

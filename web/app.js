@@ -31,8 +31,17 @@
 
   var storedOffset = parseFloat(lsGet(OFFSET_KEY));
   var storedTz = parseFloat(lsGet(TZ_KEY));
+  var resume = null;
+  if (isDevice) {
+    try {
+      var saved = sessionStorage.getItem('ctp.recovery');
+      sessionStorage.removeItem('ctp.recovery');
+      resume = JSON.parse(saved);
+    } catch (e) { /* storage unavailable */ }
+  }
   var ctl = CTP.createControls({
     device: isDevice,
+    resume: resume,
     timeOffset: isFinite(storedOffset) ? storedOffset : 0,
     tzOffsetMinutes: isFinite(storedTz) ? storedTz : undefined,
     now: Date.now()
@@ -62,7 +71,7 @@
     sTemp: $('s-temp'), sTempSub: $('s-temp-sub'), spTemp: $('sp-temp'),
     sGpu: $('s-gpu'), sGpuSub: $('s-gpu-sub'), spGpu: $('sp-gpu'), cardGpu: $('card-gpu'),
     sRam: $('s-ram'), sRamSub: $('s-ram-sub'), spRam: $('sp-ram'),
-    help: $('help'), helpClose: $('help-close')
+    help: $('help'), helpToggle: $('help-toggle'), previewNav: $('preview-nav')
   };
 
   // Last-written values, so we only touch the DOM when something changed.
@@ -661,10 +670,31 @@
     };
   }
 
+  // After an adb tunnel restart Chromium can stall during the WS handshake
+  // without firing onclose. Reload only if the PC is reachable again.
+  if (isDevice) {
+    setInterval(function () {
+      if (!ctl.recoveryDue(Date.now())) return;
+      var probe = new XMLHttpRequest();
+      probe.open('GET', '/health');
+      probe.timeout = 3000;
+      probe.onload = function () {
+        if (probe.status === 200 && probe.responseText === 'ok' && ctl.recoveryDue(Date.now())) {
+          try {
+            sessionStorage.setItem('ctp.recovery', JSON.stringify(ctl.recoveryState()));
+          } catch (e) { /* still recover when storage is unavailable */ }
+          location.reload();
+        }
+      };
+      probe.send();
+    }, 5000);
+  }
+
   // ------------------------------------------------------------------ keys / knob
 
   var PREVIEW_KNOB = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1 };
   var PREVIEW_PAGE = { PageDown: 1, BracketRight: 1, PageUp: -1, BracketLeft: -1 };
+  var previewHeld = Object.create(null);
 
   function after() {
     flush();
@@ -672,6 +702,11 @@
   }
 
   document.addEventListener('keydown', function (e) {
+    if (!isDevice) {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.isComposing) return;
+      if (el.previewNav.contains(e.target) && (e.key === 'Enter' || e.key === ' ' ||
+          e.code === 'Enter' || e.code === 'Space')) return;
+    }
     var now = Date.now();
     if (!isDevice && PREVIEW_KNOB[e.code]) {
       e.preventDefault();
@@ -686,6 +721,7 @@
       return;
     }
     if (ctl.keyDown(e.code, !!e.repeat, now)) {
+      if (!isDevice) previewHeld[e.code] = true;
       e.preventDefault();
       after();
       // fire long-press precisely at the threshold
@@ -694,6 +730,11 @@
   }, true);
 
   document.addEventListener('keyup', function (e) {
+    // Release only presses we claimed, even if focus moved during a hold.
+    if (!isDevice) {
+      if (!previewHeld[e.code]) return;
+      delete previewHeld[e.code];
+    }
     if (ctl.keyUp(e.code, Date.now())) {
       e.preventDefault();
       after();
@@ -701,11 +742,14 @@
   }, true);
 
   document.addEventListener('wheel', function (e) {
+    if (!isDevice && (e.ctrlKey || !el.stage.contains(e.target))) return;
     e.preventDefault();
     if (ctl.wheel(e.deltaX, e.deltaY, Date.now())) after();
   }, { passive: false, capture: true });
 
-  document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+  document.addEventListener('contextmenu', function (e) {
+    if (isDevice || !el.previewNav.contains(e.target)) e.preventDefault();
+  });
   document.addEventListener('selectstart', function (e) { e.preventDefault(); });
 
   // ------------------------------------------------------------------ touch / mouse
@@ -745,6 +789,7 @@
   var lastTouchAt = -Infinity;
 
   function down(clientX, clientY) {
+    if (!isDevice && el.previewNav.contains(document.activeElement)) document.activeElement.blur();
     if (pg.anim) finishSlide(); // touching a sliding page settles it first
     var pt = stagePoint(clientX, clientY);
     var hit = hitTest(pt);
@@ -818,13 +863,17 @@
     if (pointerActive && touchId === null && e.button === 0) up(e.clientX, e.clientY);
   });
 
-  // ------------------------------------------------------------------ help strip
+  // ------------------------------------------------------------------ desktop preview
 
   if (!isDevice) {
-    if (lsGet(HELP_KEY) === '1') el.help.className = 'hidden';
-    el.helpClose.addEventListener('click', function () {
-      el.help.className = 'hidden';
-      lsSet(HELP_KEY, '1');
+    document.title = 'Desktop preview · tuxthing';
+    el.help.hidden = lsGet(HELP_KEY) === '1';
+    el.helpToggle.setAttribute('aria-expanded', String(!el.help.hidden));
+    el.helpToggle.addEventListener('click', function () {
+      el.help.hidden = !el.help.hidden;
+      el.helpToggle.setAttribute('aria-expanded', String(!el.help.hidden));
+      lsSet(HELP_KEY, el.help.hidden ? '1' : '0');
+      if (!el.help.hidden) el.help.scrollIntoView({ block: 'nearest' });
     });
   }
 

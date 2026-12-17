@@ -37,6 +37,7 @@ import shlex
 import sys
 import tempfile
 import time
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -856,7 +857,8 @@ def _pick_target(targets: list[dict]) -> dict | None:
     return None
 
 
-async def _cdp_capture(port: int) -> bytes:
+@asynccontextmanager
+async def _cdp_page(port: int):
     import aiohttp
     from yarl import URL
 
@@ -869,18 +871,54 @@ async def _cdp_capture(port: int) -> bytes:
         # The URL names whatever host:port Chromium thinks it has: point it at our forward.
         ws_url = URL(target["webSocketDebuggerUrl"]).with_host("127.0.0.1").with_port(port)
         async with session.ws_connect(ws_url, max_msg_size=64 * 1024 * 1024) as ws:
-            await ws.send_str(json.dumps({"id": 1, "method": "Page.captureScreenshot",
-                                          "params": {"format": "png"}}))
-            async for msg in ws:
-                if msg.type != aiohttp.WSMsgType.TEXT:
-                    raise RuntimeError(f"DevTools websocket closed ({msg.type})")
-                data = json.loads(msg.data)
-                if data.get("id") != 1:
-                    continue                     # events
-                if "error" in data:
-                    raise RuntimeError(f"captureScreenshot: {data['error']}")
-                return base64.b64decode(data["result"]["data"])
+            yield ws
+
+
+async def _cdp_capture(port: int) -> bytes:
+    async with _cdp_page(port) as ws:
+        await ws.send_json({"id": 1, "method": "Page.captureScreenshot",
+                            "params": {"format": "png"}})
+        async for msg in ws:
+            data = msg.json()
+            if data.get("id") != 1:
+                continue
+            if "error" in data:
+                raise RuntimeError(f"captureScreenshot: {data['error']}")
+            return base64.b64decode(data["result"]["data"])
         raise RuntimeError("DevTools websocket closed")
+
+
+async def screencast(publish: Callable[[bytes], None], *, adb: str = "adb",
+                     runner: Runner | None = None) -> None:
+    """Push JPEGs on repaint until cancelled. A static page can be silent indefinitely."""
+    a = _Adb(adb, runner)
+    async with asyncio.timeout(SCREENSHOT_TIMEOUT) as startup:
+        serial = await _find_superbird(a)
+        port = await _ensure_forward(a, serial, rebind=True)
+        if port is None:
+            raise RuntimeError("DevTools forward unavailable")
+        async with _cdp_page(port) as ws:
+            await ws.send_json({"id": 1, "method": "Page.startScreencast",
+                                "params": {"format": "jpeg", "quality": 60}})
+            seq = 1
+            try:
+                async for msg in ws:
+                    event = msg.json()
+                    if "error" in event:
+                        raise RuntimeError(f"screencast: {event['error']}")
+                    if event.get("method") != "Page.screencastFrame":
+                        continue
+                    if seq == 1:
+                        startup.reschedule(None)
+                    frame = event["params"]
+                    publish(base64.b64decode(frame["data"], validate=True))
+                    seq += 1
+                    await ws.send_json({"id": seq, "method": "Page.screencastFrameAck",
+                                        "params": {"sessionId": frame["sessionId"]}})
+            finally:
+                if not ws.closed:
+                    with suppress(OSError, RuntimeError):
+                        await ws.send_json({"id": seq + 1, "method": "Page.stopScreencast"})
 
 
 async def screenshot(serial: str | None = None, adb: str = "adb", *,

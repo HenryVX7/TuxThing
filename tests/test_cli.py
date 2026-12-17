@@ -1,5 +1,7 @@
 import sys
+import tomllib
 import types
+from pathlib import Path
 
 import pytest
 
@@ -12,7 +14,8 @@ def test_version(capsys):
         cli.main(["--version"])
     assert e.value.code == 0
     assert capsys.readouterr().out.strip() == f"tuxthing {tuxthing.__version__}"
-    assert tuxthing.__version__ == "0.1.0"
+    metadata = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    assert tuxthing.__version__ == tomllib.loads(metadata.read_text())["project"]["version"]
 
 
 def test_flag_validation():
