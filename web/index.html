@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=800, height=480, initial-scale=1, user-scalable=no">
+<title>tuxthing</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="stage" class="view-clock">
+  <div id="bg"><img id="bg-img" alt=""></div>
+
+  <!-- pages slide inside #track (translate3d); #bg and the overlays below stay fixed -->
+  <div id="track">
+  <div id="pg-nowplaying" class="page">
+  <div id="np" class="view">
+    <div id="art">
+      <img id="art-img" alt="">
+      <div id="art-fallback">
+        <img id="art-icon" alt="">
+        <div id="art-name"></div>
+      </div>
+    </div>
+    <div id="info">
+      <div id="title"></div>
+      <div id="artist"></div>
+      <div id="album"></div>
+      <div id="progress">
+        <div id="bar"><div id="bar-fill"></div></div>
+        <div id="times"><span id="elapsed">0:00</span><span id="seek-badge">Seek</span><span id="seek-hint">&lt; Seek &gt;</span><span id="total">-:--</span></div>
+      </div>
+      <div id="meta">
+        <svg id="ic-status" class="ic" viewBox="0 0 24 24" aria-hidden="true">
+          <path id="ic-play" d="M8 5v14l11-7z"/>
+          <path id="ic-pause" d="M6 5h4v14H6zM14 5h4v14h-4z"/>
+          <path id="ic-stop" d="M6 6h12v12H6z"/>
+        </svg>
+        <span id="player-name"></span>
+      </div>
+    </div>
+  </div>
+
+  <div id="clock-view" class="view">
+    <div id="big-time"></div>
+    <div id="big-date"></div>
+  </div>
+  </div>
+  <div id="pg-lyrics" class="page">
+  <div id="lyrics-view" class="view">
+    <div id="ly-head">
+      <div id="ly-art"><img id="ly-art-img" alt=""></div>
+      <div id="ly-title"></div>
+      <div id="ly-artist"></div>
+    </div>
+    <div id="ly-viewport">
+      <div id="ly-lines"></div>
+      <div id="ly-status"></div>
+    </div>
+  </div>
+
+  </div>
+  <div id="pg-stats" class="page">
+  <div id="stats-view" class="view">
+    <div class="card" id="card-cpu">
+      <div class="c-label">CPU</div>
+      <div class="c-big" id="s-cpu">&mdash;</div>
+      <div class="c-sub" id="s-cpu-sub">&nbsp;</div>
+      <svg class="spark" viewBox="0 0 336 54" preserveAspectRatio="none"><polyline id="sp-cpu" points=""/></svg>
+    </div>
+    <div class="card" id="card-temp">
+      <div class="c-label">CPU temp</div>
+      <div class="c-big" id="s-temp">&mdash;</div>
+      <div class="c-sub" id="s-temp-sub">&nbsp;</div>
+      <svg class="spark" viewBox="0 0 336 54" preserveAspectRatio="none"><polyline id="sp-temp" points=""/></svg>
+    </div>
+    <div class="card" id="card-gpu">
+      <div class="c-label">GPU</div>
+      <div class="c-big" id="s-gpu">&mdash;</div>
+      <div class="c-sub" id="s-gpu-sub">&nbsp;</div>
+      <svg class="spark" viewBox="0 0 336 54" preserveAspectRatio="none"><polyline id="sp-gpu" points=""/></svg>
+    </div>
+    <div class="card" id="card-ram">
+      <div class="c-label">RAM</div>
+      <div class="c-big" id="s-ram">&mdash;</div>
+      <div class="c-sub" id="s-ram-sub">&nbsp;</div>
+      <svg class="spark" viewBox="0 0 336 54" preserveAspectRatio="none"><polyline id="sp-ram" points=""/></svg>
+    </div>
+  </div>
+  </div>
+  </div>
+
+  <div id="dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
+  <div id="small-clock"></div>
+  <div id="mic-badge">
+    <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M19 11h-1.7c0 .74-.16 1.43-.43 2.05l1.23 1.23c.56-.98.9-2.09.9-3.28zm-4.02.17c0-.06.02-.11.02-.17V5c0-1.66-1.34-3-3-3S9 3.34 9 5v.18l5.98 5.99zM4.27 3L3 4.27l6.01 6.01V11c0 1.66 1.33 3 2.99 3 .22 0 .44-.03.65-.08l1.66 1.66c-.71.33-1.5.52-2.31.52-2.76 0-5.3-2.1-5.3-5.1H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c.91-.13 1.77-.45 2.54-.9L19.73 21 21 19.73 4.27 3z"/>
+    </svg>
+    <span>MIC</span>
+  </div>
+  <div id="offline">Waiting for PC</div>
+
+  <div id="vol">
+    <!-- what the knob controls: the current player's stream, or the system output -->
+    <div id="vol-src" class="glyph sys">
+      <img id="vol-app" alt="">
+      <div id="vol-tile">
+        <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+          <path id="vol-glyph-sys" d="M17 2H7c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h10c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-5 2c1.1 0 2 .9 2 2s-.9 2-2 2-2-.9-2-2 .9-2 2-2zm0 16c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/>
+          <path id="vol-glyph-app" d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/>
+        </svg>
+      </div>
+      <span id="vol-name">System</span>
+    </div>
+    <svg id="ic-vol" class="ic" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M3 9v6h4l5 5V4L7 9H3z"/>
+      <path id="ic-vol-waves" d="M16.5 12A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/>
+      <path id="ic-vol-x" d="M16.3 9.1l1.4-1.4 2.3 2.3 2.3-2.3 1.4 1.4-2.3 2.3 2.3 2.3-1.4 1.4-2.3-2.3-2.3 2.3-1.4-1.4 2.3-2.3z"/>
+    </svg>
+    <div id="vol-bar"><div id="vol-fill"></div></div>
+    <div id="vol-pct">0%</div>
+  </div>
+
+  <div id="toast"><svg id="toast-mic" class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z"/></svg><span id="toast-text"></span></div>
+  <div id="dim"></div>
+</div>
+
+<div id="help">
+  <span class="k">1</span> prev
+  <span class="k">2</span> play/pause (hold: mute)
+  <span class="k">3</span> next
+  <span class="k">4</span> switch player
+  (hold <span class="k">1</span><span class="k">3</span><span class="k">4</span>: macro)
+  <span class="k">M</span> mic mute
+  <span class="k">Enter</span> play/pause (hold: seek)
+  <span class="k">Esc</span> back
+  <span class="k">&uarr;&rarr;</span>/<span class="k">&darr;&larr;</span>/wheel knob
+  <span class="k">PgUp</span>/<span class="k">PgDn</span> or <span class="k">[</span>/<span class="k">]</span> page &middot; drag to swipe, click art/bar/volume
+  <button id="help-close" type="button" title="Hide">&times;</button>
+</div>
+
+<script src="/static/controls.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

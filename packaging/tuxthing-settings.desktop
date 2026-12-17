@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=TuxThing Settings
+GenericName=Car Thing Settings
+Comment=Configure the Car Thing now-playing screen
+Exec=xdg-open http://127.0.0.1:8780/settings
+Icon=preferences-desktop
+Terminal=false
+Categories=Settings;
+Keywords=Car Thing;Spotify;now playing;

@@ -1,0 +1,169 @@
+# TuxThing
+
+TuxThing turns a Spotify Car Thing into a desk screen for your Linux PC. A small service on the PC drives the Car Thing over USB, so it keeps working after Spotify's shutdown and needs no account.
+
+| Now Playing | Lyrics | Stats |
+|---|---|---|
+| ![Now Playing](docs/screenshots/now-playing.png) | ![Synced lyrics](docs/screenshots/lyrics.png) | ![PC stats](docs/screenshots/stats.png) |
+
+- **Now Playing** for any MPRIS player: Spotify, Firefox and YouTube, mpv. The screen shows album art and progress, and updates the moment a track changes.
+- **Volume knob** that follows the player on screen (Spotify's volume, Firefox's volume) and falls back to system volume.
+- **Synced lyrics** from [lrclib.net](https://lrclib.net). Drag to scroll, tap a line twice to jump to it.
+- **PC stats**: CPU and GPU load and temperature, VRAM, RAM, with 60 second graphs.
+- **Mic mute** on the M button, with a red badge while muted.
+- **Macros**: long-press 1, 3 or 4 to run your own commands.
+- **Idle clock, dimming, and sleep.** The screen turns off after 30 minutes without the PC.
+- **Settings page** in your browser, with a live mirror of the Car Thing's screen.
+
+## Requirements
+
+- A Car Thing flashed with DeskThing or ThingLabs firmware. TuxThing does not flash firmware; follow the [DeskThing guide](https://deskthing.app) or [superbird-tool](https://github.com/Car-Thing-Hax-Community/superbird-tool) first.
+- Linux with PipeWire and a systemd user session. The package targets Arch.
+- Close the DeskThing desktop app before you start. It ships its own `adb`, and the two fight over the device.
+
+## Install
+
+```sh
+git clone https://github.com/HenryVX7/TuxThing.git
+cd tuxthing
+make package
+sudo pacman -U /tmp/tuxthing-pkg-build/tuxthing-*.pkg.tar.zst
+```
+
+Plug in the Car Thing, then run setup as your normal user:
+
+```sh
+tuxthing setup
+```
+
+Setup enables the user service, waits for the Car Thing, installs the loader page and sleep daemon on it, turns off the unused stock apps, and checks the result. You can run it again at any time. Run `tuxthing doctor` when something looks wrong; it explains each problem and how to fix it.
+
+## Set up with an AI agent
+
+The repo ships an agent skill at [`skills/tuxthing-setup/`](skills/tuxthing-setup/SKILL.md). It walks a coding agent through the prerequisites, install, `tuxthing setup`, verification and troubleshooting, and it asks before any `sudo` command.
+
+To use it with Claude Code, copy the folder into your skills directory:
+
+```sh
+cp -r skills/tuxthing-setup ~/.claude/skills/
+```
+
+Other agents that read `SKILL.md` files work the same way; check your agent's docs for its skills folder. Then paste this prompt:
+
+> Set up TuxThing on this machine using the tuxthing-setup skill. My Car Thing is plugged in over USB. Ask me before running anything with sudo, and finish when `tuxthing doctor` reports no problems.
+
+If your agent has no skill support, point it at `skills/tuxthing-setup/SKILL.md` in the prompt instead.
+
+## Controls
+
+Swipe left or right to move between **Now Playing**, **Lyrics** and **Stats**. Back returns to Now Playing.
+
+| Input | Press or turn | Long press (0.6 s) |
+|---|---|---|
+| Knob | Volume of the player on screen | |
+| Knob press | Play/pause | Seek mode: each click moves 5 s. Press keeps the spot, Back reverts |
+| 1 | Previous track | Macro 1 |
+| 2 | Play/pause | Mute |
+| 3 | Next track | Macro 3 |
+| 4 | Next player | Macro 4 |
+| M (top edge, right of the presets) | Mute or unmute your microphone | |
+| Back (below the knob) | Return to Now Playing | |
+
+| Touch | Action |
+|---|---|
+| Swipe sideways | Change page |
+| Tap the album art | Play/pause |
+| Tap the progress bar, then swipe | Scrub through the track. Tap the bar again to stop |
+| Tap the volume popup | Mute |
+| Drag the lyrics | Scroll. Lyrics follow the song again 4 s after you let go |
+| Tap a lyric line twice | Play from that line |
+
+When the screen shows the idle clock or sits dimmed, your first touch or press wakes it and does nothing else.
+
+| Knob volume | Idle clock |
+|---|---|
+| ![Volume popup for the player on screen](docs/screenshots/volume.png) | ![Idle clock](docs/screenshots/clock.png) |
+
+## Settings
+
+Open **TuxThing Settings** from your app menu, or go to <http://127.0.0.1:8780/settings>. Changes apply as you type.
+
+- Knob step, knob target (player or system), seek step, idle clock and dim timers, sleep timer
+- Microphone for the M button
+- Lyrics and stats on or off
+- Macros, with a Test button
+- Device actions: reinstall, turn the stock apps off or on, reboot
+- Live screen mirror and recent logs
+
+![Settings page with status and a live mirror of the Car Thing](docs/screenshots/settings.png)
+
+<details>
+<summary>More of the settings page: timers, microphone, features and macros</summary>
+
+![Settings page: knob, idle, microphone, features and macros](docs/screenshots/settings-macros.png)
+
+</details>
+
+TuxThing stores settings in `~/.config/tuxthing/config.toml` and macros in `~/.config/tuxthing/macros.toml`. You can edit both by hand; the service picks up changes within 2 seconds.
+
+## Idle, dim and sleep
+
+- Pause for 30 s on Now Playing and the Car Thing shows a full-screen clock.
+- Leave it idle for 10 minutes with nothing playing and the PC dims the backlight.
+- Shut down or unplug the PC and the Car Thing turns its backlight off after 30 minutes. A button, knob turn or touch lights up the clock for 30 s. The screen wakes for good when the PC comes back.
+
+## Privacy
+
+TuxThing talks to one outside service. While you have the Lyrics page open, the PC sends the current track's title, artist, album and length to lrclib.net and keeps the results in memory. Turn lyrics off in Settings to stop that. The PC also downloads album art from the URL your player reports, such as Spotify's image CDN, and passes it to the Car Thing.
+
+The settings page and its API listen on 127.0.0.1 only, and the API rejects requests from other websites.
+
+## Uninstall
+
+```sh
+tuxthing uninstall-device   # turns the Car Thing's stock apps back on, removes the sleep daemon
+systemctl --user disable --now tuxthing
+sudo pacman -R tuxthing
+```
+
+The Car Thing keeps the TuxThing loader page until you reflash it or reinstall DeskThing.
+
+## Troubleshooting
+
+Run `tuxthing doctor` first. [`skills/tuxthing-setup/troubleshooting.md`](skills/tuxthing-setup/troubleshooting.md) lists symptoms and fixes for the common problems: missing permissions, a Car Thing stuck on "Waiting for PC", a screen that never sleeps, and lyrics that don't show.
+
+## Develop
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install -e . pytest pytest-asyncio
+make test     # pytest + node --test web/test/
+make dev      # run from the checkout on port 8781, without touching the Car Thing
+```
+
+- Open <http://127.0.0.1:8781/> for the desktop preview. Arrow keys or the mouse wheel act as the knob, Enter presses it, 1 to 4, M and Esc map to the buttons, and PageUp/PageDown change pages. Mouse drags act as touch.
+- The Car Thing runs Chromium 69. Keep the files in `web/` (outside `web/settings/`) to ES2018: no `?.`, `??`, class fields or `globalThis`. In CSS, skip flexbox `gap`, `inset`, `aspect-ratio` and `backdrop-filter`, and animate only `transform` and `opacity`.
+- To reload the Car Thing's page after you edit `web/`, run `adb forward tcp:9222 tcp:2222` and send `Page.reload` over the Chrome DevTools Protocol at `http://127.0.0.1:9222/json`. The same connection takes screenshots of the real screen.
+- [SPEC.md](SPEC.md) documents the design and the WebSocket and settings APIs.
+
+### Hardware notes
+
+- `adb reverse --list` and `adb reverse --remove` crash adbd on this firmware, and the Car Thing then stays off USB until you replug it. TuxThing tracks its reverse rules per adb `transport_id` and only ever adds them.
+- The Car Thing runs its own ambient-light brightness daemon (`sp-als-backlight`), which undoes brightness writes within seconds. TuxThing stops it while dimmed or asleep.
+- `bl_power` has no effect on this panel. Brightness 0 turns the backlight off.
+- The kernel is aarch64 but userspace is 32-bit, so input events are 16 bytes.
+- The stock Spotify app (`qt-superbird-app`) keeps 60% of a CPU core busy after Spotify's shutdown. Setup turns it off along with the OTA updater and Bluetooth.
+
+## Layout
+
+```
+tuxthing/        PC service: MPRIS, volume, mic, macros, lyrics, stats, settings API, adb device manager, setup
+web/             Car Thing UI (Chromium 69) and settings page, with node tests
+device/          loader page and sleep daemon that setup installs on the Car Thing
+packaging/       Arch PKGBUILD, systemd unit, udev rule, desktop entry
+skills/          agent skill for guided setup
+tests/           pytest suite
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

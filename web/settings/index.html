@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The server substitutes the per-process API token into the content attribute below (exactly one placeholder). -->
+<meta name="tuxthing-token" content="__TUXTHING_TOKEN__">
+<title>TuxThing settings</title>
+<link rel="stylesheet" href="/static/settings/settings.css">
+</head>
+<body>
+<div id="banner" hidden></div>
+
+<nav id="nav">
+  <div class="brand">TuxThing <span id="version" class="muted"></span></div>
+  <a href="#status">Status</a>
+  <a href="#mirror">Screen</a>
+  <a href="#knob">Knob &amp; idle</a>
+  <a href="#mic">Microphone</a>
+  <a href="#features">Features</a>
+  <a href="#macros">Macros</a>
+  <a href="#device">Device</a>
+  <a href="#logs">Logs</a>
+  <a class="preview" href="/" target="_blank" rel="noopener">Desktop preview ↗</a>
+</nav>
+
+<main>
+  <section id="status" class="card">
+    <h2>Status</h2>
+    <dl class="kv" id="status-list">
+      <dt>Car Thing</dt><dd id="st-device">…</dd>
+      <dt>Current player</dt><dd id="st-player">…</dd>
+      <dt>Knob controls</dt><dd id="st-volume">…</dd>
+      <dt>Microphone</dt><dd id="st-mic">…</dd>
+      <dt>Screens connected</dt><dd id="st-clients">…</dd>
+      <dt>Version</dt><dd id="st-version">…</dd>
+    </dl>
+  </section>
+
+  <section id="mirror" class="card">
+    <h2>Live screen <span class="hint">updates every 2 s while this tab is visible</span></h2>
+    <div id="mirror-frame">
+      <img id="mirror-img" alt="Car Thing screen" hidden>
+      <div id="mirror-placeholder">Not connected</div>
+    </div>
+  </section>
+
+  <section id="knob" class="card">
+    <h2>Knob &amp; volume</h2>
+    <div class="fields" data-fields="knob"></div>
+    <h3>Seek mode <span class="hint">long-press the knob on the Now Playing page</span></h3>
+    <div class="fields" data-fields="seek"></div>
+    <h3>Idle</h3>
+    <div class="fields" data-fields="idle"></div>
+    <h3>Device sleep <span class="hint">when the PC is unreachable</span></h3>
+    <div class="fields" data-fields="device"></div>
+  </section>
+
+  <section id="mic" class="card">
+    <h2>Microphone <span class="hint">the M button toggles mute</span></h2>
+    <div class="fields" data-fields="mic"></div>
+    <p class="muted" id="mic-state"></p>
+  </section>
+
+  <section id="features" class="card">
+    <h2>Features</h2>
+    <div class="fields" data-fields="features"></div>
+    <p class="note">Lyrics: while the Lyrics page is open, the current track's title, artist, album and
+      duration are sent to <b>lrclib.net</b> to look up synced lyrics. Turn this off to never contact lrclib.net.</p>
+  </section>
+
+  <section id="macros" class="card">
+    <h2>Macros <span class="hint">long-press button 1, 3 or 4 on the Car Thing</span></h2>
+    <p class="muted">Each macro runs a shell command on this PC (<code>sh -c</code>, in your home directory).</p>
+    <div id="macro-rows"></div>
+    <div class="row-actions">
+      <button id="macros-save" class="primary">Save macros</button>
+      <span id="macros-status" class="status"></span>
+    </div>
+  </section>
+
+  <section id="device" class="card">
+    <h2>Device</h2>
+    <div class="actions">
+      <div class="action">
+        <button data-action="reinstall">Reinstall loader</button>
+        <p>Re-copies the TuxThing loader page onto the Car Thing and restarts its browser.</p>
+      </div>
+      <div class="action">
+        <button data-action="disable-stock">Disable stock apps</button>
+        <p>Stops the Car Thing's original apps and daemons (frees CPU and memory).</p>
+      </div>
+      <div class="action">
+        <button data-action="restore-stock">Restore stock apps</button>
+        <p>Re-enables the original apps and daemons.</p>
+      </div>
+      <div class="action">
+        <button data-action="reboot" class="danger">Reboot device</button>
+        <p>Restarts the Car Thing. It reconnects by itself after about a minute.</p>
+      </div>
+    </div>
+    <pre id="device-result" hidden></pre>
+  </section>
+
+  <section id="logs" class="card">
+    <h2>Logs</h2>
+    <div class="row-actions">
+      <button id="logs-refresh">Refresh</button>
+      <label class="check"><input type="checkbox" id="logs-auto" checked> Auto-refresh</label>
+      <label class="check"><input type="checkbox" id="logs-scroll" checked> Auto-scroll</label>
+    </div>
+    <pre id="logs-box"></pre>
+  </section>
+</main>
+
+<dialog id="confirm">
+  <form method="dialog">
+    <h3 id="confirm-title"></h3>
+    <p id="confirm-text"></p>
+    <div class="row-actions right">
+      <button value="cancel">Cancel</button>
+      <button value="ok" id="confirm-ok" class="primary">Continue</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/static/settings/settings.js"></script>
+</body>
+</html>

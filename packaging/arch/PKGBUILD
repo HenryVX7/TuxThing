@@ -1,0 +1,43 @@
+# Maintainer: tuxthing contributors
+#
+# Built from the local checkout: `make package` (repo root) tars the working
+# tree into a temp build dir next to this PKGBUILD and runs makepkg there.
+# Works offline; no network access during build().
+
+pkgname=tuxthing
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Now-playing screen for a Spotify Car Thing driven by a Linux PC (MPRIS + PipeWire)"
+arch=('any')
+url="https://github.com/HenryVX7/TuxThing"
+license=('MIT')
+depends=('python' 'python-aiohttp' 'python-dbus-next' 'android-tools' 'pipewire-pulse' 'wireplumber')
+makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+optdepends=('nvidia-utils: GPU load/temperature on the stats page')
+install=tuxthing.install
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$pkgver"
+  python -m build --wheel --no-isolation
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  python -m installer --destdir="$pkgdir" dist/*.whl
+
+  # Data files: config.data_dir() falls back to /usr/share/tuxthing.
+  install -d "$pkgdir/usr/share/$pkgname"
+  cp -r --no-preserve=ownership web device "$pkgdir/usr/share/$pkgname/"
+  rm -rf "$pkgdir/usr/share/$pkgname/web/test"
+  find "$pkgdir/usr/share/$pkgname" -type d -exec chmod 755 {} +
+  find "$pkgdir/usr/share/$pkgname" -type f -exec chmod 644 {} +
+
+  install -Dm644 packaging/arch/tuxthing.service "$pkgdir/usr/lib/systemd/user/tuxthing.service"
+  install -Dm644 packaging/arch/60-tuxthing.rules "$pkgdir/usr/lib/udev/rules.d/60-tuxthing.rules"
+  install -Dm644 packaging/tuxthing-settings.desktop \
+    "$pkgdir/usr/share/applications/tuxthing-settings.desktop"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=800, height=480, initial-scale=1, user-scalable=no">
+<title>tuxthing loader</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #000; color: #fff; overflow: hidden;
+    cursor: none; user-select: none; -webkit-user-select: none;
+    font-family: "Inter", "Roboto", "Helvetica Neue", Arial, sans-serif;
+  }
+  * { cursor: none !important; }
+  #wrap {
+    position: absolute; left: 0; top: 0; width: 800px; height: 480px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+  }
+  #time {
+    font-size: 168px; font-weight: 300; line-height: 1; letter-spacing: -4px;
+    font-variant-numeric: tabular-nums;
+  }
+  #ampm { font-size: 56px; font-weight: 400; margin-left: 14px; letter-spacing: 0; color: #bbb; }
+  #date { margin-top: 18px; font-size: 34px; color: #999; }
+  #badge {
+    position: absolute; right: 20px; bottom: 18px;
+    padding: 7px 16px; border-radius: 18px;
+    background: #1c1c1c; color: #aaa; font-size: 20px;
+  }
+  #dot {
+    display: inline-block; width: 10px; height: 10px; border-radius: 5px;
+    background: #d9822b; margin-right: 10px; vertical-align: 1px;
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div><span id="time">--:--</span><span id="ampm"></span></div>
+  <div id="date"></div>
+</div>
+<div id="badge"><span id="dot"></span>Waiting for PC</div>
+<script>
+(function () {
+  'use strict';
+  var PORT = 8780;
+  var BASE = 'http://127.0.0.1:' + PORT;
+  var HEALTH_URL = BASE + '/health';
+  var TARGET_URL = BASE + '/?device=1';
+  var POLL_MS = 1000;
+  var FETCH_TIMEOUT_MS = 900;
+  var OFFSET_KEY = 'ctp.timeOffset';
+
+  var DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  var MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+                'August', 'September', 'October', 'November', 'December'];
+
+  function readOffset() {
+    try {
+      var v = parseFloat(window.localStorage.getItem(OFFSET_KEY));
+      return isFinite(v) ? v : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  var elTime = document.getElementById('time');
+  var elAmpm = document.getElementById('ampm');
+  var elDate = document.getElementById('date');
+
+  // PC's UTC offset (minutes east), saved by the main app; the device's own TZ is UTC.
+  function readTz() {
+    try {
+      var v = parseFloat(window.localStorage.getItem('ctp.tzOffsetMinutes'));
+      return isFinite(v) ? v : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function render() {
+    var tz = readTz();
+    var d = new Date(Date.now() + readOffset() + (tz === null ? 0 : tz * 60000));
+    var utc = tz !== null;
+    var h = utc ? d.getUTCHours() : d.getHours();
+    var m = utc ? d.getUTCMinutes() : d.getMinutes();
+    var ampm = h < 12 ? 'AM' : 'PM';
+    var h12 = h % 12 === 0 ? 12 : h % 12;
+    elTime.textContent = h12 + ':' + (m < 10 ? '0' : '') + m;
+    elAmpm.textContent = ampm;
+    elDate.textContent = DAYS[utc ? d.getUTCDay() : d.getDay()] + ', ' +
+      MONTHS[utc ? d.getUTCMonth() : d.getMonth()] + ' ' + (utc ? d.getUTCDate() : d.getDate());
+  }
+
+  function tick() {
+    render();
+    var now = Date.now() + readOffset();
+    setTimeout(tick, 1000 - (now % 1000) + 20);
+  }
+  tick();
+
+  var leaving = false;
+
+  function fetchWithTimeout(url, ms) {
+    return new Promise(function (resolve, reject) {
+      var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      var done = false;
+      var timer = setTimeout(function () {
+        if (done) return;
+        done = true;
+        if (ctrl) ctrl.abort();
+        reject(new Error('timeout'));
+      }, ms);
+      // no-cors: the page is a file:// (origin "null") document, so a normal CORS
+      // fetch would need Access-Control-Allow-Origin from the server. An opaque
+      // response still proves the server is reachable (network errors reject).
+      var opts = { cache: 'no-store', mode: 'no-cors' };
+      if (ctrl) opts.signal = ctrl.signal;
+      fetch(url, opts).then(function (r) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(r);
+      }, function (err) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+  }
+
+  function poll() {
+    if (leaving) return;
+    fetchWithTimeout(HEALTH_URL + '?t=' + Date.now(), FETCH_TIMEOUT_MS).then(function (r) {
+      if (r.type === 'opaque') return 'ok';
+      if (!r.ok) throw new Error('status ' + r.status);
+      return r.text();
+    }).then(function (body) {
+      if (String(body).trim().toLowerCase().indexOf('ok') !== 0) throw new Error('bad body');
+      leaving = true;
+      location.replace(TARGET_URL);
+    }).catch(function () {
+      setTimeout(poll, POLL_MS);
+    });
+  }
+  poll();
+})();
+</script>
+</body>
+</html>

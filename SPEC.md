@@ -1,0 +1,269 @@
+# tuxthing — spec
+
+A now-playing screen for a Spotify Car Thing (superbird) running DeskThing-flashed firmware,
+driven by a small Python service on the Linux PC it's plugged into. Replaces DeskThing.
+
+## Architecture
+
+```
+ Car Thing (Chromium 69 kiosk)                         PC (Arch, PipeWire, systemd --user)
+ ┌──────────────────────────────┐   adb reverse     ┌──────────────────────────────────────┐
+ │ file:///usr/share/qt-superbird│  tcp:8780 → 8780 │ tuxthing (aiohttp, 127.0.0.1)   │
+ │ -app/webapp/index.html        │ ───────────────▶ │  GET /            → web/index.html     │
+ │ = LOADER (device/loader/)     │                   │  GET /static/*    → web/*              │
+ │  polls /health, then          │                   │  GET /ws          → WebSocket (JSON)   │
+ │  location.replace(            │                   │  GET /art?u=...   → album art proxy    │
+ │  http://127.0.0.1:8780/?device=1)                 │  GET /icon/<id>   → player icon        │
+ └──────────────────────────────┘                   │  GET /health      → "ok"               │
+                                                    │ MPRIS (dbus-next, session bus)         │
+                                                    │ Volume (wpctl + `pactl subscribe`)     │
+                                                    │ DeviceManager (adb: reverse, backlight)│
+                                                    └──────────────────────────────────────┘
+```
+
+- Repo: `~/Applications/tuxthing`. Python venv already at `.venv` (python 3.14, dbus-next, aiohttp, pytest, pytest-asyncio). Use `.venv/bin/python`.
+- Server binds **127.0.0.1:8780** only.
+- Desktop preview: open `http://127.0.0.1:8780/` in a normal browser (no `?device=1`); keyboard simulates the hardware.
+
+## Hardware facts (verified)
+
+- Car Thing browser: **Chromium 69.0.3497.128**, aarch64, 800×480 landscape. JS must be **ES2018 max**: NO `?.`, NO `??`, NO class fields / private fields, NO `globalThis`, NO top-level await, NO ES modules needed (plain `<script>` tags are fine; `type="module"` works in 69 but keep it simple). CSS: no `backdrop-filter`, no `gap` for flexbox (grid `gap` is OK), no `aspect-ratio`, no `inset`. `filter: blur()` is fine.
+- Device clock is wrong (shows 2015). Always use server time: client offset = `serverTime - Date.now()` at receipt.
+- Inputs arrive as DOM events:
+  - Knob turn → `wheel` events. Direction rule (same as DeskThing's client): if `|deltaX| > |deltaY|`: `deltaX > 0` → UP else DOWN; otherwise `deltaY > 0` → DOWN else UP. One wheel event = one detent = one step. (Exact clockwise sign to be confirmed on hardware; keep the mapping in one place so it can be flipped.)
+  - Preset buttons 1–4 → `keydown`/`keyup` with `code` `Digit1`..`Digit4`.
+  - Top-right button → `KeyM`. Knob press → `Enter`. Back button (below knob) → `Escape`.
+  - Ignore `event.repeat` keydowns.
+- Backlight: `/sys/class/backlight/aml-bl/brightness` (current 108, max 255). Writable as root via `adb shell`.
+- Root FS is read-only; `mount -o remount,rw /` before writing. Chromium is a supervisord program: `supervisorctl restart chromium`. It launches `--app=file:///usr/share/qt-superbird-app/webapp/index.html` with `--remote-debugging-port=2222` (use `adb forward tcp:9222 tcp:2222` + CDP for screenshots).
+- `adb` is the system one (`/usr/bin/adb`). Device serial currently `SB0000000001`. Do NOT run DeskThing (it ships a different adb and they fight).
+
+## Behaviour (user-approved)
+
+| Input | Short press / turn | Long press (≥ 600 ms) |
+|---|---|---|
+| Knob turn | volume ±2 % per detent (system default sink, capped 100 %); turning **up** while muted unmutes | — |
+| Knob press (Enter) | play/pause | enter **seek mode** |
+| 1 | previous track | — |
+| 2 | play/pause | toggle mute |
+| 3 | next track | — |
+| 4 | cycle to next player (sticky pin) + toast with player name | — |
+| M | toggle now-playing ⇄ clock view | — |
+| Back (Escape) | go to now-playing view | — |
+
+- Long press fires when the 600 ms timer elapses while still held (don't wait for keyup); the following keyup is then swallowed. Short action fires on keyup if < 600 ms.
+- **Seek mode**: each knob detent seeks ±5 s **live** (client computes target from extrapolated position, clamps to [0, length], sends `seek_to`, throttled/trailing ~150 ms). Knob press = exit keeping position. Back = revert to the position at entry, then exit. 5 s without turning = exit keeping position. While in seek mode: "Seek" badge, progress bar highlighted. Ignore seek mode if `canSeek` false or no length.
+- **Player selection** (server): follow whichever player most recently entered `Playing`. Button 4 pins the next player in the list (stable order); pin sticks until that player disappears from the bus. Players with no title AND no artist are ignored.
+- **Clock**: full-screen clock view automatically after 30 s with the current player paused/stopped or no player; returns to now-playing when playback starts. M toggles anytime. Small 12-hour clock also shown on now-playing view. 12-hour format, e.g. `3:07 PM`.
+- **Dim**: after 10 min with nothing playing, the device client sends `backlight: dim`; any input or playback starting sends `backlight: on`.
+- **Wake-only**: when the clock view was shown automatically or the screen is dimmed, the FIRST button press/knob turn only wakes (restore backlight, go to now-playing if auto-clock) and performs no action.
+- **No album art**: show player icon (`/icon/<id>`) on a dark tile; if no icon, the player's name in large text on a dark tile.
+- **Disconnected** (WebSocket down): keep clock running (using last known offset, persisted in localStorage), show a "Waiting for PC" badge, reconnect with backoff (1 s → 5 s max).
+- Layout 800×480: big square album art left (~400px), right column: title (large, 2 lines max, ellipsis), artist, album, progress bar with elapsed/total, play/pause icon, player name, small clock in a corner. Background: same album art, `filter: blur(40px) brightness(0.35)`, scaled to cover. Volume overlay (bar + percentage, muted icon) appears while turning and fades out ~1.5 s after the last detent.
+
+## WebSocket protocol (`/ws`, JSON text frames)
+
+### Client → server
+```jsonc
+{"type": "hello", "device": true}                 // first message; device=true only when loaded with ?device=1
+{"type": "volume_step", "id": 17, "steps": -1}    // id: client-monotonic int; steps: ±n detents
+{"type": "mute_toggle"}
+{"type": "play_pause"}
+{"type": "next"}
+{"type": "previous"}
+{"type": "seek_to", "position_ms": 63000}         // absolute, current player
+{"type": "cycle_player"}
+{"type": "backlight", "on": false}                // only honoured from device clients
+```
+
+### Server → client
+```jsonc
+{"type": "hello", "serverTime": 1797444437563,
+ "config": {"volumeStep": 2, "seekStepMs": 5000, "longPressMs": 600,
+            "autoClockMs": 30000, "dimMs": 600000, "seekIdleMs": 5000}}
+
+{"type": "state",
+ "serverTime": 1797444437563,             // ms epoch when this message was built
+ "volume": {"level": 40, "muted": false}, // integer percent 0..100 (rounded), from wpctl
+ "volumeAck": 17,                         // last volume_step id applied for THIS connection (0 if none)
+ "players": [{"id": "org.mpris.MediaPlayer2.spotify", "name": "Spotify"}],
+ "pinned": null,                          // player id or null
+ "player": null | {
+   "id": "org.mpris.MediaPlayer2.spotify", "name": "Spotify",
+   "status": "Playing",                   // Playing | Paused | Stopped
+   "title": "…", "artist": "…", "album": "…",
+   "artUrl": "/art?u=<urlencoded>" | null,
+   "iconUrl": "/icon/org.mpris.MediaPlayer2.spotify" | null,
+   "lengthMs": 239314 | null,
+   "positionMs": 175631, "positionAt": 1797444437563, "rate": 1.0,  // extrapolate when Playing
+   "canSeek": true, "canGoNext": true, "canGoPrevious": true, "canPlayPause": true
+ }}
+```
+- Server sends `state` on: connect (after hello), any MPRIS change (metadata, status, Seeked, player added/removed), any volume change (from `pactl subscribe` sink/server events or our own steps), pin change. Debounce bursts ~50 ms. Also a periodic `state` every 5 s (refreshes position).
+- **Volume correctness**: server processes `volume_step` messages strictly in order (single asyncio queue), runs `wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ N%+|-` (and `wpctl set-mute @DEFAULT_AUDIO_SINK@ 0` when stepping up while muted), re-reads the level, then sends `state` with the updated `volumeAck` for that connection. Client display = `state.volume.level + sum(steps of pending ids > volumeAck) * volumeStep`, clamped 0..100. Pending entries with id ≤ volumeAck are dropped. This makes the knob drift-free.
+- Seeking: MPRIS `SetPosition(trackid, pos_us)` (trackid from `mpris:trackid`); fall back to `Seek(offset_us)` if no trackid.
+- `/art?u=` only serves URLs equal to an artUrl currently/previously (LRU ~50) reported by a player (no open proxy / arbitrary file read). Supports `http(s)://` (fetch, cache in memory, LRU) and `file://`.
+- `/icon/<id>`: resolve MPRIS `DesktopEntry` → `<entry>.desktop` in XDG data dirs (incl. flatpak exports) → `Icon=` → absolute path, or icon-theme lookup (hicolor + current theme, prefer largest png ≤ 512 or scalable svg; also `/usr/share/pixmaps`). 404 if none.
+
+## Module ownership (parallel work — only touch your files)
+
+- **Backend core** (agent A): `tuxthing/{__init__,__main__,config,selection,volume,mpris,icons,art,server}.py`, `tests/test_{selection,volume,server,icons}.py`, `pyproject.toml`/`requirements.txt`.
+- **Device & ops** (agent B): `tuxthing/device.py`, `device/loader/index.html`, `systemd/tuxthing.service`, `scripts/install.sh`, `tests/test_device.py`.
+- **Frontend** (agent C): everything under `web/` (incl. `web/test/` node:test tests).
+- Orchestrator: `README.md`, `SPEC.md`, final integration.
+
+### Interface between A and B
+```python
+# tuxthing/device.py  (B implements; A's __main__ / server use it)
+class DeviceManager:
+    def __init__(self, port: int, adb: str = "adb") -> None: ...
+    connected: bool                                   # a Car Thing is attached & reversed
+    async def run(self) -> None: ...                  # forever: poll `adb devices` ~2 s, for each superbird device ensure `adb -s S reverse tcp:PORT tcp:PORT`; reapply after reconnect; never raise
+    async def set_backlight(self, on: bool) -> None:  # dim to 12 / restore brightness captured at first connect; no-op if not connected
+async def install_loader(port: int, adb: str = "adb") -> None   # remount rw, replace /usr/share/qt-superbird-app/webapp with device/loader/*, restart chromium
+```
+CLI (A's `__main__`): `python -m tuxthing` (serve) · `python -m tuxthing install-loader` · `--port` option (default 8780).
+
+---
+
+## v2 features (user-approved, supersedes conflicting v1 rules above)
+
+### Navigation & input changes
+- Pages: **nowplaying → lyrics → stats**, horizontal swipe changes page (swipe left = next, right = previous), **wraps**. Page dots at bottom. Back (Escape) always → nowplaying. There is **no clock page**; the full-screen clock only appears automatically (30 s paused/stopped/no player) **and only from nowplaying**; lyrics/stats stay put. Any input dismisses auto-clock (wake-only rule unchanged). Dim after 10 min idle applies on every page.
+- **M (KeyM) = toggle the PC microphone mute** (no longer toggles the clock). Short press only.
+- Long-press **1, 3, 4** = run macro slot 1/3/4. (Short presses unchanged: 1 prev, 3 next, 4 cycle player.)
+- Touch (device has a touchscreen; Chromium 69 gets touch events; desktop preview uses mouse — support both):
+  - Horizontal swipe anywhere (≥ 60 px, mostly horizontal, < 600 ms) = change page.
+  - nowplaying: tap album art = play/pause; tap or drag on the progress bar = **live** seek (throttled ~150 ms like knob seek; only when canSeek && lengthMs); tap the volume overlay while visible = output mute toggle.
+  - Touches count as input for wake-only / dim / auto-clock timers.
+- Knob = volume on all pages (seek mode only from nowplaying).
+
+### Mic mute (PC side)
+- Target is the source whose description/nick contains the configured `[mic] match` string (empty = system default input; superseded by v6 config). Resolve via `pactl -f json list sources` (skip `.monitor` sources). Toggle with `pactl set-source-mute <name> toggle`; read with `pactl get-source-mute <name>`. Refresh on `pactl subscribe` source/server events (already watched) and on each toggle.
+- `state.mic = {"present": bool, "muted": bool, "name": "<mic name>"}`.
+- If not present on toggle → send that connection `{"type":"toast","text":"Mic not connected"}`.
+- UI: red mic-off badge on every page while muted; big toast "Mic muted" / "Mic live" when it changes.
+
+### Macros (PC side)
+- File `~/.config/tuxthing/macros.toml` (tomllib). Create with commented examples if missing. Format:
+  ```toml
+  [macros.1]
+  label = "Open Discord"
+  command = "discord"
+  ```
+  Slots "1", "3", "4". Reload when mtime changes (check on each macro request + every 5 s).
+- Client → `{"type":"macro","slot":1}`. Server runs `sh -c <command>` detached (own process group, stdin/stdout/stderr to DEVNULL, cwd $HOME), replies to that conn `{"type":"macro_result","slot":1,"label":"Open Discord","phase":"started"}`; if it exits non-zero within 10 s → `{"type":"macro_result",...,"phase":"failed","code":N}`. Unconfigured slot → `{"type":"toast","text":"Macro 1 not set"}`. UI toasts "▶ label" / "✗ label failed".
+
+### Subscriptions (on-demand data)
+- Client → `{"type":"subscribe","topics":["lyrics"]}` (replaces that connection's topic set; send on every page change; `[]` on nowplaying). Topics: `"lyrics"`, `"stats"`.
+
+### Lyrics (only fetched while some connection subscribes to "lyrics")
+- Source: `GET https://lrclib.net/api/get?track_name=&artist_name=&album_name=&duration=<s>` (User-Agent `tuxthing`), fallback `GET https://lrclib.net/api/search?track_name=&artist_name=` picking the best match with `syncedLyrics`. **Synced only** (`syncedLyrics` LRC → parse `[mm:ss.xx]` tags, multiple tags per line allowed, skip empty/metadata lines). In-memory LRU cache (~100 tracks, including "none" results). No disk cache. Timeouts 8 s.
+- Server → subscribed conns, on subscribe and on current-track change while subscribed:
+  `{"type":"lyrics","trackKey":"<player id>|<title>|<artist>","status":"loading"|"ok"|"none"|"error","lines":[{"t":12340,"text":"..."}]}` (`lines` only when ok; `t` = ms). Client picks the current line from the extrapolated position (same as progress bar).
+- UI: lyrics page — small art + title/artist header; current line large & centered, ±2 surrounding lines dimmed, smooth-ish scroll (CSS transform transition). Status texts: "Loading lyrics…", "No synced lyrics", "Couldn't load lyrics".
+
+### Stats (only collected while some connection subscribes to "stats")
+- Every 1 s to subscribed conns: `{"type":"stats","t":<serverTime>,"cpu":{"load":37.5,"temp":54.1},"gpu":{"load":12,"temp":48,"vramUsedMb":1534,"vramTotalMb":8192}|null,"ram":{"usedMb":5120,"totalMb":128000}}`.
+- CPU load from /proc/stat deltas; CPU temp from hwmon `k10temp` `temp1_input` (Tctl) (null if missing); RAM from /proc/meminfo (MemTotal − MemAvailable); GPU from a long-running `nvidia-smi --query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total --format=csv,noheader,nounits -lms 1000` started on first subscriber and killed when none remain (null if nvidia-smi missing/fails).
+- UI: stats page — 4 cards (CPU, CPU temp, GPU, RAM; GPU card also shows temp + VRAM), each with a big number and a 60-sample sparkline (history kept client-side, starts empty when the page opens).
+
+---
+
+## v5: knob follows the player (user-approved)
+
+- The knob, long-press 2 (mute) and tapping the volume popup act on the **current player's audio
+  stream** (PipeWire sink-input). If the current player has no matching stream right now (or there is
+  no player), they act on the **system** default sink instead (old behaviour).
+- Matching a player (MPRIS bus name) to sink-inputs (`pactl -f json list sink-inputs`):
+  1. PID: the bus name owner's PID (`org.freedesktop.DBus.GetConnectionUnixProcessID`) equals the
+     stream's `application.process.id` (Firefox: exact match verified).
+  2. Else name: case-insensitive match between the stream's `application.name` /
+     `application.process.binary` and the player's Identity or bus-name suffix (Spotify: stream has
+     no pid, `application.name` = "Spotify" = Identity; Firefox Identity is "Mozilla firefox",
+     stream name "Firefox" → match if either contains the other, or bus suffix `firefox` matches).
+  - A player can have several streams (e.g. Firefox tabs): set ALL matched streams; report the level of
+    the first uncorked one (else the first).
+- Applying: compute the absolute target (current level ± steps × volumeStep, clamped 0..100) and
+  `pactl set-sink-input-volume <index> N%`; mute via `pactl set-sink-input-mute <index> toggle|0`;
+  turning up while muted unmutes (same rule as system). Resolve stream indices fresh for every
+  operation (they change when streams are recreated). System fallback keeps using wpctl as today.
+- Refresh on `pactl subscribe` **sink-input** events too (new/change/remove), plus current-player changes.
+- `state.volume` becomes:
+  `{"level": 76, "muted": false, "target": "player"|"system", "playerId": "org.mpris…"|null,
+    "name": "Spotify"|"System", "iconUrl": "/icon/…"|null}`
+  (level/muted are of the target). `volumeAck` semantics unchanged (ordered queue, per connection).
+- UI: volume popup shows the target's icon + name (player icon, or a speaker icon + "System") next to
+  the bar/percentage. When `target`/`playerId` changes, drop pending (unacked) steps so they don't
+  apply to the wrong baseline.
+
+---
+
+## v6: TuxThing package (user-approved). Repo moved to ~/Applications/tuxthing; module `tuxthing`.
+
+### Config (`~/.config/tuxthing/config.toml`, owner: agent A)
+Missing file/keys = defaults. Written by the settings API (and hand-editable; watched by mtime, ~2 s).
+```toml
+[knob]
+volume_step = 2          # % per detent (1..10)
+target = "player"        # "player" (follows current player, falls back to system) | "system"
+[seek]
+step_s = 5               # knob seek mode step (1..30)
+idle_s = 5
+[idle]
+auto_clock_s = 30        # 0 = never
+dim_min = 10             # 0 = never
+[device]
+sleep_after_min = 30     # PC unreachable → backlight off (device-side ctp sleep daemon)
+wake_for_s = 30
+[mic]
+match = ""               # "" = system default input; else substring of the source description/nick
+[features]
+lyrics = true            # false = lyrics page hidden, never contacts lrclib
+stats = true             # false = stats page hidden
+```
+- Live apply: changes take effect without restart. Device clients get the new client config by a fresh
+  `hello` (server re-sends hello to all conns). Changing `[device]` values re-pushes the sleep daemon
+  (agent B's `device.install_sleepd(port, sleep_after_s, wake_for_s)`).
+- `hello.config` gains `pages` (e.g. `["nowplaying","lyrics","stats"]` minus disabled features).
+- First start: if config.toml doesn't exist, write it with defaults (`[mic] match = ""`, the system default input).
+- Data files: `config.data_dir()` → directory containing `web/` and `device/`. Order: `$TUXTHING_DATA_DIR`,
+  then the repo checkout (if `<pkg>/../web/index.html` exists, i.e. dev), then `/usr/share/tuxthing`.
+
+### Settings API (owner: agent A; UI: agent C) — security is mandatory
+- Served on the same 127.0.0.1 server. `GET /settings` → `web/settings/index.html` with a per-process random
+  token injected (e.g. `<meta name="tuxthing-token" content="…">`). Static assets under `/static/settings/…`.
+- Every `/api/*` request MUST: have `Host` = `127.0.0.1:<port>` or `localhost:<port>` (anti DNS-rebinding);
+  carry header `X-TuxThing-Token: <token>` (constant-time compare); if an `Origin` header is present it must be
+  `http://127.0.0.1:<port>` or `http://localhost:<port>`. No CORS headers ever. Otherwise 403.
+  The Car Thing UI (`/`, `/ws`, `/art`, `/icon`, `/static`) is unchanged and does not use `/api`.
+- Endpoints (JSON):
+  - `GET /api/status` → `{version, uptime_s, device: {connected, serial, transport, brightness?}, players:[…],
+    current_player, volume: <state.volume>, mic: <state.mic>, clients: n}`
+  - `GET /api/config` / `PUT /api/config` (full or partial object; validated + clamped; returns saved config)
+  - `GET /api/macros` / `PUT /api/macros` (`{"1": {"label","command"}, "3": …, "4": …}`; empty command = unset)
+  - `POST /api/macros/test/{slot}` → runs it, returns `{phase, code?}` like macro_result
+  - `GET /api/mics` → `[{name, description, is_default, muted}]` (non-monitor sources)
+  - `GET /api/logs?n=200` → recent log lines from an in-memory ring buffer (no journal dependency)
+  - `GET /api/device/screenshot` → `image/png` of the Car Thing screen (via agent B's `device.screenshot()`),
+    404 when not connected. Cache ≥ 1 s so polling every 2 s is cheap.
+  - `POST /api/device/{reinstall,restore-stock,disable-stock,reboot}` → `{ok, message}` (calls agent B's functions)
+
+### Device / setup / packaging (owner: agent B)
+- `tuxthing.device` functions used by the API: `screenshot(serial=None) -> bytes|None` (adb forward to Chromium's
+  CDP port 2222 + Page.captureScreenshot; reuse a forward; time-boxed), `reboot()`, `install_loader(port, …)`,
+  `install_sleepd(port, sleep_after_s, wake_for_s)`, `disable_stock_daemons()`, `restore_stock_daemons()`,
+  `uninstall_device()` (restore stock + remove sleep daemon files/conf; leave the loader).
+- Rename device artifacts `ctp-sleepd` → `tuxthing-sleepd` (`/etc/tuxthing-sleepd.sh`,
+  `/etc/supervisor.d/tuxthing-sleepd.conf`); installers remove the legacy `ctp-sleepd` files/program.
+- CLI (agent A wires argparse in `__main__`, calling B's functions): `tuxthing [serve] [--port] [--no-device]`,
+  `tuxthing setup [--device-only] [--no-wait]`, `tuxthing doctor`, `tuxthing uninstall-device`,
+  `tuxthing install-loader`, `tuxthing --version`. B implements `tuxthing/setup.py` (`run_setup(...)`,
+  `run_doctor(...)` returning exit codes) and A just dispatches.
+- Packaging (B): `packaging/arch/PKGBUILD` (pkgname tuxthing, arch any, depends python python-aiohttp
+  python-dbus-next android-tools pipewire-pulse wireplumber; optdepends nvidia-utils) built from the local git
+  checkout/tag; installs: python package (python -m build/installer), `/usr/bin/tuxthing`,
+  `/usr/share/tuxthing/{web,device}`, `/usr/lib/systemd/user/tuxthing.service` (ExecStart=/usr/bin/tuxthing serve),
+  `/usr/lib/udev/rules.d/60-tuxthing.rules`, `/usr/share/applications/tuxthing-settings.desktop`
+  (xdg-open http://127.0.0.1:8780/settings), README/LICENSE?. `Makefile` targets: `test`, `package` (makepkg in a
+  temp build dir), `dev` (run on 8781 --no-device). Setup on a pacman install needs no sudo.

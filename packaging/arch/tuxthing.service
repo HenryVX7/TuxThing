@@ -1,0 +1,15 @@
+[Unit]
+Description=TuxThing: now-playing screen server for the Spotify Car Thing
+Documentation=file:///usr/share/doc/tuxthing/README.md
+After=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/tuxthing serve
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target
