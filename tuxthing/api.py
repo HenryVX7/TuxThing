@@ -450,6 +450,87 @@ async def api_device_action(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "message": ok_msg})
 
 
+# ------------------------------------------------------------------ discord
+DISCORD_NOT_CONFIGURED = "Discord is not enabled or has no client id"
+
+
+def _is_discord_error(e: BaseException) -> bool:
+    try:
+        from .discord import DiscordError
+    except Exception:  # module missing/broken: match by name
+        return any(c.__name__ == "DiscordError" for c in type(e).__mro__)
+    return isinstance(e, DiscordError)
+
+
+def _keyring_available(voice) -> bool:
+    v = getattr(voice, "keyring", None) if voice is not None else None
+    if callable(v):
+        try:
+            v = v()
+        except Exception:
+            v = None
+    if isinstance(v, bool):
+        return v
+    import shutil
+
+    return shutil.which("secret-tool") is not None
+
+
+async def api_discord(request: web.Request) -> web.Response:
+    hub = _hub(request)
+    voice = hub.discord
+    out: dict[str, Any] = {"state": "off", "inCall": False, "error": None}
+    if voice is not None:
+        try:
+            st = voice.status()
+            if isinstance(st, dict):
+                out.update(st)
+        except Exception as e:
+            log.debug("discord status failed: %s", type(e).__name__)
+    d = hub.settings.data.get("discord") or {}
+    out.update(
+        enabled=bool(d.get("enabled")),
+        demo=bool(d.get("demo")),
+        configured=hub.discord_configured(),
+        keyring=_keyring_available(voice),
+    )
+    return web.json_response(out)
+
+
+async def api_discord_connect(request: web.Request) -> web.Response:
+    hub = _hub(request)
+    async with hub.discord_lock:
+        voice = hub.discord
+        if voice is None:
+            return web.json_response({"ok": False, "message": DISCORD_NOT_CONFIGURED})
+        log.info("api: discord connect")
+        try:
+            await voice.authorize()
+        except Exception as e:
+            if _is_discord_error(e):
+                return web.json_response({"ok": False, "message": str(e) or "Discord refused"})
+            log.warning("discord authorize failed (%s)", type(e).__name__)
+            return web.json_response({"ok": False, "message": "Connecting to Discord failed"})
+    return web.json_response({"ok": True, "message": "Connected to Discord"})
+
+
+async def api_discord_disconnect(request: web.Request) -> web.Response:
+    hub = _hub(request)
+    voice = hub.discord
+    if voice is None:
+        return web.json_response({"ok": False, "message": DISCORD_NOT_CONFIGURED})
+    log.info("api: discord disconnect")
+    try:
+        async with hub.discord_lock:  # a running authorize() must not save a token after forget()
+            await _maybe_await(voice.forget())
+    except Exception as e:
+        if _is_discord_error(e):
+            return web.json_response({"ok": False, "message": str(e) or "Discord refused"})
+        log.warning("discord forget failed (%s)", type(e).__name__)
+        return web.json_response({"ok": False, "message": "Disconnecting failed"})
+    return web.json_response({"ok": True, "message": "Disconnected; the saved Discord login was removed"})
+
+
 def setup(app: web.Application, hub, token: str | None = None, log_buffer: LogBuffer | None = None) -> str:
     """Register /settings and /api/* on ``app``. Returns the token."""
     token = token or secrets.token_urlsafe(32)
@@ -468,6 +549,9 @@ def setup(app: web.Application, hub, token: str | None = None, log_buffer: LogBu
     r.add_post("/api/macros/test/{slot}", api_test_macro)
     r.add_get("/api/mics", api_mics)
     r.add_get("/api/logs", api_logs)
+    r.add_get("/api/discord", api_discord)
+    r.add_post("/api/discord/connect", api_discord_connect)
+    r.add_post("/api/discord/disconnect", api_discord_disconnect)
     r.add_get("/api/device/screenshot", api_screenshot)
     mirror = Mirror(hub)
     r.add_get("/api/device/mirror", mirror.watch)

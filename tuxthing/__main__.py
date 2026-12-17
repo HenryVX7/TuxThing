@@ -59,7 +59,39 @@ async def _await(aw):
     return await aw
 
 
-async def serve(port: int, use_device: bool = True) -> int:
+def _discord_factory(client_id: str, on_change, avatar_url):
+    """Builds the real Discord voice backend (imported lazily: a broken module only
+    disables the feature)."""
+    from .discord import DiscordVoice
+
+    return DiscordVoice(client_id, on_change=on_change, avatar_url=avatar_url)
+
+
+def _discord_mock(hub):
+    try:
+        from .discord import MockVoice
+    except Exception as e:
+        log.warning("discord mock unavailable: %s", e)
+        return None
+    from .server import call_kwargs
+
+    wanted = {"client_id": "0", "on_change": hub.schedule_discord, "avatar_url": hub.discord_avatar_url}
+    kwargs = call_kwargs(MockVoice, wanted)
+    try:
+        return MockVoice(**kwargs)
+    except Exception as e:
+        log.warning("cannot create the discord mock: %s", e)
+        return None
+
+
+def _discord_demo_factory(on_change, avatar_url):
+    """[discord] demo = true: a fake call with fictional people (to try the page)."""
+    from .discord import MockVoice
+
+    return MockVoice(on_change=on_change, avatar_url=avatar_url)
+
+
+async def serve(port: int, use_device: bool = True, discord_mock: bool = False) -> int:
     from aiohttp import web
 
     from .api import install_log_buffer
@@ -95,8 +127,14 @@ async def serve(port: int, use_device: bool = True) -> int:
     app = create_app(
         mpris, volume, device=device, mic=mic, macros=macros, lyrics=Lyrics(), stats=Stats(),
         settings=settings, device_module=device_mod, port=port, log_buffer=log_buffer,
+        discord_factory=_discord_factory, discord_mock_factory=_discord_demo_factory,
     )
     hub = app[HUB_KEY]
+    if discord_mock:
+        voice = _discord_mock(hub)
+        if voice is not None:
+            hub.use_discord(voice)
+            log.info("discord: using the mock call (--discord-mock)")
 
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
@@ -195,6 +233,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"tuxthing {full_version()}")
     parser.add_argument("--port", type=int, default=config.DEFAULT_PORT, help="local port (default 8780)")
     parser.add_argument("--no-device", action="store_true", help="serve: don't manage the Car Thing via adb")
+    parser.add_argument("--discord-mock", action="store_true",
+                        help="serve: show a fictional Discord call (preview/screenshots)")
     parser.add_argument("--device-only", action="store_true", help="setup: only set up the Car Thing")
     parser.add_argument("--no-wait", action="store_true", help="setup: don't wait for the Car Thing to appear")
     parser.add_argument("-v", "--verbose", action="store_true", help="debug logging")
@@ -208,6 +248,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--device-only/--no-wait only apply to `setup`")
     if args.no_device and args.command != "serve":
         parser.error("--no-device only applies to `serve`")
+    if args.discord_mock and args.command != "serve":
+        parser.error("--discord-mock only applies to `serve`")
 
     # The server logs at INFO for the journal; interactive commands (setup, doctor, …) print
     # their own ✓/✗ lines, so library INFO logs would just be noise there.
@@ -232,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "install-sleepd":
         return _device_call("install_sleepd", args.port, **_sleepd_kwargs())
     try:
-        return asyncio.run(serve(args.port, use_device=not args.no_device)) or 0
+        return asyncio.run(serve(args.port, use_device=not args.no_device, discord_mock=args.discord_mock)) or 0
     except KeyboardInterrupt:
         return 0
 

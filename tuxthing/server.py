@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from .volume import PLAYER, RESYNC, PlayerRef, Volume
 log = logging.getLogger(__name__)
 
 HUB_KEY = web.AppKey("hub", object)
+DISCORD_CAPS = ("selfMute", "deafen", "leave", "move")  # v7.2 call controls
 WEB_DIR_KEY = web.AppKey("web_dir", Path)
 
 
@@ -115,8 +117,31 @@ class Hub:
         device_module: Any = None,
         port: int = config.DEFAULT_PORT,
         sleepd_debounce: float = 1.5,
+        discord_factory: Any = None,
+        discord_mock_factory: Any = None,
+        discord: Any = None,
     ) -> None:
         self.settings = settings if settings is not None else Settings()
+        # Discord voice: a fixed instance (``--discord-mock``) runs regardless of settings;
+        # otherwise ``discord_factory(client_id, on_change, avatar_url)`` builds one per
+        # configured client id while [discord] enabled = true.
+        self.discord_factory = discord_factory
+        # ``discord_mock_factory(on_change, avatar_url)``: the [discord] demo = true fake call.
+        self.discord_mock_factory = discord_mock_factory
+        self._discord_fixed = discord
+        self.discord: Any = None  # the running voice backend, or None (feature off)
+        self._discord_client_id: str | None = None
+        self._discord_task: asyncio.Task | None = None
+        self._discord_handle: asyncio.Handle | None = None
+        self._discord_last: dict | None = None  # last broadcast discord message
+        self._discord_started = False
+        self.discord_lock = asyncio.Lock()  # serializes authorize() (Settings -> Connect)
+        # discord_user (per-person volume): latest wanted change per person + who asked;
+        # one set_user() in flight per person (worker running while the id is in _dc_busy).
+        self._dc_pending: dict[str, tuple[dict, set]] = {}
+        self._dc_busy: set[str] = set()
+        # v7.2 call controls (self mute/deafen, leave, channel list, move) run one at a time.
+        self._dc_action_lock = asyncio.Lock()
         self.device_module = device_module
         self.port = port
         self.sleepd_debounce = sleepd_debounce
@@ -187,11 +212,273 @@ class Hub:
             self.update_stats_sampler()
         if old["device"] != new["device"]:
             self.schedule_sleepd_push()
-        # Clients get the new client config by a fresh hello (+ state).
+        if old.get("discord") != new.get("discord"):
+            self.update_discord()
+        # Clients get the new client config by a fresh hello (+ discord, + state).
         hello = self.hello()
         for c in list(self.conns):
-            self.spawn(self.send(c, hello))
+            self.spawn(self.send_hello(c, hello))
         self.schedule_broadcast()
+
+    # ------------------------------------------------------------ discord
+    def discord_wanted(self) -> str | None:
+        """Client id the settings ask for (None = feature off)."""
+        d = self.settings.data.get("discord") or {}
+        if d.get("demo") and self.discord_mock_factory is not None:
+            return "demo"
+        if self.discord_factory is None or not d.get("enabled") or not d.get("client_id"):
+            return None
+        return d["client_id"]
+
+    def discord_configured(self) -> bool:
+        return self._discord_fixed is not None or self.discord_wanted() is not None
+
+    def discord_avatar_url(self, url: str) -> str:
+        """CDN avatar URL -> what the Car Thing loads (through the /art proxy)."""
+        self.art.allow(url)
+        return "/art?u=" + quote(url, safe="")
+
+    def use_discord(self, voice) -> None:
+        """Use ``voice`` regardless of settings (``serve --discord-mock``)."""
+        self._discord_stop()
+        self._discord_fixed = voice
+        self.update_discord()
+
+    def start_discord(self) -> None:
+        """Called once the event loop runs (app startup)."""
+        self._discord_started = True
+        self.update_discord()
+
+    def update_discord(self) -> None:
+        """Start/stop/restart the voice backend to match the settings."""
+        if not self._discord_started:
+            return
+        if self._discord_fixed is not None:
+            if self.discord is None:
+                self._discord_run(self._discord_fixed, None)
+            return
+        want = self.discord_wanted()
+        if self.discord is not None and want == self._discord_client_id:
+            return
+        self._discord_stop()
+        if want is not None:
+            voice = None
+            holder: list = []
+
+            def on_change() -> None:
+                if holder and holder[0] is self.discord:
+                    self.schedule_discord()
+
+            try:
+                if want == "demo":
+                    voice = self.discord_mock_factory(on_change, self.discord_avatar_url)
+                else:
+                    voice = self.discord_factory(want, on_change, self.discord_avatar_url)
+            except Exception as e:
+                log.warning("discord: cannot start: %s", type(e).__name__)
+            if voice is not None:
+                holder.append(voice)
+                self._discord_run(voice, want)
+                log.info("discord: started%s", " (demo call)" if want == "demo" else "")
+        self.schedule_discord()
+
+    def _discord_run(self, voice, client_id: str | None) -> None:
+        self.discord = voice
+        self._discord_client_id = client_id
+        if voice is self._discord_fixed and getattr(voice, "on_change", None) is None:
+            voice.on_change = self.schedule_discord
+        self._discord_task = self.spawn(self._discord_loop(voice))
+        self.schedule_discord()
+
+    async def _discord_loop(self, voice) -> None:
+        try:
+            await voice.run()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("discord: stopped (%s)", type(e).__name__)
+
+    def _discord_stop(self) -> None:
+        if self.discord is None:
+            return
+        log.info("discord: stopped")
+        if self._discord_task is not None:
+            self._discord_task.cancel()
+        self.discord = None
+        self._discord_client_id = None
+        self._discord_task = None
+        self._dc_pending.clear()  # queued volume/mute requests belong to the old backend
+
+    def discord_caps(self) -> dict:
+        """The running backend's call-control capabilities (only literal True counts)."""
+        caps = getattr(self.discord, "caps", None) if self.discord is not None else None
+        if not isinstance(caps, dict):
+            caps = {}
+        return {k: caps.get(k) is True for k in DISCORD_CAPS}
+
+    def discord_message(self) -> dict:
+        off = {"type": "discord", "status": "off", "call": None, "caps": self.discord_caps()}
+        if self.discord is None:
+            return off
+        try:
+            msg = self.discord.message()
+        except Exception as e:
+            log.debug("discord message failed: %s", type(e).__name__)
+            return off
+        if not isinstance(msg, dict):
+            return off
+        return {**msg, "caps": off["caps"]}
+
+    def schedule_discord(self) -> None:
+        """Broadcast the discord message on the next loop iteration (coalesced, no debounce)."""
+        if self._discord_handle is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._discord_handle = loop.call_soon(self._fire_discord)
+
+    def _fire_discord(self) -> None:
+        self._discord_handle = None
+        msg = self.discord_message()
+        if msg == self._discord_last:
+            return
+        self._discord_last = msg
+        conns = [c for c in self.conns if not c.ws.closed]
+        if conns:
+            self.spawn(asyncio.gather(*(self.send(c, msg) for c in conns)))
+
+    def discord_user(self, conn: "Conn", data: dict) -> None:
+        """``{"type": "discord_user", "id", "volume"?, "mute"?}``: your volume/mute for one person.
+
+        Clamped to 0..200; unknown ids and your own are ignored; coalesced per person (latest
+        value wins, one request in flight). Never logs names or ids."""
+        voice = self.discord
+        if voice is None or not hasattr(voice, "set_user"):
+            return
+        uid = data.get("id")
+        if not isinstance(uid, str) or not uid or len(uid) > 64:
+            return
+        req: dict[str, Any] = {}
+        vol = data.get("volume")
+        if vol is not None:
+            if isinstance(vol, bool) or not isinstance(vol, (int, float)) or not math.isfinite(vol):
+                return
+            req["volume"] = max(0, min(200, int(round(vol))))
+        mute = data.get("mute")
+        if mute is not None:
+            if not isinstance(mute, bool):
+                return
+            req["mute"] = mute
+        if not req:
+            return
+        call = self.discord_message().get("call")
+        people = call.get("participants") if isinstance(call, dict) else None
+        person = next((p for p in people or () if isinstance(p, dict) and p.get("id") == uid), None)
+        if person is None or person.get("self"):
+            return
+        if uid in self._dc_pending:
+            want, askers = self._dc_pending[uid]
+            want.update(req)
+            askers.add(conn)
+        else:
+            self._dc_pending[uid] = (req, {conn})
+        if uid not in self._dc_busy:
+            self._dc_busy.add(uid)
+            self.spawn(self._discord_user_worker(uid))
+
+    async def _discord_user_worker(self, uid: str) -> None:
+        try:
+            while uid in self._dc_pending:
+                want, askers = self._dc_pending.pop(uid)
+                voice = self.discord
+                if voice is None:
+                    continue
+                try:
+                    await voice.set_user(uid, **want)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    log.warning("discord: volume change failed (%s)", type(e).__name__)
+                    for c in askers:
+                        if not c.ws.closed:
+                            await self.send(c, {"type": "toast", "text": "Couldn't change their volume"})
+        finally:
+            self._dc_busy.discard(uid)
+
+    # ---------------------------------------------------- call controls (v7.2)
+    def _discord_call_for(self, cap: str) -> tuple[Any, dict] | None:
+        """(backend, call) when ``cap`` is on and there is a call, else None."""
+        voice = self.discord
+        if voice is None or not self.discord_caps().get(cap):
+            return None
+        msg = self.discord_message()
+        call = msg.get("call")
+        if msg.get("status") != "connected" or not isinstance(call, dict):
+            return None
+        return voice, call
+
+    def discord_control(self, conn: "Conn", data: dict) -> None:
+        """discord_self / discord_leave / discord_channels / discord_move (validated here)."""
+        t = data.get("type")
+        if t == "discord_self":
+            kw: dict[str, bool] = {}
+            for key, cap in (("mute", "selfMute"), ("deaf", "deafen")):
+                val = data.get(key)
+                if val is None:
+                    continue
+                if not isinstance(val, bool) or self._discord_call_for(cap) is None:
+                    return
+                kw[key] = val
+            if not kw:
+                return
+            text = "Couldn't change Discord deafen" if "deaf" in kw else "Couldn't change Discord mute"
+            self.spawn(self._discord_action(conn, "self_voice", kw, text))
+        elif t == "discord_leave":
+            if self._discord_call_for("leave") is not None:
+                self.spawn(self._discord_action(conn, "leave", {}, "Couldn't leave the call"))
+        elif t == "discord_channels":
+            got = self._discord_call_for("move")
+            if got is not None and got[1].get("kind") == "server":
+                self.spawn(self._discord_action(conn, "voice_channels", {}, "Couldn't load channels"))
+        elif t == "discord_move":
+            cid = data.get("id")
+            if not isinstance(cid, str) or not cid or len(cid) > 64:
+                return
+            got = self._discord_call_for("move")
+            if got is not None and got[1].get("kind") == "server":
+                self.spawn(self._discord_action(conn, "move", {"channel_id": cid}, "Couldn't move"))
+
+    async def _discord_action(self, conn: "Conn", name: str, kw: dict, fail_text: str) -> None:
+        async with self._dc_action_lock:
+            voice = self.discord
+            fn = getattr(voice, name, None) if voice is not None else None
+            if fn is None:
+                return
+            try:
+                result = await fn(**kw)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.warning("discord: %s failed (%s)", name, type(e).__name__)
+                if not conn.ws.closed:
+                    await self.send(conn, {"type": "toast", "text": fail_text})
+                return
+        if name == "voice_channels" and not conn.ws.closed:
+            channels = []
+            for ch in result if isinstance(result, list) else []:
+                if isinstance(ch, dict) and isinstance(ch.get("id"), str) and ch["id"] and len(ch["id"]) <= 64:
+                    name_ = ch.get("name")
+                    channels.append({"id": ch["id"],
+                                     "name": str(name_)[:100] if name_ else "Voice channel"})
+                if len(channels) >= 50:
+                    break
+            await self.send(conn, {"type": "discord_channels", "channels": channels})
+
+    async def send_hello(self, conn: "Conn", hello: dict | None = None) -> None:
+        await self.send(conn, hello if hello is not None else self.hello())
+        await self.send(conn, self.discord_message())
 
     def schedule_sleepd_push(self) -> None:
         """Debounced re-install of the device sleep daemon with the new [device] values."""
@@ -597,6 +884,14 @@ class Hub:
             self._lyrics_timer.cancel()
         if self._sleepd_timer is not None:
             self._sleepd_timer.cancel()
+        if self._discord_handle is not None:
+            self._discord_handle.cancel()
+            self._discord_handle = None
+        self._discord_started = False
+        task = self._discord_task
+        self._discord_stop()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
         if self._stats_task is not None:
             self._stats_task.cancel()
             await asyncio.gather(self._stats_task, return_exceptions=True)
@@ -688,6 +983,10 @@ class Hub:
             if not 1 <= slot <= 9:
                 return
             self.spawn(self._macro(conn, slot))
+        elif t == "discord_user":
+            self.discord_user(conn, data)
+        elif t in ("discord_self", "discord_leave", "discord_channels", "discord_move"):
+            self.discord_control(conn, data)
         elif t == "backlight":
             if not conn.device:
                 log.debug("ignoring backlight from non-device client")
@@ -708,13 +1007,21 @@ class Hub:
 # ------------------------------------------------------------------ handlers
 async def ws_handler(request: web.Request) -> web.WebSocketResponse:
     hub: Hub = request.app[HUB_KEY]
+    from .api import host_ok, origin_ok
+
+    # /ws carries the Discord roster and accepts call controls: like /settings, refuse other
+    # websites (a foreign Origin) and DNS rebinding (a foreign Host). The Car Thing and the
+    # desktop preview load from http://127.0.0.1:<port>, so they pass.
+    if not host_ok(request) or not origin_ok(request):
+        log.warning("ws: forbidden (bad Host/Origin)")
+        raise web.HTTPForbidden()
     ws = web.WebSocketResponse(heartbeat=20)
     await ws.prepare(request)
     conn = Conn(ws)
     hub.conns.add(conn)
     log.info("ws connected (%d clients)", len(hub.conns))
     try:
-        await hub.send(conn, hub.hello())
+        await hub.send_hello(conn)
         await hub.send_state(conn)
         async for msg in ws:
             if msg.type == WSMsgType.TEXT:
@@ -726,8 +1033,13 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     continue
                 try:
                     await hub.handle_message(conn, data)
-                except Exception:
-                    log.exception("error handling ws message %r", data)
+                except Exception as e:
+                    t = data.get("type")
+                    if isinstance(t, str) and t.startswith("discord"):
+                        # discord messages carry participant ids: log the type and error class only
+                        log.warning("error handling ws message %r: %s", t, type(e).__name__)
+                    else:
+                        log.exception("error handling ws message %r", data)
             elif msg.type == WSMsgType.ERROR:
                 break
     finally:
@@ -845,6 +1157,7 @@ def create_app(
             if hub.settings.path is not None:
                 tasks.append(asyncio.ensure_future(hub.settings.watch()))
         hub.sync_selection()
+        hub.start_discord()
         yield
         await hub.close()
         for t in tasks + list(hub._tasks):

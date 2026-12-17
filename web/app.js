@@ -53,7 +53,17 @@
 
   var el = {
     stage: $('stage'), np: $('np'), track: $('track'),
-    pages: { nowplaying: $('pg-nowplaying'), lyrics: $('pg-lyrics'), stats: $('pg-stats') },
+    pages: { nowplaying: $('pg-nowplaying'), lyrics: $('pg-lyrics'), stats: $('pg-stats'), discord: $('pg-discord') },
+    dcView: $('discord-view'), dcTitle: $('dc-title'), dcCount: $('dc-count'), dcGrid: $('dc-grid'),
+    dcPrev: $('dc-prev'), dcNext: $('dc-next'), dcStrip: $('dc-strip'), dcStripText: $('dc-strip-text'),
+    dcMsg: $('dc-msg'), dcPanel: $('dc-panel'), dcPName: $('dc-p-name'), dcPFill: $('dc-p-fill'),
+    dcPPct: $('dc-p-pct'),
+    dcMove: $('dc-move'), dcMute: $('dc-mute'), dcDeafen: $('dc-deafen'), dcLeave: $('dc-leave'),
+    dcSheet: $('dc-sheet'), dcSheetBox: $('dc-sheet-box'), dcSheetTitle: $('dc-sheet-title'),
+    dcSheetX: $('dc-sheet-x'), dcSheetMsg: $('dc-sheet-msg'), dcSheetPage: $('dc-sheet-page'),
+    dcSheetPrev: $('dc-sheet-prev'), dcSheetNext: $('dc-sheet-next'),
+    dcSheetCancel: $('dc-sheet-cancel'), dcSheetOk: $('dc-sheet-ok'),
+    dcRows: $('dc-sheet-rows').getElementsByTagName('div'),
     bg: $('bg'), bgImg: $('bg-img'),
     art: $('art'), artImg: $('art-img'), artIcon: $('art-icon'), artName: $('art-name'),
     title: $('title'), artist: $('artist'), album: $('album'),
@@ -117,6 +127,7 @@
     last.artKey = null; // force re-evaluation
     last.volSrc = null;
     last.lyArtKey = null;
+    for (var i = 0; i < dcTiles.length; i++) dcTiles[i].key = null;
     renderNow();
   }
   el.artImg.addEventListener('error', onImgError);
@@ -422,6 +433,180 @@
     el.spRam.setAttribute('points', CTP.sparkPoints(h.ram, SPARK_W, SPARK_H, 0, 100));
   }
 
+  // ---- discord
+  //
+  // Six tiles are built once; each keeps a key of what it shows and is only rewritten
+  // when that changes (speaking flips touch just the class).
+
+  var DC_COLS = 3;
+  var DC_TILE_W = 180;
+  var DC_TILE_H = 156;
+  var DC_GAP = 26;
+  var DC_ROW1_X = 70;
+  var DC_ROW2_X = 10;
+  var DC_TILE_HTML =
+    '<div class="dc-halo"></div>' + // selected for volume: static soft disc behind the avatar
+    '<div class="dc-av"><img alt=""><span class="dc-ini"></span></div>' +
+    '<div class="dc-name"></div>' +
+    '<div class="dc-sub"><span class="dc-you">You</span><span class="dc-wave"><i></i><i></i><i></i></span></div>' +
+    // Status badges stack up the avatar's lower-right edge (bottom to top: deafened, mic off,
+    // muted for you); DOM order is top to bottom so hidden ones take no space.
+    '<div class="dc-flags">' +
+    // speaker off: muted for you (local mute)
+    '<svg class="ic dc-lmute" viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/></svg>' +
+    // mic off
+    '<svg class="ic dc-mute" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 11h-1.7c0 .74-.16 1.43-.43 2.05l1.23 1.23c.56-.98.9-2.09.9-3.28zm-4.02.17c0-.06.02-.11.02-.17V5c0-1.66-1.34-3-3-3S9 3.34 9 5v.18l5.98 5.99zM4.27 3L3 4.27l6.01 6.01V11c0 1.66 1.33 3 2.99 3 .22 0 .44-.03.65-.08l1.66 1.66c-.71.33-1.5.52-2.31.52-2.76 0-5.3-2.1-5.3-5.1H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c.91-.13 1.77-.45 2.54-.9L19.73 21 21 19.73 4.27 3z"/></svg>' +
+    // headphones off
+    '<svg class="ic dc-deaf" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4c3.87 0 7 3.13 7 7v2h-2.92L21 16.92V11c0-4.97-4.03-9-9-9-1.95 0-3.76.62-5.23 1.68l1.44 1.44C9.3 4.41 10.6 4 12 4zM2.27 1.72L1 3l3.33 3.32C3.49 7.68 3 9.29 3 11v7c0 1.66 1.34 3 3 3h3v-8H5v-2c0-1.17.29-2.26.79-3.22L15 17v4h3c.3 0 .59-.06.86-.14L21 23l1.27-1.27z"/></svg>' +
+    '</div>';
+
+  var dcTiles = [];
+  (function buildTiles() {
+    for (var i = 0; i < 6; i++) {
+      var t = document.createElement('div');
+      t.className = 'dc-tile empty';
+      // Floating avatars: two loose rows, the top row shifted right of the bottom one.
+      var row = Math.floor(i / DC_COLS);
+      t.style.left = (row ? DC_ROW2_X : DC_ROW1_X) + (i % DC_COLS) * (DC_TILE_W + DC_GAP) + 'px';
+      t.style.top = row * (DC_TILE_H + DC_GAP) + 'px';
+      t.innerHTML = DC_TILE_HTML;
+      el.dcGrid.appendChild(t);
+      var img = t.getElementsByTagName('img')[0];
+      img.addEventListener('error', onImgError);
+      dcTiles.push({
+        node: t, img: img, key: null, cls: 'dc-tile empty', av: t.querySelector('.dc-av'),
+        ini: t.querySelector('.dc-ini'), name: t.querySelector('.dc-name')
+      });
+    }
+  })();
+
+  // Discord's default-avatar colours for people without a picture, picked stably from the id.
+  // Discord's default-avatar colours minus its red, which here means muted / leave.
+  var DC_AV_COLORS = ['#5865f2', '#757e8a', '#3ba55c', '#faa61a', '#eb459f'];
+  function avatarColor(id) {
+    var h = 0;
+    var str = String(id);
+    for (var i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) >>> 0;
+    return DC_AV_COLORS[h % DC_AV_COLORS.length];
+  }
+
+  function renderDiscordTile(slot, t) {
+    var cell = dcTiles[slot];
+    var cls = 'dc-tile empty';
+    var key = '';
+    if (t) {
+      var av = goodUrl(t.avatarUrl);
+      key = t.id + '|' + t.name + '|' + av;
+      cls = 'dc-tile' + (av ? ' has-av' : '') + (t.self ? ' self' : '') + (t.muted ? ' muted' : '') +
+        (t.deafened ? ' deafened' : '') + (t.speaking ? ' speaking' : '') +
+        (t.localMute ? ' lmuted' : '') + (t.selected ? ' sel' : '');
+      if (cell.key !== key) {
+        cell.key = key;
+        setSrc(cell.img, av);
+        cell.ini.textContent = av ? '' : t.initials;
+        cell.av.style.backgroundColor = av ? '' : avatarColor(t.id);
+        cell.name.textContent = t.name;
+      }
+    } else if (cell.key !== key) {
+      cell.key = key;
+      setSrc(cell.img, null); // clear names / avatars of people no longer shown
+      cell.ini.textContent = '';
+      cell.name.textContent = '';
+    }
+    if (cell.cls !== cls) {
+      cell.cls = cls;
+      cell.node.className = cls;
+    }
+  }
+
+  // Roster paging: the people slide out (and fade) toward the arrow's side, then the next
+  // group slides in from the other side. Transform + opacity only; tiles keep showing the
+  // old group until the swap, so only the grid layer moves.
+  var DC_SLIDE_PX = 90;
+  var DC_OUT_MS = 150;
+  var DC_IN_MS = 230;
+  var dcRoster = { shown: null, anim: null }; // anim: {dir, phase: 'out' | 'in'}
+
+  function setGrid(x, opacity, ms, ease) {
+    var s = el.dcGrid.style;
+    s.transition = ms ? 'transform ' + ms + 'ms ' + ease + ', opacity ' + ms + 'ms ' + ease : 'none';
+    s.transform = x ? 'translate3d(' + x + 'px,0,0)' : '';
+    s.opacity = opacity === 1 ? '' : String(opacity);
+  }
+
+  function startRosterSlide(dir) {
+    var a = { dir: dir, phase: 'out' };
+    dcRoster.anim = a;
+    setGrid(-dir * DC_SLIDE_PX, 0, DC_OUT_MS, 'ease-in');
+    setTimeout(function () {
+      if (dcRoster.anim !== a) return;
+      a.phase = 'in';
+      setGrid(dir * DC_SLIDE_PX, 0, 0);
+      renderNow(); // draw the new group at the far side before it moves
+      // two frames: the jump must be painted before the transition starts
+      window.requestAnimationFrame(function () {
+        window.requestAnimationFrame(function () {
+          if (dcRoster.anim !== a) return;
+          setGrid(0, 1, DC_IN_MS, 'cubic-bezier(0.215, 0.61, 0.355, 1)');
+          setTimeout(function () {
+            if (dcRoster.anim === a) { dcRoster.anim = null; setGrid(0, 1, 0); }
+          }, DC_IN_MS + 20);
+        });
+      });
+    }, DC_OUT_MS);
+  }
+
+  function renderDiscord(m) {
+    var d = m.discord;
+    var rp = d.inCall ? d.rosterPage : null;
+    if (rp !== dcRoster.shown) {
+      var visible = pg.shown === 'discord' && !pg.anim && dcRoster.shown !== null && rp !== null;
+      if (visible) startRosterSlide(rp > dcRoster.shown ? 1 : -1);
+      else if (dcRoster.anim) { dcRoster.anim = null; setGrid(0, 1, 0); }
+      dcRoster.shown = rp;
+    }
+    var frozen = !!(dcRoster.anim && dcRoster.anim.phase === 'out');
+    var msg = !d.inCall;
+    setClass('dcView', el.dcView, (msg ? 'view st-msg' : 'view') + (d.controls.any ? ' has-ctl' : ''));
+    setText('dcMsg', el.dcMsg, d.message);
+    setText('dcTitle', el.dcTitle, d.header);
+    setText('dcCount', el.dcCount, d.countText + (d.pageText ? ' · page ' + d.pageText : ''));
+    if (!frozen) for (var i = 0; i < dcTiles.length; i++) renderDiscordTile(i, d.tiles[i]);
+    setClass('dcPrev', el.dcPrev, d.canPrev ? 'dc-arrow' : 'dc-arrow off');
+    setClass('dcNext', el.dcNext, d.canNext ? 'dc-arrow' : 'dc-arrow off');
+    // The volume panel replaces the strip while someone is selected.
+    var s = d.selected;
+    setClass('dcStrip', el.dcStrip, d.stripText && !s ? 'show' : '');
+    if (d.stripText) setText('dcStripText', el.dcStripText, d.stripText);
+    setClass('dcPanel', el.dcPanel, s ? (s.localMute ? 'show lmuted' : 'show') : '');
+    if (s) {
+      setText('dcPName', el.dcPName, s.name);
+      setScale('dcPFill', el.dcPFill, s.frac);
+      setText('dcPPct', el.dcPPct, s.percentText);
+    }
+    renderDiscordControls(d.controls, d.sheet);
+  }
+
+  /** Header call controls + the move sheet (v7.2). Class/text writes only when they change. */
+  function renderDiscordControls(c, sh) {
+    setClass('dcMove', el.dcMove, c.move ? 'dc-btn' : 'dc-btn off');
+    setClass('dcMute', el.dcMute, c.mute ? (c.muteOn ? 'dc-btn on' : 'dc-btn') : 'dc-btn off');
+    setClass('dcDeafen', el.dcDeafen, c.deafen ? (c.deafOn ? 'dc-btn on' : 'dc-btn') : 'dc-btn off');
+    setClass('dcLeave', el.dcLeave, c.leave ? (c.leaveHolding ? 'dc-btn hold' : 'dc-btn') : 'dc-btn off');
+    setClass('dcSheet', el.dcSheet, sh ? 'show m-' + sh.mode : '');
+    if (!sh) return;
+    setText('dcSheetTitle', el.dcSheetTitle, sh.title);
+    setText('dcSheetMsg', el.dcSheetMsg, sh.message);
+    setText('dcSheetPage', el.dcSheetPage, sh.pageText);
+    setClass('dcSheetPrev', el.dcSheetPrev, sh.canPrev ? 'dc-sheet-arrow' : 'dc-sheet-arrow off');
+    setClass('dcSheetNext', el.dcSheetNext, sh.canNext ? 'dc-sheet-arrow' : 'dc-sheet-arrow off');
+    for (var i = 0; i < el.dcRows.length; i++) {
+      var name = sh.rows[i] || '';
+      setText('dcRow' + i, el.dcRows[i], name);
+      setClass('dcRowC' + i, el.dcRows[i], name ? 'dc-row' : 'dc-row off');
+    }
+  }
+
   // ------------------------------------------------------------------ pages
   //
   // #track is the only element that slides (translate3d, ~320 ms ease-out). The
@@ -537,6 +722,8 @@
     } else if (name === 'stats') {
       if (fresh) last.statsVersion = null;
       renderStats(m);
+    } else if (name === 'discord') {
+      renderDiscord(m);
     }
   }
 
@@ -545,7 +732,8 @@
   var model = null;
 
   var TOAST_CLASS = {
-    'mic-muted': 'mic mic-muted', 'mic-live': 'mic mic-live', error: 'error', macro: '', info: ''
+    'mic-muted': 'mic mic-muted', 'mic-live': 'mic mic-live', error: 'error', macro: '', info: '',
+    track: 'track'
   };
 
   function render(now) {
@@ -595,7 +783,16 @@
 
     if (m.toast) {
       setText('toastText', el.toastText, m.toast);
-      last.toastKind = TOAST_CLASS[m.toastKind] || '';
+      var kind = TOAST_CLASS[m.toastKind] || '';
+      if (kind !== last.toastKind) {
+        // Switch to the new kind's resting place (hidden) first, so its entrance starts there:
+        // the track pill drops in from the top instead of rising from the bottom.
+        el.toast.style.transition = 'none';
+        setClass('toast', el.toast, kind);
+        void el.toast.offsetWidth;
+        el.toast.style.transition = '';
+        last.toastKind = kind;
+      }
     }
     setClass('toast', el.toast, (m.toast ? 'show ' : '') + (last.toastKind || ''));
   }
@@ -772,6 +969,45 @@
 
   function hitTest(pt) {
     var m = model;
+    if (m && pg.shown === 'discord' && m.view === 'discord') {
+      var d = m.discord;
+      var sh = d.sheet;
+      if (sh) {
+        // the move sheet is modal: its own buttons, else "inside" or outside (closes)
+        var BTN = [
+          [sh.mode === 'confirm', el.dcSheetOk, 'dc-sheet-ok'],
+          [sh.mode === 'confirm', el.dcSheetCancel, 'dc-sheet-cancel'],
+          [sh.mode !== 'confirm', el.dcSheetX, 'dc-sheet-cancel'],
+          [sh.canPrev, el.dcSheetPrev, 'dc-sheet-prev'],
+          [sh.canNext, el.dcSheetNext, 'dc-sheet-next']
+        ];
+        for (var b = 0; b < BTN.length; b++) {
+          if (BTN[b][0] && inside(relRect(BTN[b][1], pt.sr), pt.x, pt.y, 4, 4)) return { zone: BTN[b][2], bar: null };
+        }
+        if (sh.mode === 'list') {
+          for (var r = 0; r < el.dcRows.length; r++) {
+            if (sh.rows[r] && inside(relRect(el.dcRows[r], pt.sr), pt.x, pt.y, 0, 0)) return { zone: 'dc-sheet-row-' + r, bar: null };
+          }
+        }
+        return { zone: inside(relRect(el.dcSheetBox, pt.sr), pt.x, pt.y, 0, 0) ? 'dc-sheet' : null, bar: null };
+      }
+      var c = d.controls;
+      var CTL = [[c.move, el.dcMove, 'dc-move'], [c.mute, el.dcMute, 'dc-mute'], [c.deafen, el.dcDeafen, 'dc-deafen'], [c.leave, el.dcLeave, 'dc-leave']];
+      for (var k = 0; k < CTL.length; k++) {
+        if (CTL[k][0] && inside(relRect(CTL[k][1], pt.sr), pt.x, pt.y, 5, 5)) return { zone: CTL[k][2], bar: null };
+      }
+      if (d.canPrev && inside(relRect(el.dcPrev, pt.sr), pt.x, pt.y, 0, 0)) return { zone: 'roster-prev', bar: null };
+      if (d.canNext && inside(relRect(el.dcNext, pt.sr), pt.x, pt.y, 0, 0)) return { zone: 'roster-next', bar: null };
+      // Each shown tile (avatar + name area) selects that person; controls skips yourself.
+      if (!dcRoster.anim) {
+        for (var i = 0; i < dcTiles.length; i++) {
+          if (d.tiles[i] && inside(relRect(dcTiles[i].node, pt.sr), pt.x, pt.y, 0, 0)) {
+            return { zone: 'dc-tile-' + i, bar: null };
+          }
+        }
+      }
+      return { zone: null, bar: null };
+    }
     if (!m || m.view !== 'nowplaying' || pg.shown !== 'nowplaying') return { zone: null, bar: null };
     if (m.volume.visible && inside(relRect(el.vol, pt.sr), pt.x, pt.y, 0, 0)) return { zone: 'volume', bar: null };
     if (m.hasTimeline) {

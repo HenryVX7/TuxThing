@@ -37,6 +37,26 @@ The knob follows the player on screen and falls back to system volume when that 
 
 Lyrics come from lrclib.net and only cover songs it knows; videos and podcasts usually have none. Check Settings → Features → Lyrics is on, and that the PC has internet access.
 
+## Discord: "Discord not running"
+
+TuxThing talks to the Discord desktop app on this PC, not the browser version. Start the Discord app and wait a few seconds; the status in Settings → Preferences → Discord voice updates on its own.
+
+## Discord: "Needs approval" after about a week
+
+Discord access tokens expire after a week. TuxThing can only renew them when the Discord application is a Public Client. On the application's OAuth2 page in the Discord Developer Portal, turn on Public Client, then choose Connect once more and approve in Discord.
+
+## Discord: Connect fails with an error
+
+- Discord only lets the application's owner and the testers they add connect. The Discord account in the desktop app must be one of them.
+- Check the Application ID in Settings: it comes from the application's General Information page and is digits only. "Discord refused the connection" usually means a wrong ID.
+- Approve the prompt in the Discord app within 2 minutes. Choose Connect again if it timed out.
+
+## Discord page never appears
+
+- Settings → Preferences → Discord voice page must be on, and the status must read Connected, In a call or Demo call.
+- The page only exists while you are in a voice call. Join one, then swipe to the last page.
+- Stage channels aren't supported. Server voice channels, direct calls and group calls are.
+
 ## Restore the Car Thing's stock apps
 
 `tuxthing uninstall-device` re-enables the stock daemons and removes the sleep daemon. The loader page stays until the user reflashes the firmware or reinstalls DeskThing.

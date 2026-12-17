@@ -17,7 +17,35 @@ def test_defaults_match_spec():
         "device": {"sleep_after_min": 30, "wake_for_s": 30},
         "mic": {"match": ""},
         "features": {"lyrics": True, "stats": True},
+        "discord": {"enabled": False, "client_id": "", "demo": False},
     }
+
+
+def test_discord_settings_validation():
+    cfg, warnings = validate({"discord": {"enabled": "true", "client_id": " 1234567890123456789 "}})
+    assert cfg["discord"] == {"enabled": True, "client_id": "1234567890123456789", "demo": False}
+    assert warnings == []
+    cfg, warnings = validate({"discord": {"client_id": 1234}})
+    assert cfg["discord"]["client_id"] == "1234" and warnings == []
+    base = validate({"discord": {"client_id": "42"}})[0]
+    for bad in ("12a4", "-1", "1 2", "١٢٣", "1" * 33, True, 1.5, ["1"], -5):
+        cfg, warnings = validate({"discord": {"client_id": bad}}, base=base)
+        assert cfg["discord"]["client_id"] == "42", bad  # rejected: previous value kept
+        assert len(warnings) == 1 and warnings[0].startswith("discord.client_id"), bad
+    cfg, warnings = validate({"discord": {"client_id": ""}}, base=base)
+    assert cfg["discord"]["client_id"] == "" and warnings == []
+    cfg, warnings = validate({"discord": {"client_id": "1" * 32}})
+    assert cfg["discord"]["client_id"] == "1" * 32 and warnings == []
+
+
+def test_discord_never_a_page_and_roundtrips(tmp_path):
+    s = Settings(tmp_path / "config.toml", data={"discord": {"enabled": True, "client_id": "77"}})
+    assert "discord" not in s.pages()
+    assert "discord" not in s.client_config()["pages"]
+    s.save()
+    text = s.path.read_text()
+    assert "[discord]" in text and 'client_id = "77"' in text
+    assert tomllib.loads(text)["discord"] == {"enabled": True, "client_id": "77", "demo": False}
 
 
 def test_validate_clamps_and_coerces():

@@ -65,6 +65,7 @@
     <a href="#idle">Display &amp; sleep</a>
     <a href="#mic">Microphone</a>
     <a href="#features">Screen pages</a>
+    <a href="#discord">Discord</a>
     <a href="#macros">Macros</a>
   </div>
   <section id="knob" class="card">
@@ -91,6 +92,32 @@
     <p class="muted">Swipe between enabled pages. Now Playing always stays on.</p>
     <div class="fields" data-fields="features"></div>
     <p class="note">When you open Lyrics, TuxThing sends the track title, artist, album and duration to <b>lrclib.net</b>. Disable Lyrics to stop these requests.</p>
+  </section>
+
+  <section id="discord" class="card">
+    <h2>Discord voice</h2>
+    <p class="muted">See who is speaking in your Discord call. The page appears on the Car Thing only while you are in a call.</p>
+    <div class="discord-state" id="discord-state" role="status">
+      <span id="discord-pill" class="pill off">Checking…</span>
+      <span id="discord-detail" class="muted"></span>
+    </div>
+    <div class="fields" data-fields="discord"></div>
+    <div class="row-actions">
+      <button id="discord-connect" class="primary" aria-describedby="discord-result discord-detail" aria-disabled="true">Connect</button>
+      <button id="discord-disconnect" aria-describedby="discord-result" aria-disabled="true">Disconnect</button>
+    </div>
+    <p id="discord-result" class="result" role="status"></p>
+    <details id="discord-setup">
+      <summary>How to set up</summary>
+      <ol>
+        <li>Open the <a href="https://discord.com/developers/applications" target="_blank" rel="noopener noreferrer">Discord Developer Portal</a> and create an application. Any name works.</li>
+        <li>On the General Information page, copy the Application ID and paste it into the field above.</li>
+        <li>Optional: on the OAuth2 page, turn on Public Client. TuxThing can then renew its access without asking you again.</li>
+        <li>Turn on the Discord voice page, select Connect and approve TuxThing in the Discord app.</li>
+      </ol>
+      <p class="muted">You do not need a bot or a client secret. TuxThing talks to the Discord app on this PC, keeps its access token in your desktop keyring and does not save names or call details.</p>
+      <p class="note">Discord only lets an application's owner connect to it this way, so use an application you created yourself.</p>
+    </details>
   </section>
 
   <section id="macros" class="card">

@@ -734,3 +734,22 @@ async def test_broadcast_pairs_ack_with_the_state_it_was_built_from(env):
     st = await recv(ws, "state", pred=lambda m: m["volumeAck"] in (7, 99))
     assert st["volumeAck"] == 7
     await ws.close()
+
+
+async def test_ws_refuses_foreign_origin_and_host(env):
+    """/ws carries the Discord roster and call controls: other websites and DNS rebinding are refused."""
+    import aiohttp
+
+    c = env["client"]
+    p = c.server.port
+    for headers in ({"Origin": "http://evil.example"}, {"Origin": "null"},
+                    {"Host": f"evil.example:{p}"}, {"Host": f"127.0.0.1.nip.io:{p}"}):
+        with pytest.raises(aiohttp.WSServerHandshakeError) as e:
+            await c.ws_connect("/ws", headers=headers)
+        assert e.value.status == 403
+    # the Car Thing / desktop preview: same origin on 127.0.0.1 or localhost, or no Origin at all
+    for headers in ({}, {"Origin": f"http://127.0.0.1:{p}"},
+                    {"Host": f"localhost:{p}", "Origin": f"http://localhost:{p}"}):
+        ws = await c.ws_connect("/ws", headers=headers)
+        assert (await ws.receive_json(timeout=2))["type"] == "hello"
+        await ws.close()

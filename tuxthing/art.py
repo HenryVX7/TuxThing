@@ -45,6 +45,14 @@ def _read_file(path: Path) -> bytes | None:
         return None
 
 
+
+def _host(url: str) -> str:
+    """For logs: the host only (Discord avatar paths contain user ids)."""
+    try:
+        return urlsplit(url).hostname or "?"
+    except ValueError:
+        return "?"
+
 class ArtCache:
     def __init__(
         self,
@@ -90,7 +98,7 @@ class ArtCache:
         try:
             result = await asyncio.shield(fut)
         except Exception as e:
-            log.debug("art fetch failed for %s: %s", url, e)
+            log.debug("art fetch failed for %s: %s", _host(url), type(e).__name__)
             return None
         if result is not None and self.is_allowed(url):
             self._cache[url] = result
@@ -123,7 +131,7 @@ class ArtCache:
             )
         async with self._session.get(url) as resp:
             if resp.status != 200:
-                log.debug("art %s -> HTTP %s", url, resp.status)
+                log.debug("art %s -> HTTP %s", _host(url), resp.status)
                 return None
             # StreamReader.read(n) returns only what's buffered so far, so read until EOF (capped).
             chunks: list[bytes] = []

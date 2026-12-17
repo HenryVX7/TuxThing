@@ -81,3 +81,40 @@ def test_device_commands_dispatch(monkeypatch, tmp_path):
     assert cli.main(["install-sleepd", "--port", "8781"]) == 0
     assert cli.main(["install-loader"]) == 1
     assert calls == ["uninstall", ("sleepd", 8781, 300, 12), ("loader", 8780)]
+
+
+def test_discord_mock_flag(monkeypatch):
+    with pytest.raises(SystemExit):
+        cli.main(["doctor", "--discord-mock"])
+    seen = {}
+
+    async def fake_serve(port, use_device=True, discord_mock=False):
+        seen.update(port=port, use_device=use_device, discord_mock=discord_mock)
+        return 0
+
+    monkeypatch.setattr(cli, "serve", fake_serve)
+    assert cli.main(["serve", "--discord-mock", "--no-device", "--port", "8781"]) == 0
+    assert seen == {"port": 8781, "use_device": False, "discord_mock": True}
+    assert cli.main([]) == 0 and seen["discord_mock"] is False
+
+
+def test_discord_factory_and_mock_import_lazily(monkeypatch):
+    made = {}
+
+    class Voice:
+        def __init__(self, client_id, *, on_change=None, avatar_url=None, store=None):
+            made.update(client_id=client_id, on_change=on_change, avatar_url=avatar_url)
+
+    _fake_module(monkeypatch, "discord", DiscordVoice=Voice, MockVoice=Voice)
+    cb, av = (lambda: None), (lambda u: u)
+    assert isinstance(cli._discord_factory("42", cb, av), Voice)
+    assert made == {"client_id": "42", "on_change": cb, "avatar_url": av}
+    hub = types.SimpleNamespace(schedule_discord=cb, discord_avatar_url=av)
+    assert isinstance(cli._discord_mock(hub), Voice) and made["on_change"] is cb
+
+    broken = types.ModuleType("tuxthing.discord")  # no classes: import fails -> feature off
+    monkeypatch.setitem(sys.modules, "tuxthing.discord", broken)
+    monkeypatch.setattr(tuxthing, "discord", broken, raising=False)
+    assert cli._discord_mock(hub) is None
+    with pytest.raises(ImportError):
+        cli._discord_factory("42", cb, av)  # Hub catches this and keeps the feature off

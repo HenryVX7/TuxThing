@@ -5,7 +5,7 @@
 # Works offline; no network access during build().
 
 pkgname=tuxthing
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Now-playing screen for a Spotify Car Thing driven by a Linux PC (MPRIS + PipeWire)"
 arch=('any')

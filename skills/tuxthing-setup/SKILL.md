@@ -46,7 +46,21 @@ tuxthing doctor
 
 Check: exit code 0, and the user confirms the Car Thing shows the now-playing screen (or a clock with nothing playing). If anything fails, open [troubleshooting.md](troubleshooting.md) and match the symptom.
 
-## 5. Hand-off
+## 5. Optional: Discord voice page
+
+Ask the user whether they want the Car Thing to show who is speaking in their Discord calls. Skip this step if not. They need their own Discord application, because Discord only lets an application's owner connect to it this way.
+
+The user does these steps; you can't do them for them:
+
+1. Create an application at https://discord.com/developers/applications (any name) and copy its Application ID from General Information.
+2. Optional, recommended: on the OAuth2 page, turn on Public Client so TuxThing can renew its access. Without it, Discord asks for approval again after a week.
+3. In Settings → Preferences → Discord voice, paste the Application ID, turn on Discord voice page, choose Connect, and approve TuxThing in the Discord desktop app within 2 minutes.
+
+No bot or client secret is needed. The token goes into the desktop keyring.
+
+Check: the Discord status in Settings reads Connected (or In a call), and the Discord page appears on the Car Thing while the user is in a voice call. To try the page without Discord, turn on Demo call. If something fails, see the Discord sections of [troubleshooting.md](troubleshooting.md).
+
+## 6. Hand-off
 
 Tell the user:
 

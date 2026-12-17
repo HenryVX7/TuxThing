@@ -27,10 +27,11 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     "device": {"sleep_after_min": 30, "wake_for_s": 30},
     "mic": {"match": ""},
     "features": {"lyrics": True, "stats": True},
+    "discord": {"enabled": False, "client_id": "", "demo": False},
 }
 
 # (section, key) -> spec
-#   ("int", lo, hi) | ("enum", (choices...)) | ("bool",) | ("str", maxlen)
+#   ("int", lo, hi) | ("enum", (choices...)) | ("bool",) | ("str", maxlen) | ("digits", maxlen)
 SCHEMA: dict[tuple[str, str], tuple] = {
     ("knob", "volume_step"): ("int", 1, 10),
     ("knob", "target"): ("enum", ("player", "system")),
@@ -43,6 +44,9 @@ SCHEMA: dict[tuple[str, str], tuple] = {
     ("mic", "match"): ("str", 200),
     ("features", "lyrics"): ("bool",),
     ("features", "stats"): ("bool",),
+    ("discord", "enabled"): ("bool",),
+    ("discord", "client_id"): ("digits", 32),
+    ("discord", "demo"): ("bool",),
 }
 
 COMMENTS = {
@@ -57,8 +61,10 @@ COMMENTS = {
     ("mic", "match"): '"" = system default input; else a substring of the mic\'s name',
     ("features", "lyrics"): "false = lyrics page hidden, lrclib.net is never contacted",
     ("features", "stats"): "false = stats page hidden",
+    ("discord", "enabled"): "true = show who is speaking in your Discord call (local RPC only)",
+    ("discord", "client_id"): '"" or your Discord application\'s client id (digits)',
+    ("discord", "demo"): "true = fake call with fictional people instead of Discord (to try the page)",
 }
-
 
 
 def defaults() -> dict:
@@ -96,6 +102,17 @@ def _coerce(spec: tuple, value: Any) -> Any:
         if not isinstance(value, str):
             raise ValueError("must be a string")
         return value.strip()[: spec[1]]
+    if kind == "digits":
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            value = str(value)
+        if not isinstance(value, str):
+            raise ValueError("must be a string of digits")
+        value = value.strip()
+        if value and not (value.isascii() and value.isdigit()):
+            raise ValueError("must contain only digits")
+        if len(value) > spec[1]:
+            raise ValueError(f"must be at most {spec[1]} digits")
+        return value
     raise ValueError("unknown type")
 
 

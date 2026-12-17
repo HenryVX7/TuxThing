@@ -83,7 +83,18 @@ const FIELDS = [
     help: 'Which input the M button mutes.' },
   { sec: 'features', key: 'lyrics', type: 'bool', label: 'Lyrics page' },
   { sec: 'features', key: 'stats', type: 'bool', label: 'PC stats page', help: 'CPU, GPU and memory graphs.' },
+  { sec: 'discord', key: 'enabled', type: 'bool', label: 'Discord voice page' },
+  { sec: 'discord', key: 'demo', type: 'bool', label: 'Demo call',
+    help: 'Shows a fake call with fictional people who talk now and then, so you can try the page. Discord is not contacted while this is on.' },
+  { sec: 'discord', key: 'client_id', type: 'digits', max: 32, label: 'Application ID',
+    placeholder: 'e.g. 1234567890123456789', help: 'From your Discord application. Digits only.' },
 ];
+
+// Shown in the field status when a draft cannot be saved.
+function invalidText(def) {
+  return def.type === 'digits' ? `Use digits only, at most ${def.max}.`
+    : `Enter a whole number from ${def.min} to ${def.max}.`;
+}
 
 const fieldEls = new Map(); // "sec.key" -> {def, input, status}
 let mics = [];
@@ -123,6 +134,14 @@ function buildFields() {
         input.step = 1;
         input.required = true;
         input.inputMode = 'numeric';
+      } else if (def.type === 'digits') {
+        input = document.createElement('input');
+        input.type = 'text';
+        input.inputMode = 'numeric';
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+        input.placeholder = def.placeholder || '';
+        input.className = 'digits';
       } else {
         input = document.createElement('select');
         if (def.type === 'enum') {
@@ -161,11 +180,12 @@ function buildFields() {
     host.append(box);
     const field = { def, input, status, revision: 0, edited: false };
     fieldEls.set(fid(def), field);
-    input.addEventListener(def.type === 'int' ? 'input' : 'change', () => onFieldChange(def));
-    if (def.type === 'int') {
-      input.addEventListener('blur', () => { if (field.edited) commitNumber(def); });
+    const typed = def.type === 'int' || def.type === 'digits';
+    input.addEventListener(typed ? 'input' : 'change', () => onFieldChange(def));
+    if (typed) {
+      input.addEventListener('blur', () => { if (field.edited) commitField(def); });
       input.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && !e.isComposing) commitNumber(def);
+        if (e.key === 'Enter' && !e.isComposing) commitField(def);
       });
     }
   }
@@ -176,6 +196,10 @@ function readField(def) {
   if (def.type === 'bool') return input.checked;
   if (def.type === 'int') {
     return input.validity.valid ? input.valueAsNumber : null;
+  }
+  if (def.type === 'digits') {
+    const v = input.value.trim();
+    return /^[0-9]*$/.test(v) && v.length <= def.max ? v : null;
   }
   return input.value;
 }
@@ -200,7 +224,7 @@ function writeField(def, value) {
   input.disabled = false;
   if (def.type === 'bool') input.checked = !!value;
   else if (def.type === 'mic') fillMicOptions(value || '');
-  else input.value = value;
+  else input.value = value ?? '';
 }
 
 function setStatus(key, cls, text) {
@@ -217,14 +241,14 @@ const dirty = new Map();
 let saveTimer = null;
 let savingConfig = false;
 
-function commitNumber(def) {
+function commitField(def) {
   const k = fid(def);
   const f = fieldEls.get(k);
   clearTimeout(f.validationTimer);
   const { input } = f;
   if (readField(def) === null) {
     input.setAttribute('aria-invalid', 'true');
-    setStatus(k, 'error', `Enter a whole number from ${def.min} to ${def.max}.`);
+    setStatus(k, 'error', invalidText(def));
   } else if (dirty.has(k)) {
     flushConfig();
   }
@@ -241,7 +265,7 @@ function onFieldChange(def) {
   if (v === null) {
     dirty.delete(k);
     setStatus(k, '', 'Not saved');
-    f.validationTimer = setTimeout(() => commitNumber(def), 700);
+    f.validationTimer = setTimeout(() => commitField(def), 700);
     return;
   }
   dirty.set(k, { value: v, revision: f.revision });
@@ -268,13 +292,14 @@ async function flushConfig() {
     for (const [k, { value, revision }] of batch) {
       const f = fieldEls.get(k);
       if (revision !== f.revision) continue;
-      const got = saved[f.def.sec][f.def.key];
+      const got = saved[f.def.sec]?.[f.def.key];
       f.edited = false;
       if (got !== value) {
         writeField(f.def, got);
         setStatus(k, 'adjusted', `Adjusted to ${got}`);
       } else setStatus(k, 'saved', 'Saved automatically');
     }
+    if ([...batch.keys()].some(k => k.startsWith('discord.'))) loadDiscord();
   } catch (e) {
     for (const [k, { revision }] of batch) {
       const f = fieldEls.get(k);
@@ -300,6 +325,10 @@ async function loadConfig() {
     if (request !== configRequest) return;
     for (const [k, { def, input, edited }] of fieldEls) {
       if (edited || document.activeElement === input) continue;
+      if (!cfg[def.sec] || !(def.key in cfg[def.sec])) {
+        setStatus(k, 'error', 'Not available in this TuxThing version.');
+        continue;
+      }
       if (input.disabled) setStatus(k, '', '');
       writeField(def, cfg[def.sec][def.key]);
     }
@@ -635,6 +664,110 @@ async function testMacro(slot) {
   }
 }
 
+// ---------------------------------------------------------------- discord
+
+let discord = null; // last GET /api/discord, null until loaded or when unavailable
+let discordRequest = 0;
+let discordBusy = null; // 'connect' | 'disconnect' while a request runs
+
+function discordView(d) {
+  if (!d) return ['off', 'Unavailable', 'This TuxThing version has no Discord support.'];
+  if (d.demo) return ['on', 'Demo call', 'The Car Thing shows a fake call. Swipe to the last page to see it. Turn off Demo call to use Discord.'];
+  if (!d.configured) return ['off', 'Not set up', 'Add your Application ID below. See How to set up.'];
+  if (!d.enabled) return ['off', 'Off', 'Turn on the Discord voice page to connect.'];
+  switch (d.state) {
+    case 'no_client': return ['off', 'Discord not running', 'Open the Discord desktop app on this PC.'];
+    case 'needs_auth': return ['off', 'Needs approval', 'Select Connect, then approve TuxThing in the Discord app.'];
+    case 'authorizing': return ['', 'Waiting for approval in Discord…', 'Approve TuxThing in the Discord app.'];
+    case 'connected': return d.inCall ? ['on', 'In a call', ''] : ['on', 'Connected', 'The page appears when you join a call.'];
+    case 'reconnecting': return ['', 'Reconnecting', 'Trying to reach the Discord app again.'];
+    case 'error': return ['bad', 'Error', d.error || 'Something went wrong.'];
+    default: return ['off', d.state || 'Unknown', d.error || ''];
+  }
+}
+
+function renderDiscord() {
+  const [cls, label, detail] = discordView(discord);
+  const pillEl = $('discord-pill');
+  pillEl.className = 'pill ' + cls;
+  if (pillEl.textContent !== label) pillEl.textContent = label;
+  const extra = discord && !discord.demo && discord.keyring === false && discord.configured
+    ? ' No desktop keyring found, so you need to connect again after TuxThing restarts.' : '';
+  const text = (detail + extra).trim();
+  if ($('discord-detail').textContent !== text) $('discord-detail').textContent = text;
+
+  const ready = !!(discord && !discord.demo && discord.enabled && discord.configured);
+  const linked = ready && ['connected', 'reconnecting', 'error', 'no_client'].includes(discord.state);
+  const connect = $('discord-connect');
+  const hadFocus = document.activeElement === connect;
+  connect.hidden = ready && discord.state === 'connected' && discordBusy !== 'connect';
+  setDiscordButton(connect, ready && !discordBusy && discord.state !== 'authorizing');
+  const action = discordBusy === 'connect' ? 'Waiting for approval…' : 'Connect';
+  if (connect.textContent !== action) connect.textContent = action;
+  setDiscordButton($('discord-disconnect'), linked && !discordBusy);
+  if (hadFocus && connect.hidden) $('discord-disconnect').focus();
+}
+
+// aria-disabled instead of disabled: the button keeps keyboard focus while a request runs.
+function setDiscordButton(button, enabled) {
+  if (enabled) button.removeAttribute('aria-disabled');
+  else button.setAttribute('aria-disabled', 'true');
+}
+
+async function loadDiscord() {
+  const request = ++discordRequest;
+  try {
+    const d = await api('GET', '/api/discord');
+    if (request !== discordRequest) return;
+    discord = d && typeof d === 'object' ? d : null;
+  } catch (e) {
+    if (request !== discordRequest) return;
+    discord = null;
+    if (e.status !== 404) {
+      $('discord-pill').className = 'pill bad';
+      $('discord-pill').textContent = 'Error';
+      $('discord-detail').textContent = `Could not check Discord: ${e.message}`;
+      setDiscordButton($('discord-connect'), false);
+      setDiscordButton($('discord-disconnect'), false);
+      return;
+    }
+  }
+  renderDiscord();
+}
+
+function discordResult(cls, text) {
+  const r = $('discord-result');
+  r.className = 'result ' + cls;
+  r.textContent = text;
+}
+
+async function discordAction(name) {
+  if (discordBusy || $(`discord-${name}`).getAttribute('aria-disabled') === 'true') return;
+  if (name === 'disconnect' && !(await confirmDialog('Disconnect Discord?',
+    'TuxThing forgets its access and stops showing your calls. To use it again, select Connect and approve it in Discord.',
+    'Disconnect'))) return;
+  discordBusy = name;
+  renderDiscord();
+  discordResult('', name === 'connect'
+    ? 'Approve TuxThing in the Discord app. This can take up to 2 minutes.'
+    : 'Disconnecting…');
+  try {
+    const r = await api('POST', `/api/discord/${name}`);
+    const failed = r && r.ok === false;
+    discordResult(failed ? 'error' : 'ok', (r && r.message) || (failed ? 'Failed.'
+      : name === 'connect' ? 'Connected.' : 'Disconnected.'));
+  } catch (e) {
+    discordResult('error', e.message);
+  } finally {
+    discordBusy = null;
+    await loadDiscord();
+    renderDiscord();
+  }
+}
+
+$('discord-connect').addEventListener('click', () => discordAction('connect'));
+$('discord-disconnect').addEventListener('click', () => discordAction('disconnect'));
+
 // ---------------------------------------------------------------- device actions
 
 const ACTIONS = {
@@ -723,6 +856,7 @@ function trackNav() {
     idle: 'idle dim clock backlight wake timer',
     mic: 'mic input mute audio',
     features: 'features lyrics stats cpu gpu memory',
+    discord: 'voice call speaking talking rpc oauth developer portal connect disconnect approve keyring token',
     macros: 'commands buttons shortcuts shell',
     device: 'usb adb reinstall loader reboot stock restore restart connection serial transport',
     logs: 'errors journal diagnostics troubleshooting'
@@ -752,6 +886,7 @@ function trackNav() {
     }
     measureNav();
     if (page.id === 'system') loadLogs();
+    if (page.id === 'preferences') loadDiscord();
     if (target?.matches('section.card')) {
       target.tabIndex = -1;
       if (focus) target.focus({ preventScroll: true });
@@ -852,10 +987,18 @@ window.addEventListener('beforeunload', (e) => {
   e.returnValue = true;
 });
 
-window.addEventListener('focus', () => { if (!sessionDead) { loadConfig(); loadStatus(); loadMics(); } });
+window.addEventListener('focus', () => {
+  if (sessionDead) return;
+  loadConfig(); loadStatus(); loadMics();
+  if (!$('preferences').hidden) loadDiscord();
+});
 document.addEventListener('visibilitychange', syncMirror);
 window.addEventListener('pagehide', () => stopMirror());
 window.addEventListener('pageshow', syncMirror);
 
-setInterval(() => { if (!document.hidden && !sessionDead) loadStatus(); }, 3000);
+setInterval(() => {
+  if (document.hidden || sessionDead) return;
+  loadStatus();
+  if (!$('preferences').hidden) loadDiscord();
+}, 3000);
 setInterval(() => { if (!document.hidden && !sessionDead && !$('system').hidden && $('logs-auto').checked) loadLogs(); }, 5000);

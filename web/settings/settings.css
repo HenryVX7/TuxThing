@@ -158,7 +158,9 @@ input[type=number] { max-width: 100px; font-variant-numeric: tabular-nums; }
 input[aria-invalid=true] { border-color: var(--error); }
 button, .button { background: var(--raised); cursor: pointer; width: auto; font-size: 14px; font-weight: 550; padding-inline: 15px; }
 button:hover, .button:hover { background: #343740; }
-:disabled { opacity: .55; cursor: default; }
+:disabled, [aria-disabled=true] { opacity: .55; cursor: default; }
+button[aria-disabled=true]:hover { background: var(--raised); }
+button.primary[aria-disabled=true]:hover { background: #ebedf3; }
 button.primary, .button { color: #121318; background: #ebedf3; border-color: transparent; }
 button.primary:hover, .button:hover { background: white; }
 button.danger { color: var(--error); border-color: #814344; }
@@ -181,6 +183,17 @@ summary { cursor: pointer; color: var(--focus); }
 pre { background: #0d0e11; border: 1px solid var(--line); padding: 14px; border-radius: 9px; white-space: pre-wrap; font: 13px/1.6 ui-monospace, monospace; }
 #logs-box { height: clamp(240px, 60vh, 760px); overflow: auto; }
 dialog { width: min(440px, 94vw); }
+
+/* Discord */
+.discord-state { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; margin-top: 14px; padding: 12px 14px; background: #15161a; border: 1px solid var(--line); border-radius: 10px; font-size: 14px; }
+.discord-state:empty { display: none; }
+input.digits { max-width: 260px; font-variant-numeric: tabular-nums; }
+#discord .row-actions { margin-top: 6px; }
+#discord-result { margin: 10px 0 0; }
+#discord details { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 16px; }
+#discord ol { margin: 12px 0; padding-left: 22px; display: grid; gap: 8px; }
+#discord details a { color: var(--focus); text-decoration: underline; text-underline-offset: 2px; }
+#discord details .note { margin-top: 12px; }
 dialog::backdrop { background: #000a; }
 dialog h3 { margin-top: 0; }
 

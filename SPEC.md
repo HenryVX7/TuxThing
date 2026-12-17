@@ -271,3 +271,180 @@ stats = true             # false = stats page hidden
   `/usr/lib/udev/rules.d/60-tuxthing.rules`, `/usr/share/applications/tuxthing-settings.desktop`
   (xdg-open http://127.0.0.1:8780/settings), README/LICENSE?. `Makefile` targets: `test`, `package` (makepkg in a
   temp build dir), `dev` (run on 8781 --no-device). Setup on a pacman install needs no sudo.
+
+## v7: Discord voice page (private prototype, user-approved; branch `discord-voice`)
+
+Goal: glance at the Car Thing to see **who is speaking** in the Discord call you are in. v7 is the
+roster; v7.1 adds per-person volume and mute-for-you, v7.2 the call controls (Discord mute and
+deafen, hold to leave, move within the current server). Shipped in v0.3.0.
+
+Hard limits: official Discord client over local RPC IPC only. No bot, no client mods, no audio
+processing, no hosted service, no client secret. Never log or persist names, ids, channel names or
+tokens (tokens: desktop keyring via `secret-tool`, else memory only).
+
+### Discord access (verified 2026-12-16 on the user's machine)
+- IPC socket `$XDG_RUNTIME_DIR/discord-ipc-{0..9}` (then `$TMPDIR`, `$TMP`, `$TEMP`, `/tmp`). Frame =
+  `<uint32 LE opcode><uint32 LE length><json>`; ops 0 HANDSHAKE `{v:1, client_id}`, 1 FRAME, 2 CLOSE,
+  3 PING (answer 4 PONG with the same payload). READY can take up to ~20 s while the client is busy.
+- `AUTHORIZE` with `{client_id, scopes: ["rpc", "identify"], code_challenge, code_challenge_method: "S256"}`
+  and **no** `redirect_uri` (Discord rejects it in the RPC flow). `rpc.voice.read` is rejected
+  (`invalid_scope`) for unapproved apps; `rpc` works for the app owner.
+- Token exchange: `POST https://discord.com/api/v10/oauth2/token`, form body
+  `grant_type=authorization_code, client_id, code, code_verifier`. Must send a
+  `User-Agent: DiscordBot (https://github.com/HenryVX7/TuxThing, <version>)` header (403 otherwise).
+  Refresh (`grant_type=refresh_token`, `client_id`) only works when the app is marked Public Client;
+  on failure state becomes `needs_auth`.
+- Then `AUTHENTICATE {access_token}`. `AUTHORIZE` shows a prompt inside Discord, so it only ever runs
+  on an explicit user action (Settings → Connect), never automatically.
+- Events: `SUBSCRIBE VOICE_CHANNEL_SELECT {}`; per channel `VOICE_STATE_CREATE/UPDATE/DELETE` and
+  `SPEAKING_START/STOP` with `{channel_id}` (UNSUBSCRIBE the old channel on switch). Roster from
+  `GET_SELECTED_VOICE_CHANNEL` (channel `type` 2 = server voice, 1 = DM, 3 = group DM; 13 = stage: ignored).
+  Display name = `nick` or `user.global_name` or `user.username`. Avatar
+  `https://cdn.discordapp.com/avatars/{user.id}/{user.avatar}.png?size=128` (none → initials), served
+  to the Car Thing through the existing `/art?u=` proxy after `ArtCache.allow(url)`.
+
+### Python module `tuxthing/discord.py` (owner: agent A)
+```python
+class DiscordError(Exception): ...
+class DiscordVoice:
+    def __init__(self, client_id: str, *, on_change=None, store=None, http=None,
+                 ipc_paths=None, avatar_url=None, version: str = __version__): ...
+    async def run(self) -> None        # connect/reconnect loop until cancelled; never prompts
+    async def authorize(self, timeout: float = 120.0) -> None   # explicit; raises DiscordError(user-safe msg)
+    async def forget(self) -> None     # delete stored token, drop the connection, state needs_auth
+    def status(self) -> dict           # {"state", "inCall", "error"}; no names/ids
+    def message(self) -> dict          # the WS payload below
+class MockVoice:                       # same interface; fictional people, cycling speakers (dev/screens)
+```
+`state` ∈ `no_client` (Discord not running), `needs_auth`, `authorizing`, `connected`, `reconnecting`,
+`error`. `on_change()` is called synchronously after every change of `message()`. `avatar_url(url) -> str`
+maps a CDN URL to what the Car Thing loads (Hub passes one that allows it in ArtCache and returns
+`/art?u=…`). Losing the IPC connection during a call: `reconnecting` with `call: null` for 10 s, then
+`no_client` (or `connected` without call if it came back). Reconnect backoff 1 s → 30 s.
+
+### WebSocket (server → every client; sent on change and right after `hello`)
+```json
+{"type": "discord", "status": "connected" | "reconnecting" | "off",
+ "call": null | {"kind": "server" | "dm" | "group", "channel": "General" | null,
+   "participants": [{"id": "…", "name": "Alex", "avatarUrl": "/art?u=…" | null,
+                     "self": false, "muted": false, "deafened": false, "speaking": true}]}}
+```
+`channel` is only set for `kind: "server"` (never show private chat titles). Participant order is
+join order and stable. `status: "off"` whenever the feature is disabled or not connected. Speaking
+updates must leave the server immediately (no broadcast debounce); target ≤ 250 ms end to end.
+
+### Car Thing page (owner: agent C)
+- Page `discord` is appended to the swipe order only while `call` is non-null or `status` is
+  `reconnecting`. It never opens by itself. When it disappears while shown, go back to the page
+  shown before it (default nowplaying).
+- Discord's dark palette (page #313338 solid, surfaces/pills/panels/dialogs #2b2d31, badges #1e1f22,
+  title #f2f3f5, names #dbdee1, secondary #b5bac1, dimmed #949ba4, accent blurple #5865f2 for the
+  selection halo, volume fill and primary buttons, red #f23f43 status icons, leave button #da373c, bar
+  track and 100 % mark #4e5058), **except the speaking highlight, which stays white** (white ring +
+  white wave dots, never green). Initials avatars use Discord's default-avatar colours (#5865f2,
+  #757e8a, #3ba55c, #faa61a, #eb459f; Discord red left out because red means muted / leave here) picked stably
+  from the participant id, white initials.
+  No blur/filters. Animations are transform/opacity only: the stepped wave dots, the 1 s leave
+  ring, the roster-group slide (out 150 ms, in 230 ms) and the song pill dropping in from the top.
+- Floating avatars, no boxes: two loose rows of three (top row shifted right), avatar (or initials), name,
+  status badges, own tile labelled "You". Every applicable badge shows, stacked up the avatar's
+  lower-right edge (bottom to top: deafened, mic off (server or self mute), muted for you), each 30 px
+  round #1e1f22 with a dark outline ring, overlapping the one below by ~6 px without covering its glyph.
+  Speaking = white ring around the avatar + three wave dots under the name (no Discord green). The wave is a
+  stepped ~7 fps CSS transform animation: the Car Thing draws in software and a smooth 60 fps wave
+  measured ~100 % of a core (stepped: ~27–33 % with two speakers, only while the page is shown). It
+  cannot follow loudness (Discord sends start/stop only). The highlight
+  stays 500 ms after SPEAKING_STOP so overlaps read at a glance. Header: server channel name or
+  "Direct call" / "Group call", and the participant count.
+- More than 6 people: tiles keep their slots; touch arrows (3/4 down the screen, clear of the knob) page the roster (the group slides out toward the arrow and the next slides in); a strip names speakers
+  who are on another roster page.
+- `reconnecting`: clear names, show "Reconnecting to Discord…".
+- While the Discord page is shown during a call: no auto-dim. Other pages keep their timers.
+- Song changes (new title, artist or player) while the Discord page is shown: a Discord-dark pill
+  "♫ Title · Artist" for 4 s. It drops in from the top edge (over the call header, clear of the
+  clock) and slides back up when it leaves. Never on other pages.
+- Chromium 69 / ES2018 rules apply.
+
+### Settings (`[discord]` in config.toml; owner: agent B; UI: agent D)
+- `enabled = false`, `client_id = ""` (digits only, ≤ 32). Discord page is never in `pages`; it is dynamic.
+- `GET /api/discord` → `status()` plus `{enabled, configured, keyring}`;
+  `POST /api/discord/connect` → runs `authorize()` (≤ 120 s; user approves inside Discord) →
+  `{ok, message}`; `POST /api/discord/disconnect` → `forget()`.
+- `tuxthing serve --discord-mock` uses `MockVoice` regardless of settings (desktop preview, screenshots).
+- `demo = true` (Settings → Demo call) swaps in `MockVoice` on the running service so the page can be
+  tried on the real Car Thing: 8 fictional people take turns (1–6 s), with pauses, occasional
+  interjections and some longer silences. Discord is not contacted while it is on.
+
+### v7.1: per-person volume (user-approved; build against the Demo call, then verify on real Discord)
+- Participants gain `"volume": 0..200` (your local volume for them; 100 = normal; RPC voice-state
+  top-level `volume`, default 100) and `"localMute": bool` (you muted them for yourself; top-level
+  `mute` of the RPC voice-state object, **not** `voice_state.mute`, which is a server mute and stays in
+  `muted`). Your own entry: `volume: 100, localMute: false`, never adjustable.
+- Client → server: `{"type": "discord_user", "id": "<participant id>", "volume"?: int, "mute"?: bool}`.
+  Server clamps volume to 0..200, ignores unknown ids and your own id, and coalesces per person
+  (latest value wins; one request in flight per person). Real backend: RPC `SET_USER_VOICE_SETTINGS
+  {user_id, volume?, mute?}`. Failure: log the error class only, and send one `{"type": "toast",
+  "text": "Couldn't change their volume"}` to the client that asked.
+- `DiscordVoice` / `MockVoice`: `async set_user(user_id: str, *, volume: int | None = None,
+  mute: bool | None = None) -> None` (raises `DiscordError`); the next `message()` reflects it
+  (MockVoice: immediately; real: from Discord's VOICE_STATE_UPDATE, plus an optimistic update).
+- Car Thing (Discord page only):
+  - Tap a person (not yourself, not while reconnecting) to select them. Tap them again, press Back
+    (Escape), swipe to another page, or have them leave or move to another roster group: selection
+    clears. Tapping another person moves the selection.
+  - While selected: knob turn = their volume ±5 per detent (0..200; optimistic, sent immediately);
+    turning never unmutes. Knob press (Enter, short) = toggle `localMute`. Long press does nothing.
+    Without a selection the knob keeps controlling music volume as everywhere else.
+  - Selected tile: soft blurple halo behind the avatar (the white ring stays for speaking only). A
+    panel replaces the bottom strip: name, a bar with a mark at 100 %, and the percent (no text for
+    local mute; the bar fill dims while muted). No auto-dim while someone is selected.
+  - Locally muted people: dimmed, with a red speaker-off badge (distinct from the mic-off badge).
+  - Wake-only input rules still apply (the first touch or turn on a dimmed screen only wakes it).
+
+### v7.2: call controls (user-approved; build against the Demo call, then verify on real Discord)
+- Capabilities: the `discord` WS message gains `"caps": {"selfMute": bool, "deafen": bool, "leave": bool,
+  "move": bool}` (always present; all false while the feature is off). Each control is hidden on the
+  Car Thing unless its cap is true. Backends expose a `caps` dict: `DiscordVoice` defaults to
+  all four on (constructor `caps=` overrides keys); `MockVoice` enables all four. Discord's docs say
+  RPC voice settings may be undone when the controlling app disconnects. Tested on the official Linux
+  client (2026-12-17): self mute and deafen applied, survived a disconnect + reconnect and were not
+  reverted, so they are on. GET_CHANNELS works with the `rpc` scope (lists the server's voice
+  channels). Leave and move (SELECT_VOICE_CHANNEL) were tried live by the user the same day and
+  worked. Still untested live: per-person volume and mute-for-you (need a second person). The Hub sanitises caps (only `True` counts) and adds them to every message.
+- Calls gain `"me": {"mute": bool, "deaf": bool}`: your own Discord self-mute / self-deafen (RPC
+  voice state `self_mute` / `self_deaf` of your entry, plus an optimistic update after a change).
+- Python API on both voice classes (raise `DiscordError` with user-safe text; logs carry error class
+  names only, never names, ids, channel names or tokens):
+  `async self_voice(*, mute=None, deaf=None)` → RPC `SET_VOICE_SETTINGS {mute?, deaf?}`;
+  `async leave()` → `SELECT_VOICE_CHANNEL {channel_id: null}`;
+  `async voice_channels() -> [{"id", "name"}]` → `GET_CHANNELS {guild_id}`, type 2 only, excluding
+  the current channel (server calls only; the result is remembered for `move`);
+  `async move(channel_id)` → `SELECT_VOICE_CHANNEL {channel_id, force: true}`; only ids from the last
+  `voice_channels()` of the same call are accepted.
+- WS client → server (validated server-side; ignored when the cap is false or there is no call):
+  `{"type": "discord_self", "mute"?: bool, "deaf"?: bool}` (mute needs `selfMute`, deaf needs
+  `deafen`), `{"type": "discord_leave"}`, `{"type": "discord_channels"}` (server calls with `move`
+  only) → reply to that client only `{"type": "discord_channels", "channels": [{"id", "name"}]}`
+  (≤ 50, names ≤ 100 chars), `{"type": "discord_move", "id": "<channel id>"}`. Actions run one at a
+  time. Failures send one toast to the client that asked: "Couldn't change Discord mute",
+  "Couldn't change Discord deafen", "Couldn't leave the call", "Couldn't load channels",
+  "Couldn't move".
+- Car Thing (Discord page, connected call only):
+  - **M** toggles your Discord mute when `caps.selfMute`; on every other page, or without the cap,
+    M toggles the Linux mic as before. Each Discord toggle shows a small toast ("Muted in Discord" /
+    "Unmuted in Discord"), never the big system-mic toast, and never touches the system mic. Your
+    tile shows your Discord mute/deafen with the tile's round badges (distinct from the red system
+    mic badge).
+  - Control row in the header, right of the title and left of the mic badge / clock: Move (server
+    calls with `caps.move`), Mute (`caps.selfMute`; same toggle as M; red mic-off while muted),
+    Deafen (`caps.deafen`; lit while deafened), Leave (`caps.leave`). With buttons shown the title
+    area ends at x 308 (four buttons start at x 320).
+  - Leave: hold 1 s; a ring fills around the button (two rotating half-rings: transform only);
+    releasing early or sliding off cancels. A tap never leaves. Then `discord_leave`.
+  - Move: tap → a sheet lists the other voice channels of this server ("Loading…", "No other voice
+    channels", 5 per page with arrows). Tap one → "Move to <name>?" with Cancel / Move. Move sends
+    `discord_move`. Back (Escape), a tap outside the sheet, a page change or the call ending/changing
+    closes it. While the sheet is open, swipes don't change page and a person selection is cleared.
+  - The per-person volume panel keeps the bottom while someone is selected.
+- `MockVoice`: all four work. Leave ends the fake call (the page disappears) and the demo call
+  rejoins after ~5 s; move switches between a few fictional channels; mute/deafen flip your entry.

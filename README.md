@@ -12,6 +12,7 @@ TuxThing turns a Spotify Car Thing into a desk screen for your Linux PC. A small
 - **PC stats**: CPU and GPU load and temperature, VRAM, RAM, with 60 second graphs.
 - **Mic mute** on the M button, with a red badge while muted.
 - **Macros**: long-press 1, 3 or 4 to run your own commands.
+- **Discord voice page** that shows who is speaking in your call, with per-person volume, mute, deafen, move and leave. See [Discord voice page](#discord-voice-page).
 - **Idle clock, dimming, and sleep.** The screen turns off after 30 minutes without the PC.
 - **Settings page** in your browser, with a live mirror of the Car Thing's screen.
 
@@ -142,6 +143,35 @@ You can change the knob, timers, microphone and screen pages without pressing Sa
 
 TuxThing stores settings in `~/.config/tuxthing/config.toml` and macros in `~/.config/tuxthing/macros.toml`. You can edit both by hand; the service picks up changes within 2 seconds.
 
+## Discord voice page
+
+The Discord page shows who is speaking in the call you are in. It works with the official Discord desktop app. Discord only lets an application's owner connect to it this way, so you create your own Discord application once. It takes about two minutes.
+
+![Discord page with people in two rows, one speaking](docs/screenshots/discord.png)
+
+To set it up:
+
+1. Create an application at <https://discord.com/developers/applications>. Any name works.
+2. Copy its Application ID and paste it into Settings → Preferences → Discord voice.
+3. Optional: on the application's OAuth2 page, turn on **Public Client**. TuxThing can then renew its access without asking you again.
+4. Turn on **Discord voice page**, choose **Connect** and approve TuxThing in the Discord app.
+
+You don't need a bot or a client secret. TuxThing talks to the Discord desktop app on your PC and keeps its access token in your desktop keyring. It never logs or saves names or call details.
+
+The page joins the swipe order only while you are in a call, and it never opens by itself. People who are speaking get a white ring and three wave dots. With more than six people, tap the arrows to page through groups of six.
+
+To change someone's volume for yourself, tap them and turn the knob. Press the knob to mute them for you. Tap them again or press Back to finish. Without a selection the knob controls music volume as usual.
+
+The buttons at the top of the page:
+
+- **Move** lists the other voice channels in the server. Pick one, then confirm.
+- **Mute** and **Deafen** set your Discord mute and deafen. On the Discord page, the M button mutes you in Discord. On every other page it mutes your PC microphone, as before.
+- **Leave** needs a one-second hold. A ring fills while you hold, and letting go early cancels.
+
+When a song changes while you are on the Discord page, a pill with the title and artist drops in from the top for 4 seconds.
+
+Turn on **Demo call** to try the page without Discord. It shows a call with fictional people who take turns talking, and TuxThing doesn't contact Discord while it is on. Every button works in the Demo call, and the call comes back 5 seconds after you leave it.
+
 ## Idle, dim and sleep
 
 - Pause for 30 s on Now Playing and the Car Thing shows a full-screen clock.
@@ -150,7 +180,9 @@ TuxThing stores settings in `~/.config/tuxthing/config.toml` and macros in `~/.c
 
 ## Privacy
 
-TuxThing talks to one outside service. While you have the Lyrics page open, the PC sends the current track's title, artist, album and length to lrclib.net and keeps the results in memory. Turn lyrics off in Settings to stop that. The PC also downloads album art from the URL your player reports, such as Spotify's image CDN, and passes it to the Car Thing.
+TuxThing talks to one outside service unless you turn on the Discord voice page. While you have the Lyrics page open, the PC sends the current track's title, artist, album and length to lrclib.net and keeps the results in memory. Turn lyrics off in Settings to stop that. The PC also downloads album art from the URL your player reports, such as Spotify's image CDN, and passes it to the Car Thing.
+
+With the Discord voice page on, the PC reads your call from the Discord app over a local socket. It contacts discord.com only to get or renew its access token, and downloads avatars of the people in your call from Discord's CDN. Names and call details stay in memory.
 
 The settings page and its API listen on 127.0.0.1 only, and the API rejects requests from other websites.
 
@@ -166,7 +198,7 @@ The Car Thing keeps the TuxThing loader page until you reflash it or reinstall D
 
 ## Troubleshooting
 
-Run `tuxthing doctor` first. [`skills/tuxthing-setup/troubleshooting.md`](skills/tuxthing-setup/troubleshooting.md) lists symptoms and fixes for the common problems: missing permissions, a Car Thing stuck on "Waiting for PC", a screen that never sleeps, and lyrics that don't show.
+Run `tuxthing doctor` first. [`skills/tuxthing-setup/troubleshooting.md`](skills/tuxthing-setup/troubleshooting.md) lists symptoms and fixes for the common problems: missing permissions, a Car Thing stuck on "Waiting for PC", a screen that never sleeps, lyrics that don't show, and Discord connection problems.
 
 ## Develop
 

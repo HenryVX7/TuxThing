@@ -101,9 +101,54 @@
     </div>
   </div>
   </div>
+  <!-- Discord voice page: only in the swipe order while a call is on (or reconnecting) -->
+  <div id="pg-discord" class="page">
+  <div id="discord-view" class="view">
+    <div id="dc-head">
+      <div id="dc-title"></div>
+      <div id="dc-count"></div>
+    </div>
+    <div id="dc-grid"></div><!-- 6 tiles, built once by app.js -->
+    <div id="dc-prev" class="dc-arrow off"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.4 7.4L14 6l-6 6 6 6 1.4-1.4L10.8 12z"/></svg></div>
+    <div id="dc-next" class="dc-arrow off"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.6 16.6L10 18l6-6-6-6-1.4 1.4 4.6 4.6z"/></svg></div>
+    <div id="dc-strip"><span id="dc-strip-pill"><span class="dc-wave"><i></i><i></i><i></i></span><span id="dc-strip-text"></span></span></div>
+    <!-- per-person volume: replaces the strip while someone is selected -->
+    <div id="dc-panel">
+      <div id="dc-p-name"></div>
+      <div id="dc-p-bar"><div id="dc-p-fill"></div><div id="dc-p-mark"></div></div>
+      <div id="dc-p-pct"></div>
+    </div>
+    <!-- call controls (v7.2): each shown only when the server's caps allow it -->
+    <div id="dc-ctl">
+      <div id="dc-move" class="dc-btn off"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.99 11L3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/></svg></div>
+      <div id="dc-mute" class="dc-btn off"><svg class="ic dc-mic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z"/></svg><svg class="ic dc-mic-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 11h-1.7c0 .74-.16 1.43-.43 2.05l1.23 1.23c.56-.98.9-2.09.9-3.28zm-4.02.17c0-.06.02-.11.02-.17V5c0-1.66-1.34-3-3-3S9 3.34 9 5v.18l5.98 5.99zM4.27 3L3 4.27l6.01 6.01V11c0 1.66 1.33 3 2.99 3 .22 0 .44-.03.65-.08l1.66 1.66c-.71.33-1.5.52-2.31.52-2.76 0-5.3-2.1-5.3-5.1H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c.91-.13 1.77-.45 2.54-.9L19.73 21 21 19.73 4.27 3z"/></svg></div>
+      <div id="dc-deafen" class="dc-btn off"><svg class="ic dc-hp" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 0 0-9 9v7c0 1.1.9 2 2 2h3v-8H5v-1a7 7 0 0 1 14 0v1h-3v8h3c1.1 0 2-.9 2-2v-7a9 9 0 0 0-9-9z"/></svg><svg class="ic dc-hp-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4c3.87 0 7 3.13 7 7v2h-2.92L21 16.92V11c0-4.97-4.03-9-9-9-1.95 0-3.76.62-5.23 1.68l1.44 1.44C9.3 4.41 10.6 4 12 4zM2.27 1.72L1 3l3.33 3.32C3.49 7.68 3 9.29 3 11v7c0 1.66 1.34 3 3 3h3v-8H5v-2c0-1.17.29-2.26.79-3.22L15 17v4h3c.3 0 .59-.06.86-.14L21 23l1.27-1.27z"/></svg></div>
+      <div id="dc-leave" class="dc-btn off">
+        <!-- hold-to-leave ring: two half rings rotate in turn (transform only) -->
+        <div class="dc-ring"><div class="dc-ring-h dc-ring-r"><i></i></div><div class="dc-ring-h dc-ring-l"><i></i></div></div>
+        <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.956.956 0 0 1-.29-.7c0-.28.11-.53.29-.71C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28a11.27 11.27 0 0 0-2.67-1.85.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z"/></svg>
+      </div>
+    </div>
+    <!-- move sheet: channel list, then "Move to <name>?" -->
+    <div id="dc-sheet">
+      <div id="dc-sheet-box">
+        <div id="dc-sheet-title"></div>
+        <div id="dc-sheet-x"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></div>
+        <div id="dc-sheet-msg"></div>
+        <div id="dc-sheet-rows"><div class="dc-row"></div><div class="dc-row"></div><div class="dc-row"></div><div class="dc-row"></div><div class="dc-row"></div></div>
+        <div id="dc-sheet-prev" class="dc-sheet-arrow"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.4 7.4L14 6l-6 6 6 6 1.4-1.4L10.8 12z"/></svg></div>
+        <div id="dc-sheet-page"></div>
+        <div id="dc-sheet-next" class="dc-sheet-arrow"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.6 16.6L10 18l6-6-6-6-1.4 1.4 4.6 4.6z"/></svg></div>
+        <div id="dc-sheet-cancel" class="dc-sheet-btn">Cancel</div>
+        <div id="dc-sheet-ok" class="dc-sheet-btn">Move</div>
+      </div>
+    </div>
+    <div id="dc-msg"></div>
+  </div>
+  </div>
   </div>
 
-  <div id="dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
+  <div id="dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
   <div id="small-clock"></div>
   <div id="mic-badge">
     <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
@@ -153,7 +198,8 @@
     <div><kbd>Enter</kbd> Play / pause &middot; hold to seek</div>
     <div><kbd>Esc</kbd> Back / cancel seek</div>
   </div>
-  <p>Drag across the preview to swipe. Click the artwork, progress bar or volume indicator to interact.</p>
+  <p>Drag across the preview to swipe. Click the artwork, progress bar or volume indicator to interact.
+    On the Discord page, click a person, then turn the knob for their volume; <kbd>Enter</kbd> mutes them for you.</p>
 </aside>
 
 <script src="/static/controls.js"></script>

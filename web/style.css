@@ -554,6 +554,27 @@ body.preview #stage {
 #toast.mic-muted { background: #d32f2f; color: #fff; }
 #toast.mic-live { background: #1db954; color: #000; }
 
+/* song changed while the Discord page is shown: a Discord-dark pill drops in from the
+   top edge (over the call header, clear of the clock) and slides back up when it leaves */
+#toast.track {
+  left: 150px;
+  top: 12px;
+  width: 452px;                   /* + 48px padding: ends at x 650, clear of the clock */
+  padding: 7px 24px;
+  background: #2b2d31;
+  color: #f2f3f5;
+  font-size: 20px;
+  box-shadow: 0 0 0 1px #1e1f22, 0 6px 16px rgba(0, 0, 0, 0.45);
+  transform: translateY(-72px);
+  transition: transform 0.35s cubic-bezier(0.215, 0.61, 0.355, 1), opacity 0.35s;
+}
+#toast.track.show { transform: translateY(0); }
+#toast.track:before {
+  content: "\266B";
+  margin-right: 10px;
+  color: #b5bac1;
+}
+
 /* ---------------------------------------------------------------- page dots */
 
 #dots {
@@ -799,6 +820,589 @@ body.preview #stage {
 #sp-ram { stroke: #ba68c8; }
 
 .card.na .c-big { color: rgba(255, 255, 255, 0.35); }
+
+/* ---------------------------------------------------------------- discord page */
+
+/* Discord's dark palette (#313338 page, #2b2d31 surfaces, #1e1f22 badges, blurple #5865f2),
+   except speaking: a thick white ring + white wave dots under the name (never green).
+   Animations (transform/opacity only): the stepped wave dots, the 1 s leave ring, the roster
+   group slide and the song pill. */
+#pg-discord { background: #313338; }
+
+#dc-head {
+  position: absolute;
+  left: 24px;
+  top: 14px;
+  width: 470px;                    /* clear of the fixed mic badge + clock */
+  height: 56px;
+}
+#discord-view.has-ctl #dc-head { width: 284px; } /* ends at x 308: clear of the 4 call buttons (from x 320) */
+
+#dc-title {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 30px;
+  color: #f2f3f5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#dc-count {
+  font-size: 18px;
+  line-height: 24px;
+  color: #b5bac1;
+  white-space: nowrap;
+}
+
+#dc-grid {
+  position: absolute;
+  z-index: 0;                      /* keeps the stacked badges' z-index inside the grid */
+  left: 64px;
+  top: 82px;
+  width: 672px;
+  height: 324px;
+}
+
+/* No boxes: people float on the page background. The tile is only a layout/tap area. */
+.dc-tile {
+  position: absolute;
+  width: 180px;
+  height: 156px;
+  overflow: hidden;
+}
+
+.dc-tile.empty { visibility: hidden; }
+.dc-tile.speaking .dc-av { box-shadow: 0 0 0 4px #fff; }
+
+.dc-av {
+  position: absolute;
+  left: 48px;
+  top: 8px;
+  width: 84px;
+  height: 84px;
+  border-radius: 42px;
+  overflow: hidden;
+  background: #5865f2;             /* app.js picks a default-avatar colour from the id */
+}
+
+.dc-av img {
+  display: none;
+  width: 84px;
+  height: 84px;
+  object-fit: cover;
+}
+
+.dc-ini {
+  display: block;
+  width: 84px;
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 84px;
+  text-align: center;
+  color: #fff;
+}
+
+.dc-tile.has-av .dc-av img { display: block; }
+.dc-tile.has-av .dc-ini { display: none; }
+
+.dc-name {
+  position: absolute;
+  left: 6px;
+  top: 100px;
+  width: 168px;
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 28px;
+  text-align: center;
+  color: #dbdee1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dc-you {
+  display: none;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
+  text-align: center;
+  letter-spacing: 0.5px;
+  color: #949ba4;
+}
+
+.dc-tile.self .dc-you { display: inline-block; vertical-align: middle; }
+
+/* Wave dots while someone speaks: three dots rise and fall in turn. Discord only
+   reports start/stop, so the wave doesn't follow loudness. Transform-only animation. */
+.dc-sub {
+  position: absolute;
+  left: 0;
+  top: 130px;
+  width: 180px;
+  height: 24px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.dc-wave {
+  display: none;
+  width: 40px;
+  height: 24px;
+  position: relative;
+  vertical-align: middle;
+}
+
+.dc-wave i {
+  position: absolute;
+  top: 8px;
+  width: 10px;
+  height: 10px;
+  border-radius: 5px;
+  background: #fff;
+  /* steps: ~7 frames/s. The Car Thing draws in software, and a smooth 60 fps wave
+     measured ~100% of a core; stepped ~27-33%, only while someone speaks on this page. */
+  -webkit-animation: dc-wave 0.9s steps(1, end) infinite;
+  animation: dc-wave 0.9s steps(1, end) infinite;
+}
+
+.dc-wave i:nth-child(1) { left: 0; }
+.dc-wave i:nth-child(2) { left: 15px; -webkit-animation-delay: 0.15s; animation-delay: 0.15s; }
+.dc-wave i:nth-child(3) { left: 30px; -webkit-animation-delay: 0.3s; animation-delay: 0.3s; }
+
+@-webkit-keyframes dc-wave {
+  0%, 67%, 100% { -webkit-transform: translateY(0); transform: translateY(0); }
+  17%, 50% { -webkit-transform: translateY(-4px); transform: translateY(-4px); }
+  33% { -webkit-transform: translateY(-7px); transform: translateY(-7px); }
+}
+@keyframes dc-wave {
+  0%, 67%, 100% { transform: translateY(0); }
+  17%, 50% { transform: translateY(-4px); }
+  33% { transform: translateY(-7px); }
+}
+
+.dc-tile.speaking .dc-wave { display: inline-block; }
+.dc-tile.self.speaking .dc-you { margin-right: 10px; }
+
+/* Status badges: every one that applies, stacked up the avatar's lower-right edge like coins
+   (bottom to top: deafened, mic off, muted for you). The bottom badge sits where the single
+   badge always sat; each next one overlaps the one below by 6 px, its dark outline ring
+   tucked over that badge's edge but clear of its glyph (glyph inset 7 px + ~1 px). Static. */
+.dc-flags {
+  position: absolute;
+  left: 108px;
+  bottom: 62px;                    /* tile 156 - avatar bottom edge 94 */
+  width: 30px;
+}
+
+.dc-flags .ic {
+  display: none;
+  position: relative;
+  width: 16px;
+  height: 16px;
+  padding: 7px;
+  margin-top: -6px;
+  border-radius: 15px;
+  background: #1e1f22;
+  box-shadow: 0 0 0 2px #313338;
+  color: #f23f43;
+}
+.dc-flags .dc-lmute { z-index: 3; }
+.dc-flags .dc-mute { z-index: 2; }
+.dc-flags .dc-deaf { z-index: 1; }
+
+.dc-tile.muted .dc-mute { display: block; }
+.dc-tile.deafened .dc-deaf { display: block; }
+.dc-tile.lmuted .dc-lmute { display: block; }
+.dc-tile.muted .dc-name, .dc-tile.deafened .dc-name, .dc-tile.muted .dc-av, .dc-tile.deafened .dc-av { opacity: 0.6; }
+.dc-tile.lmuted .dc-name, .dc-tile.lmuted .dc-av { opacity: 0.4; }
+
+/* Selected for volume: a static soft blurple disc behind the avatar (the white ring stays
+   for speaking only). Painted once per selection change; nothing animates. */
+.dc-halo {
+  display: none;
+  position: absolute;
+  left: 28px;
+  top: -12px;
+  width: 124px;
+  height: 124px;
+  border-radius: 62px;
+  background: radial-gradient(closest-side, rgba(88, 101, 242, 0.6), rgba(88, 101, 242, 0.3) 72%, rgba(88, 101, 242, 0));
+}
+.dc-tile.sel { overflow: visible; }
+.dc-tile.sel .dc-halo { display: block; }
+
+/* Volume panel for the selected person: name · bar (0–200 %, mark at 100 %) · percent.
+   Local mute shows on the tile (red speaker-off badge); the fill dims. Flat colours; the
+   fill is a scaleX transform. */
+#dc-panel {
+  display: none;
+  position: absolute;
+  left: 64px;
+  top: 410px;
+  width: 672px;
+  height: 38px;
+  border-radius: 19px;
+  background: #2b2d31;
+}
+#dc-panel.show { display: block; }
+
+#dc-p-name {
+  position: absolute;
+  left: 20px;
+  top: 0;
+  width: 180px;
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 38px;
+  color: #dbdee1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#dc-p-bar {
+  position: absolute;
+  left: 214px;
+  top: 16px;
+  width: 360px;
+  height: 6px;
+  border-radius: 3px;
+  background: #4e5058;
+}
+
+#dc-p-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 360px;
+  height: 6px;
+  border-radius: 3px;
+  background: #5865f2;
+  transform-origin: 0 0;
+  transform: scaleX(0.5);
+}
+
+#dc-p-mark {
+  position: absolute;
+  left: 179px;
+  top: -6px;
+  width: 2px;
+  height: 18px;
+  background: #4e5058;
+}
+
+#dc-p-pct {
+  position: absolute;
+  left: 588px;
+  top: 0;
+  width: 64px;
+  text-align: right;
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 38px;
+  color: #f2f3f5;
+  font-variant-numeric: tabular-nums;
+}
+
+#dc-panel.lmuted #dc-p-bar { background: #1e1f22; }
+#dc-panel.lmuted #dc-p-fill { background: #4e5058; }
+#dc-panel.lmuted #dc-p-pct { color: #949ba4; }
+
+/* Arrow buttons sit 3/4 down the screen (centre y 360): the physical knob is above the
+   top-right corner and gets in the way of a finger at mid-height. */
+.dc-arrow {
+  position: absolute;
+  top: 82px;
+  width: 64px;
+  height: 360px;                  /* tap area 82..442 */
+}
+
+.dc-arrow .ic {
+  position: absolute;
+  left: 8px;
+  top: 254px;
+  width: 32px;
+  height: 32px;
+  padding: 8px;
+  border-radius: 24px;
+  background: #2b2d31;
+  color: #b5bac1;
+}
+
+#dc-prev { left: 0; }
+#dc-next { right: 0; }
+#dc-next .ic { left: 8px; }
+.dc-arrow.off { display: none; }
+
+#dc-strip {
+  display: none;
+  position: absolute;
+  left: 64px;
+  top: 414px;
+  width: 672px;
+  height: 32px;
+  text-align: center;
+}
+
+#dc-strip.show { display: block; }
+
+#dc-strip-pill {
+  display: inline-block;
+  max-width: 640px;
+  height: 32px;
+  padding: 0 16px;
+  box-sizing: border-box;
+  border-radius: 16px;
+  background: #2b2d31;
+  color: #dbdee1;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 32px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#dc-strip-pill .dc-wave { display: inline-block; margin-right: 10px; }
+
+/* ---- call controls (v7.2): header row right of the title, left of the mic badge + clock */
+#dc-ctl {
+  position: absolute;
+  right: 252px;                    /* right edge x = 548 (mic badge starts at ~x 580); 4 buttons start at x 320 */
+  top: 14px;
+  height: 48px;
+  white-space: nowrap;
+}
+
+.dc-btn {
+  position: relative;
+  float: left;
+  width: 48px;
+  height: 48px;
+  margin-left: 12px;
+  border-radius: 24px;
+  background: #2b2d31;
+  color: #b5bac1;
+}
+.dc-btn.off { display: none; }
+.dc-btn > .ic {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  width: 24px;
+  height: 24px;
+}
+
+#dc-mute .dc-mic-off { display: none; }
+#dc-mute.on .dc-mic { display: none; }
+#dc-mute.on .dc-mic-off { display: block; }
+#dc-mute.on { background: #1e1f22; color: #f23f43; }
+#dc-deafen .dc-hp-off { display: none; }
+#dc-deafen.on .dc-hp { display: none; }
+#dc-deafen.on .dc-hp-off { display: block; }
+#dc-deafen.on { background: #1e1f22; color: #f23f43; }
+
+#dc-leave { background: #da373c; color: #fff; }
+
+/* Hold-to-leave: a ring around the button fills clockwise in 1 s. Two half rings, each a
+   clipped circle with two coloured border sides, rotate in turn (transform only). Released
+   early, the transitions are dropped and it snaps back. */
+.dc-ring {
+  position: absolute;
+  left: -6px;
+  top: -6px;
+  width: 60px;
+  height: 60px;
+  border-radius: 30px;
+  box-shadow: inset 0 0 0 4px rgba(242, 243, 245, 0.18);
+  opacity: 0;
+}
+.dc-ring-h {
+  position: absolute;
+  top: 0;
+  width: 30px;
+  height: 60px;
+  overflow: hidden;
+}
+.dc-ring-r { left: 30px; }
+.dc-ring-l { left: 0; }
+.dc-ring-h i {
+  position: absolute;
+  top: 0;
+  width: 60px;
+  height: 60px;
+  box-sizing: border-box;
+  border-radius: 30px;
+  border: 4px solid transparent;
+  border-top-color: #f2f3f5;
+  border-right-color: #f2f3f5;
+}
+.dc-ring-r i { left: -30px; transform: rotate(-135deg); }
+.dc-ring-l i { left: 0; transform: rotate(45deg); }
+#dc-leave.hold .dc-ring { opacity: 1; }
+#dc-leave.hold .dc-ring-r i { transform: rotate(45deg); transition: transform 0.5s linear; }
+#dc-leave.hold .dc-ring-l i { transform: rotate(225deg); transition: transform 0.5s linear 0.5s; }
+
+/* ---- move sheet: channel list, then "Move to <name>?" */
+#dc-sheet {
+  display: none;
+  position: absolute;
+  z-index: 1;
+  left: 0;
+  top: 0;
+  width: 800px;
+  height: 480px;
+  background: rgba(0, 0, 0, 0.55);
+}
+#dc-sheet.show { display: block; }
+
+/* ends at y 378: clear of the toast (y 392) */
+#dc-sheet-box {
+  position: absolute;
+  left: 190px;
+  top: 52px;
+  width: 420px;
+  height: 326px;
+  border-radius: 16px;
+  background: #2b2d31;
+  box-shadow: 0 0 0 1px #1e1f22;
+}
+
+#dc-sheet-title {
+  position: absolute;
+  left: 22px;
+  top: 14px;
+  width: 190px;
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 30px;
+  color: #f2f3f5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#dc-sheet-x {
+  position: absolute;
+  right: 10px;
+  top: 8px;
+  width: 42px;
+  height: 42px;
+  color: #b5bac1;
+}
+#dc-sheet-x .ic { width: 26px; height: 26px; margin: 8px; }
+
+#dc-sheet-msg {
+  position: absolute;
+  left: 0;
+  top: 150px;
+  width: 420px;
+  text-align: center;
+  font-size: 20px;
+  color: #949ba4;
+}
+
+#dc-sheet-rows {
+  position: absolute;
+  left: 16px;
+  top: 60px;
+  width: 388px;
+}
+
+.dc-row {
+  height: 44px;
+  margin-bottom: 6px;
+  padding: 0 16px;
+  border-radius: 8px;
+  background: #313338;
+  color: #dbdee1;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 44px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dc-row.off { visibility: hidden; }
+
+/* pager in the title row: ‹ 1 / 2 › */
+.dc-sheet-arrow {
+  position: absolute;
+  top: 8px;
+  width: 44px;
+  height: 42px;
+  color: #b5bac1;
+}
+.dc-sheet-arrow .ic { width: 28px; height: 28px; margin: 7px 8px; }
+.dc-sheet-arrow.off { visibility: hidden; }
+#dc-sheet-prev { left: 214px; }
+#dc-sheet-next { left: 314px; }
+
+#dc-sheet-page {
+  position: absolute;
+  left: 258px;
+  top: 9px;
+  width: 56px;
+  text-align: center;
+  font-size: 17px;
+  line-height: 40px;
+  color: #b5bac1;
+}
+
+.dc-sheet-btn {
+  display: none;
+  position: absolute;
+  top: 250px;
+  width: 176px;
+  height: 52px;
+  border-radius: 8px;
+  text-align: center;
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 52px;
+  color: #fff;
+}
+#dc-sheet-cancel { left: 24px; background: #4e5058; }
+#dc-sheet-ok { right: 24px; background: #5865f2; }
+
+#dc-sheet.m-loading #dc-sheet-rows, #dc-sheet.m-confirm #dc-sheet-rows,
+#dc-sheet.m-loading .dc-sheet-arrow, #dc-sheet.m-confirm .dc-sheet-arrow,
+#dc-sheet.m-confirm #dc-sheet-page, #dc-sheet.m-confirm #dc-sheet-x { display: none; }
+#dc-sheet.m-confirm .dc-sheet-btn { display: block; }
+/* the confirm step is a compact dialog: question, then the two buttons */
+#dc-sheet.m-confirm #dc-sheet-box { top: 120px; height: 210px; }
+#dc-sheet.m-confirm .dc-sheet-btn { top: 128px; }
+#dc-sheet.m-confirm #dc-sheet-title {
+  left: 24px;
+  top: 36px;
+  width: 372px;
+  font-size: 28px;
+  line-height: 36px;
+  text-align: center;
+  white-space: normal;
+  max-height: 72px;               /* two lines; long names are clipped */
+}
+
+#dc-msg {
+  display: none;
+  position: absolute;
+  left: 0;
+  top: 210px;
+  width: 800px;
+  text-align: center;
+  font-size: 32px;
+  color: #949ba4;
+}
+
+#discord-view.st-msg #dc-msg { display: block; }
+#discord-view.st-msg #dc-head,
+#discord-view.st-msg #dc-grid,
+#discord-view.st-msg .dc-arrow,
+#discord-view.st-msg #dc-strip,
+#discord-view.st-msg #dc-panel,
+#discord-view.st-msg #dc-ctl,
+#discord-view.st-msg #dc-sheet { display: none; }
 
 /* simulated dim (preview only; the device dims its real backlight) */
 #dim {
