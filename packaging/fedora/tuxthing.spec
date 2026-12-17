@@ -5,7 +5,7 @@
 %bcond check 1
 
 Name:           tuxthing
-Version:        0.3.1
+Version:        0.3.3
 Release:        1%{?dist}
 Summary:        Now-playing screen for a Spotify Car Thing driven by a Linux PC
 
@@ -18,6 +18,10 @@ BuildArch:      noarch
 BuildRequires:  python3-devel
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  desktop-file-utils
+%if %{with check}
+# tests/test_macros.py runs `ps` (not in minimal/mock buildroots)
+BuildRequires:  procps-ng
+%endif
 
 Requires:       python3-aiohttp
 Requires:       python3-dbus-next
@@ -130,5 +134,12 @@ udevadm control --reload >/dev/null 2>&1 || :
 
 
 %changelog
+* Thu Dec 17 2026 Henry <github@henrythephan.com> - 0.3.3-1
+- Release 0.3.3
+
+* Thu Dec 17 2026 Henry <github@henrythephan.com> - 0.3.2-1
+- Auto-repair after the Car Thing falls back to stock firmware; distro-aware hints;
+  declare yarl; Fedora packaging
+
 * Thu Dec 17 2026 Henry <github@henrythephan.com> - 0.3.1-1
 - Initial Fedora/COPR package

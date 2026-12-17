@@ -76,7 +76,17 @@ say "Bump version to $VERSION"
 sed -i "s/^version = \".*\"/version = \"$VERSION\"/" pyproject.toml
 sed -i "s/^__version__ = \".*\"/__version__ = \"$VERSION\"/" tuxthing/__init__.py
 sed -i "s/^pkgver=.*/pkgver=$VERSION/; s/^pkgrel=.*/pkgrel=1/" packaging/arch/PKGBUILD
-git add pyproject.toml tuxthing/__init__.py packaging/arch/PKGBUILD
+# The Fedora spec builds Source0 from this tag (COPR SCM builds read it from GitHub), so its
+# Version must match before tagging. Adds a changelog entry unless one for X.Y.Z-1 exists.
+SPEC=packaging/fedora/tuxthing.spec
+if [[ -f "$SPEC" ]]; then
+  sed -i "s/^Version:\( *\).*/Version:\1$VERSION/; s/^Release:\( *\).*/Release:\11%{?dist}/" "$SPEC"
+  if ! grep -q -- "> - $VERSION-1\$" "$SPEC"; then
+    entry="* $(LC_ALL=C date +'%a %b %d %Y') $PUB_NAME <$PUB_EMAIL> - $VERSION-1"
+    sed -i "/^%changelog\$/a $entry\n- Release $VERSION\n" "$SPEC"
+  fi
+fi
+git add pyproject.toml tuxthing/__init__.py packaging/arch/PKGBUILD ${SPEC:+"$SPEC"}
 git commit -q -m "Release $TAG"
 git tag -a "$TAG" -m "TuxThing $TAG"
 

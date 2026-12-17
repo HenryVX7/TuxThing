@@ -24,12 +24,13 @@ TuxThing turns a Spotify Car Thing into a desk screen for your Linux PC. A small
 
 ## Supported distributions
 
-I use TuxThing on Arch Linux with a real Car Thing. I built and ran the Fedora package in clean Fedora 44 and 45 containers, without a Car Thing. The other rows come from what TuxThing needs: Python 3.11 or newer, PipeWire or PulseAudio, a systemd user session, `adb` and udev. If you try one, open an issue with what happened.
+I use TuxThing with a real Car Thing on Arch Linux and on Fedora 44. The Fedora 45 package also builds and runs in a clean container. The other rows come from what TuxThing needs: Python 3.11 or newer, PipeWire or PulseAudio, a systemd user session, `adb` and udev. If you try one, open an issue with what happened.
 
 | Distribution | Status | How to install |
 |---|---|---|
 | Arch, EndeavourOS, CachyOS, Manjaro | Tested on Arch | Arch package |
-| Fedora 44 and 45 | Package tested in containers | Fedora package |
+| Fedora 44 | Tested on Fedora 44 | COPR |
+| Fedora 45 | Package tested in a container | COPR |
 | Debian 12+, Ubuntu 24.04+, Linux Mint 22+, Pop!_OS 24.04 | Expected to work | From source |
 | openSUSE Tumbleweed | Expected to work | From source |
 | Ubuntu 22.04, Linux Mint 21 | Needs Python 3.11 | From source, with a newer Python |
@@ -57,13 +58,14 @@ sudo pacman -U /tmp/tuxthing-pkg-build/tuxthing-*.pkg.tar.zst
 
 ### Fedora
 
-Download the RPM for your Fedora release from the [latest release](https://github.com/HenryVX7/TuxThing/releases/latest), for example `tuxthing-<version>-1.fc45.noarch.rpm` on Fedora 45. dnf installs the dependencies with it:
+Install from the [COPR repository](https://copr.fedorainfracloud.org/coprs/henryvx/TuxThing/). dnf then updates TuxThing with the rest of your system:
 
 ```sh
-sudo dnf install ./tuxthing-*.fc45.noarch.rpm
+sudo dnf copr enable henryvx/TuxThing
+sudo dnf install tuxthing
 ```
 
-The spec file to build it yourself is in `packaging/fedora/`.
+You can also download the RPM for your Fedora release from the [latest release](https://github.com/HenryVX7/TuxThing/releases/latest) and install it with `sudo dnf install ./tuxthing-*.fc45.noarch.rpm`. The spec file is in `packaging/fedora/`.
 
 ### Then run setup
 
@@ -233,6 +235,7 @@ make dev      # run from the checkout on port 8781, without touching the Car Thi
 - The Car Thing runs Chromium 69. Keep the files in `web/` (outside `web/settings/`) to ES2018: no `?.`, `??`, class fields or `globalThis`. In CSS, skip flexbox `gap`, `inset`, `aspect-ratio` and `backdrop-filter`, and animate only `transform` and `opacity`.
 - To reload the Car Thing's page after you edit `web/`, run `adb forward tcp:9222 tcp:2222` and send `Page.reload` over the Chrome DevTools Protocol at `http://127.0.0.1:9222/json`. The same connection takes screenshots of the real screen.
 - [SPEC.md](SPEC.md) documents the design and the WebSocket and settings APIs.
+- `packaging/aur/README.md` and `packaging/fedora/README.md` explain how to build and publish the AUR and Fedora packages.
 
 ### Hardware notes
 
@@ -240,6 +243,7 @@ make dev      # run from the checkout on port 8781, without touching the Car Thi
 - The Car Thing runs its own ambient-light brightness daemon (`sp-als-backlight`), which undoes brightness writes within seconds. TuxThing stops it while dimmed or asleep.
 - `bl_power` has no effect on this panel. Brightness 0 turns the backlight off.
 - The kernel is aarch64 but userspace is 32-bit, so input events are 16 bytes.
+- The Car Thing has two system slots, `_a` and `_b`. If you unplug it during boot a few times, it can start from the other slot, which still has the stock software. TuxThing reinstalls itself the next time that Car Thing connects, and `tuxthing doctor` names the slot.
 - The stock Spotify app (`qt-superbird-app`) keeps 60% of a CPU core busy after Spotify's shutdown. Setup turns it off along with the OTA updater and Bluetooth.
 
 ## Layout

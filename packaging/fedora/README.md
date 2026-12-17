@@ -5,7 +5,7 @@
 The installed layout matches the Arch package (`/usr/share/tuxthing/{web,device,VERSION}`,
 user unit, udev rule, desktop entry).
 
-Tested in containers: Fedora 41, 42, 43 and 45 (`fedora:latest` at the time). On Fedora ≤ 42, `%prep`
+Tested in containers: Fedora 41, 42, 43, 44 and 45. On Fedora ≤ 42, `%prep`
 rewrites the PEP 639 `license = "MIT"` in pyproject.toml to the table form because
 setuptools < 77 rejects it.
 
@@ -66,10 +66,9 @@ copr-cli build-package tuxthing --name tuxthing
 
 ## Releasing a new version
 
-1. In `tuxthing.spec`: set `Version:` to the new tag without the `v`, reset `Release:` to `1%{?dist}`,
-   and add a `%changelog` entry on top (`rpmdev-bumpspec -n <version> -c "Update to <version>"
-   -u "Henry <github@henrythephan.com>" tuxthing.spec` does all three).
-   For packaging-only fixes, bump `Release:` instead (2, 3, …) and add a changelog entry.
+1. `scripts/release.sh X.Y.Z` sets `Version:`, resets `Release:` to `1%{?dist}` and adds a
+   `%changelog` entry before it tags, so the spec inside each GitHub tag matches the tag.
+   For packaging-only fixes, bump `Release:` by hand instead (2, 3, …) and add a changelog entry.
 2. Commit and push the tag to GitHub. The tarball must exist before COPR builds.
 3. COPR: run `copr-cli build-package tuxthing --name tuxthing` (SCM), or upload a new SRPM.
    If the SCM package pins *Committish* to a tag, update it first.
@@ -84,3 +83,15 @@ In COPR, go to *Settings → Integrations*, copy the GitHub webhook URL, and add
 The SCM package must have "Auto-rebuild" ticked. Each push then rebuilds from the committish
 configured in COPR. Leave the committish empty to build the default branch. The spec still pulls
 Source0 for `Version:`, so a rebuild without a version bump produces the same package.
+
+## Known rpmlint warnings (expected)
+
+- `spelling-error` for `adb` and `systemd` in `%description`.
+- `non-executable-script .../device/sleepd/tuxthing-sleepd.sh 644`: setup pushes this script to the
+  Car Thing and makes it executable there. It never runs on the PC.
+- `no-manual-page-for-binary tuxthing`: there is no man page.
+- `desktopfile-without-binary ... xdg-open`: `xdg-utils` is in `Requires`.
+- `setlocale` warnings in minimal containers.
+
+`%check` runs the pytest suite, which needs `ps` (procps-ng) for one macro test. The spec lists it
+as a build dependency because minimal buildroots (containers, mock, COPR) lack it.
