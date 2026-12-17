@@ -145,7 +145,7 @@ TuxThing stores settings in `~/.config/tuxthing/config.toml` and macros in `~/.c
 
 ## Discord voice page
 
-The Discord page shows who is speaking in the call you are in. It works with the official Discord desktop app. Discord only lets an application's owner connect to it this way, so you create your own Discord application once. It takes about two minutes.
+The Discord page shows you who is talking in your call. It needs the official Discord desktop app. Discord lets an application's owner connect over its local RPC socket, so you create your own Discord application first. That takes about two minutes.
 
 ![Discord page with people in two rows, one speaking](docs/screenshots/discord.png)
 
@@ -156,21 +156,21 @@ To set it up:
 3. Optional: on the application's OAuth2 page, turn on **Public Client**. TuxThing can then renew its access without asking you again.
 4. Turn on **Discord voice page**, choose **Connect** and approve TuxThing in the Discord app.
 
-You don't need a bot or a client secret. TuxThing talks to the Discord desktop app on your PC and keeps its access token in your desktop keyring. It never logs or saves names or call details.
+You don't need a bot or a client secret. TuxThing reads your call from the Discord app on your PC and keeps its access token in your desktop keyring. It doesn't log or save names or call details.
 
-The page joins the swipe order only while you are in a call, and it never opens by itself. People who are speaking get a white ring and three wave dots. With more than six people, tap the arrows to page through groups of six.
+During a call, you can swipe to the Discord page as the last page. It disappears when you hang up and won't open by itself. Anyone talking gets a white ring and three wave dots. With more than six people in the call, tap the arrows to page through groups of six.
 
-To change someone's volume for yourself, tap them and turn the knob. Press the knob to mute them for you. Tap them again or press Back to finish. Without a selection the knob controls music volume as usual.
+To change someone's volume for yourself, tap them and turn the knob. Press the knob to mute them for you, and tap them again or press Back when you're done. With nobody selected, the knob controls music volume.
 
 The buttons at the top of the page:
 
 - **Move** lists the other voice channels in the server. Pick one, then confirm.
-- **Mute** and **Deafen** set your Discord mute and deafen. On the Discord page, the M button mutes you in Discord. On every other page it mutes your PC microphone, as before.
+- **Mute** and **Deafen** set your Discord mute and deafen. M mutes you in Discord on this page and mutes your PC microphone on the others.
 - **Leave** needs a one-second hold. A ring fills while you hold, and letting go early cancels.
 
-When a song changes while you are on the Discord page, a pill with the title and artist drops in from the top for 4 seconds.
+If the song changes while you're on the Discord page, a pill with the title and artist drops in from the top for 4 seconds.
 
-Turn on **Demo call** to try the page without Discord. It shows a call with fictional people who take turns talking, and TuxThing doesn't contact Discord while it is on. Every button works in the Demo call, and the call comes back 5 seconds after you leave it.
+Turn on **Demo call** to try the page without Discord. You get a call with fictional people who take turns talking, and TuxThing doesn't contact Discord while it's on. The buttons work in the demo, and the call comes back 5 seconds after you leave it.
 
 ## Idle, dim and sleep
 
