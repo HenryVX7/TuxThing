@@ -33,6 +33,7 @@ Download `tuxthing-<version>-x86_64.pkg.tar.zst` and, for the tray app, `tuxthin
 ```sh
 sudo pacman -U ./tuxthing-*.pkg.tar.zst
 ```
+AUR registration is still closed so this will do for now :(
 
 ### Fedora
 
