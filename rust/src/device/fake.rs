@@ -1,0 +1,548 @@
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use super::{
+    adb::{Adb, BoxFuture, Output, Runner},
+    store::tests::Scratch,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fail {
+    Before,
+    After,
+}
+
+pub struct Plugged {
+    pub serial: String,
+    pub transport: u64,
+    pub car_thing: bool,
+}
+
+type Hook = Box<dyn FnMut(&str, &str) -> Option<Output> + Send>;
+pub type Listener = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+const DEVICE_URL: &str = "http://127.0.0.1:8780";
+const SUPERVISOR_STATES: &str = "/run/supervisor";
+const SLEEPD_STATE: &str = "/run/supervisor/tuxthing-sleepd";
+const SLEEPD_HELD: &str = "/run/fake-sleepd.held";
+const SLEEPD_CONF: &str = "/etc/supervisor.d/tuxthing-sleepd.conf";
+
+#[derive(Default)]
+pub struct State {
+    pub devices: Vec<Plugged>,
+    pub calls: Vec<Vec<String>>,
+    pub fail: Option<(usize, Fail)>,
+    pub unplug_on_fail: bool,
+    pub count: usize,
+    pub restarted: bool,
+    pub reverse_error: Option<String>,
+    pub shell_delay: Duration,
+    pub hook: Option<Hook>,
+    pub run_shell: bool,
+    pub push_delay: Duration,
+    pub mappings: BTreeMap<String, (u64, String)>,
+    pub listeners: BTreeMap<String, Listener>,
+    next_transport: u64,
+}
+
+pub struct Fake {
+    _scratch: Scratch,
+    pub root: PathBuf,
+    bin: PathBuf,
+    state: Mutex<State>,
+}
+
+const STUBS: [(&str, &str); 3] = [
+    (
+        "mount",
+        "#!/bin/sh\ncase \"$*\" in\n*remount,rw*) mode=rw ;;\n*remount,ro*) mode=ro ;;\n*) exit 1 ;;\nesac\n\
+         held=\"$ROOT/run/fake-sleepd.held\"\n\
+         if [ \"$mode\" = ro ] && [ -f \"$held\" ] && \
+         [ \"$(cat \"$held\")\" != \"$(ls -i \"$ROOT/etc/tuxthing-sleepd.sh\" 2>/dev/null | awk '{print $1}')\" ]; then\n\
+         echo 'mount: mounting /dev/root on / failed: Device or resource busy' >&2; exit 255\nfi\n\
+         busy=$(cat \"$ROOT/mount-busy\" 2>/dev/null || echo 0)\n\
+         if [ \"$mode\" = ro ] && [ \"$busy\" -gt 0 ]; then\n\
+         echo $((busy - 1)) > \"$ROOT/mount-busy\"\n\
+         echo 'mount: mounting /dev/root on / failed: Device or resource busy' >&2; exit 255\nfi\n\
+         echo \"/dev/root / ext4 $mode,relatime 0 0\" > \"$ROOT/proc/mounts\"\n",
+    ),
+    ("supervisorctl", SUPERVISORCTL),
+    ("sync", "#!/bin/sh\nexit 0\n"),
+];
+
+const SUPERVISORCTL: &str = r#"#!/bin/sh
+echo "$*" >> "$ROOT/supervisorctl.log"
+states="$ROOT/run/supervisor"
+held="$ROOT/run/fake-sleepd.held"
+script="$ROOT/etc/tuxthing-sleepd.sh"
+conf="$ROOT/etc/supervisor.d/tuxthing-sleepd.conf"
+mkdir -p "$states"
+sleepd="$states/tuxthing-sleepd"
+sleepd_start() {
+  [ -f "$sleepd" ] || { echo "tuxthing-sleepd: ERROR (no such process)"; return 1; }
+  [ "$(cat "$sleepd")" = RUNNING ] && { echo "tuxthing-sleepd: ERROR (already started)"; return 1; }
+  [ -f "$script" ] || { echo "tuxthing-sleepd: ERROR (spawn error)"; return 1; }
+  ls -i "$script" | awk '{print $1}' > "$held"
+  echo RUNNING > "$sleepd"
+  echo "tuxthing-sleepd: started"
+}
+sleepd_stop() {
+  [ -f "$sleepd" ] || { echo "tuxthing-sleepd: ERROR (no such process)"; return 1; }
+  [ "$(cat "$sleepd")" = RUNNING ] || { echo "tuxthing-sleepd: ERROR (not running)"; return 1; }
+  rm -f "$held"
+  echo STOPPED > "$sleepd"
+  echo "start backlight" >> "$ROOT/supervisorctl.log"
+  echo RUNNING > "$states/backlight"
+  echo "tuxthing-sleepd: stopped"
+}
+line() {
+  printf '%-32s %s\n' "$1" "$(cat "$states/$1")"
+}
+case "$1 $2" in
+  "stop tuxthing-sleepd") sleepd_stop; exit ;;
+  "start tuxthing-sleepd") sleepd_start; exit ;;
+  "restart tuxthing-sleepd") sleepd_stop >/dev/null; sleepd_start; exit ;;
+esac
+case "$1" in
+  status)
+    if [ -n "$2" ]; then
+      if [ -f "$states/$2" ]; then line "$2"; else echo "$2: ERROR (no such process)"; fi
+    else
+      for f in "$states"/*; do [ -f "$f" ] && line "${f##*/}"; done
+    fi
+    exit 3 ;;
+  start|restart) [ -n "$2" ] && echo RUNNING > "$states/$2" ;;
+  stop) [ -f "$states/$2" ] && echo STOPPED > "$states/$2" ;;
+  update)
+    if [ -f "$conf" ] && [ ! -f "$sleepd" ]; then echo STOPPED > "$sleepd"; sleepd_start >/dev/null
+    elif [ ! -f "$conf" ] && [ -f "$sleepd" ]; then sleepd_stop >/dev/null; rm -f "$sleepd"; fi ;;
+esac
+exit 0
+"#;
+
+pub const SUPERVISORD: &str = "[supervisord]\nlogfile=/var/log/supervisord.log\n\n\
+[program:superbird]\ncommand=/usr/bin/superbird\nautostart=true\n\n\
+[program:swupdate]\ncommand=/usr/bin/swupdate\nautostart=true\n\n\
+[program:bluetoothd]\ncommand=/usr/libexec/bluetooth/bluetoothd\nautostart=true\n\n\
+[program:backlight]\ncommand=/usr/bin/backlight\nautostart=true\n\n\
+[program:chromium]\ncommand=/usr/bin/chromium\nautostart=true\n";
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+impl Fake {
+    pub fn new(name: &str) -> Arc<Self> {
+        let scratch = Scratch::new(name);
+        let root = scratch.0.join("root");
+        let bin = scratch.0.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for (name, text) in STUBS {
+            let path = bin.join(name);
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fake = Arc::new(Self {
+            root,
+            bin,
+            _scratch: scratch,
+            state: Mutex::new(State {
+                run_shell: true,
+                next_transport: 1,
+                ..State::default()
+            }),
+        });
+        fake.stock();
+        fake
+    }
+
+    pub fn stock(&self) {
+        let _ = fs::remove_dir_all(&self.root);
+        write(
+            &self.path("/usr/share/qt-superbird-app/webapp/index.html"),
+            "<html>stock app</html>\n",
+        );
+        write(
+            &self.path("/usr/share/qt-superbird-app/webapp/img/a.png"),
+            "png",
+        );
+        write(&self.path("/etc/supervisord.conf"), SUPERVISORD);
+        write(
+            &self.path("/etc/supervisor.d/other.conf"),
+            "[program:other]\n",
+        );
+        write(&self.path("/tmp/.keep"), "");
+        for program in [
+            "superbird",
+            "swupdate",
+            "bluetoothd",
+            "backlight",
+            "chromium",
+        ] {
+            write(
+                &self.path(&format!("{SUPERVISOR_STATES}/{program}")),
+                "RUNNING\n",
+            );
+        }
+        self.boot_slot("_a");
+        self.reboot();
+    }
+
+    pub fn reboot(&self) {
+        write(
+            &self.path("/proc/mounts"),
+            "rootfs / rootfs rw 0 0\n/dev/root / ext4 ro,relatime 0 0\n",
+        );
+        let _ = fs::remove_file(self.path(SLEEPD_HELD));
+        let _ = fs::remove_file(self.path(SLEEPD_STATE));
+        let script = fs::metadata(self.path("/etc/tuxthing-sleepd.sh"));
+        if let (true, Ok(script)) = (self.path(SLEEPD_CONF).exists(), script) {
+            write(&self.path(SLEEPD_STATE), "RUNNING\n");
+            write(&self.path(SLEEPD_HELD), &format!("{}\n", script.ino()));
+        }
+    }
+
+    pub fn boot_slot(&self, suffix: &str) {
+        write(
+            &self.path("/proc/cmdline"),
+            &format!(
+                "root=/dev/mmcblk0p{} rootfstype=ext4 androidboot.slot_suffix={suffix} quiet\n",
+                if suffix == "_b" { 15 } else { 14 }
+            ),
+        );
+    }
+
+    pub fn sleepd_running(&self) -> bool {
+        self.read(SLEEPD_STATE)
+            .is_some_and(|state| state.trim() == "RUNNING")
+    }
+
+    pub fn sleepd_installed(&self) -> bool {
+        self.path(SLEEPD_CONF).exists()
+    }
+
+    pub fn path(&self, device: &str) -> PathBuf {
+        self.root.join(device.trim_start_matches('/'))
+    }
+
+    pub fn read(&self, device: &str) -> Option<String> {
+        fs::read_to_string(self.path(device)).ok()
+    }
+
+    pub fn adb(self: &Arc<Self>) -> Adb {
+        Adb::new(self.clone())
+    }
+
+    pub fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    pub fn plug(&self, serial: &str, car_thing: bool) {
+        let mut state = self.state();
+        let transport = state.next_transport;
+        state.next_transport += 1;
+        state.devices.retain(|d| d.serial != serial);
+        state.mappings.remove(serial);
+        state.devices.push(Plugged {
+            serial: serial.into(),
+            transport,
+            car_thing,
+        });
+    }
+
+    pub fn unplug(&self, serial: &str) {
+        let mut state = self.state();
+        state.devices.retain(|d| d.serial != serial);
+        state.mappings.remove(serial);
+    }
+
+    pub fn map(&self, serial: &str, local: &str) {
+        let mut state = self.state();
+        let transport = state
+            .devices
+            .iter()
+            .find(|d| d.serial == serial)
+            .expect("plugged")
+            .transport;
+        state
+            .mappings
+            .insert(serial.into(), (transport, local.into()));
+    }
+
+    pub fn listen(&self, local: &str, listener: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        self.state()
+            .listeners
+            .insert(local.into(), Arc::new(listener));
+    }
+
+    fn reverse(state: &mut State, args: &[String]) -> Output {
+        if let Some(error) = &state.reverse_error {
+            return failed(error);
+        }
+        let ["-s", serial, "reverse", "--no-rebind", "tcp:8780", local] =
+            args.iter().map(String::as_str).collect::<Vec<_>>()[..]
+        else {
+            return failed("unexpected reverse arguments");
+        };
+        if state.mappings.contains_key(serial) {
+            return failed("adb: error: cannot rebind existing socket");
+        }
+        let transport = state
+            .devices
+            .iter()
+            .find(|d| d.serial == serial)
+            .map_or(0, |d| d.transport);
+        state
+            .mappings
+            .insert(serial.into(), (transport, local.into()));
+        Output {
+            success: true,
+            ..Output::default()
+        }
+    }
+
+    fn wget(&self, serial: &str, script: &str) -> Option<Output> {
+        let rest = script.strip_prefix("wget ")?;
+        let at = rest.find(DEVICE_URL)?;
+        let path = rest[at + DEVICE_URL.len()..]
+            .split_whitespace()
+            .next()
+            .unwrap_or("/");
+        let listener = {
+            let state = self.state();
+            state
+                .mappings
+                .get(serial)
+                .and_then(|(_, local)| state.listeners.get(local).cloned())
+        };
+        Some(match listener {
+            None => failed("wget: can't connect to remote host (127.0.0.1): Connection refused"),
+            Some(listener) if listener(path) => Output {
+                success: true,
+                ..Output::default()
+            },
+            Some(_) => failed("wget: server returned error: HTTP/1.1 404 Not Found"),
+        })
+    }
+
+    pub fn snapshot(&self) -> Vec<(String, Vec<u8>)> {
+        let mut files = Vec::new();
+        walk(&self.root, &self.root, &mut files);
+        files.retain(|(path, _)| {
+            !["proc/", "run/", "tmp/", "var/", "supervisorctl.log"]
+                .iter()
+                .any(|skip| path.starts_with(skip))
+        });
+        files.sort();
+        files
+    }
+
+    pub fn mounted_ro(&self) -> bool {
+        self.read("/proc/mounts")
+            .is_some_and(|text| text.lines().last().unwrap_or("").contains(" ro,"))
+    }
+
+    pub fn shells(&self) -> Vec<String> {
+        self.state()
+            .calls
+            .iter()
+            .filter(|call| call.get(2).map(String::as_str) == Some("shell"))
+            .map(|call| call[3].clone())
+            .collect()
+    }
+
+    fn listing(state: &State) -> String {
+        let mut text = String::from("List of devices attached\n");
+        for device in &state.devices {
+            let hint = if device.car_thing {
+                "product:spotify-car-thing model:Car_Thing"
+            } else {
+                "product:foo model:Bar"
+            };
+            text.push_str(&format!(
+                "{}\tdevice usb:1-6 {hint} transport_id:{}\n",
+                device.serial, device.transport
+            ));
+        }
+        text
+    }
+
+    async fn device_call(&self, args: &[String]) -> io::Result<Output> {
+        let fail = failed;
+        let serial = &args[1];
+        let (injected, delay, hooked, run_shell) = {
+            let mut state = self.state();
+            if !state.devices.iter().any(|d| &d.serial == serial) {
+                return Ok(fail(&format!("error: device '{serial}' not found")));
+            }
+            let mut injected = None;
+            if matches!(args[2].as_str(), "shell" | "push") {
+                if state.fail.is_some_and(|(at, _)| at == state.count) {
+                    injected = state.fail.map(|(_, mode)| mode);
+                    if state.unplug_on_fail {
+                        state.devices.retain(|d| &d.serial != serial);
+                    }
+                }
+                state.count += 1;
+            }
+            if args[2] == "reverse" {
+                return Ok(Self::reverse(&mut state, args));
+            }
+            let hooked = match (args[2].as_str(), state.hook.as_mut()) {
+                ("shell", Some(hook)) if injected != Some(Fail::Before) => hook(serial, &args[3]),
+                _ => None,
+            };
+            let delay = match args[2].as_str() {
+                "push" => state.push_delay,
+                _ => state.shell_delay,
+            };
+            (injected, delay, hooked, state.run_shell)
+        };
+        if injected == Some(Fail::Before) {
+            return Ok(fail("error: injected failure"));
+        }
+        let output = match args[2].as_str() {
+            "shell" => {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                match hooked.or_else(|| self.wget(serial, &args[3])) {
+                    Some(output) => output,
+                    None if run_shell => self.dash(&args[3]).await?,
+                    None => Output {
+                        success: true,
+                        ..Output::default()
+                    },
+                }
+            }
+            "push" => {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let target = PathBuf::from(&args[4]);
+                fs::create_dir_all(target.parent().unwrap())?;
+                fs::copy(&args[3], &target)?;
+                Output {
+                    success: true,
+                    stdout: "1 file pushed\n".into(),
+                    ..Output::default()
+                }
+            }
+            other => fail(&format!("unexpected adb command {other}")),
+        };
+        Ok(match injected {
+            Some(_) => fail("error: injected failure"),
+            None => output,
+        })
+    }
+
+    async fn dash(&self, script: &str) -> io::Result<Output> {
+        let path = format!(
+            "{}:{}",
+            self.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = tokio::process::Command::new(posix_shell())
+            .arg("-c")
+            .arg(script)
+            .env("PATH", path)
+            .env("ROOT", &self.root)
+            .current_dir(&self.root)
+            .output()
+            .await?;
+        Ok(Output {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+fn failed(message: &str) -> Output {
+    Output {
+        success: false,
+        stdout: String::new(),
+        stderr: message.into(),
+    }
+}
+
+fn posix_shell() -> &'static Path {
+    ["/usr/bin/dash", "/bin/dash", "/bin/sh"]
+        .into_iter()
+        .map(Path::new)
+        .find(|path| path.exists())
+        .unwrap_or(Path::new("/bin/sh"))
+}
+
+fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, Vec<u8>)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        if path.is_dir() {
+            files.push((format!("{name}/"), Vec::new()));
+            walk(root, &path, files);
+        } else {
+            files.push((name, fs::read(&path).unwrap_or_default()));
+        }
+    }
+}
+
+impl Runner for Fake {
+    fn run<'a>(&'a self, args: Vec<String>, _limit: Duration) -> BoxFuture<'a, io::Result<Output>> {
+        Box::pin(async move {
+            let shown = args.clone();
+            self.state().calls.push(shown);
+            match args
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["start-server"] => Ok(Output {
+                    success: true,
+                    ..Output::default()
+                }),
+                ["devices", "-l"] => {
+                    let mut state = self.state();
+                    if state.restarted {
+                        state.mappings.clear();
+                    }
+                    Ok(Output {
+                        success: true,
+                        stdout: Self::listing(&state),
+                        stderr: if state.restarted {
+                            "* daemon started successfully\n".into()
+                        } else {
+                            String::new()
+                        },
+                    })
+                }
+                ["-s", _, "reverse", rest @ ..] => {
+                    assert!(
+                        !rest
+                            .first()
+                            .is_some_and(|a| *a == "--list" || a.starts_with("--remove")),
+                        "adb reverse {rest:?} crashes adbd on the Car Thing"
+                    );
+                    self.device_call(&args).await
+                }
+                ["-s", _, "shell" | "push", ..] => self.device_call(&args).await,
+                other => panic!("unexpected adb arguments: {other:?}"),
+            }
+        })
+    }
+}

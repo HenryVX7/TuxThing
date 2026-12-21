@@ -1,5 +1,4 @@
 'use strict';
-// v7: Discord voice page (dynamic page, linger, roster paging, no-dim). Run: node --test web/test/
 const test = require('node:test');
 const assert = require('node:assert');
 const CTP = require('../controls.js');
@@ -23,6 +22,7 @@ function setup(pages, status) {
   if (pages) cfg.pages = pages;
   ctl.onMessage({ type: 'hello', serverTime: SERVER_T0, config: cfg }, T0);
   ctl.onMessage(mkState(status), T0);
+  ctl.onMessage({ type: 'lyrics', trackKey: SPOT + '|Song|A', status: 'ok', lines: [{ t: 0, text: 'la' }] }, T0);
   ctl.takeCommands();
   return ctl;
 }
@@ -54,37 +54,33 @@ function tileNames(m) {
   return m.discord.tiles.map((x) => (x ? x.name : null));
 }
 
-test('PAGE_TOPICS has an (empty) entry for discord; it is never an enabled page', () => {
-  assert.deepStrictEqual(CTP.PAGE_TOPICS.discord, []);
+test('discord is never an enabled page', () => {
   assert.deepStrictEqual(CTP.normalizePages(['nowplaying', 'discord']), ['nowplaying']);
 });
 
 test('page appears only with a call or while reconnecting, and never opens by itself', () => {
   const ctl = setup();
-  assert.deepStrictEqual(ctl.render(T0).pages, ['nowplaying', 'lyrics', 'stats']);
+  assert.deepStrictEqual(ctl.render(T0).pages, ['nowplaying', 'lyrics']);
   ctl.onMessage(NOCALL, T0 + 10);
-  assert.deepStrictEqual(ctl.render(T0 + 10).pages, ['nowplaying', 'lyrics', 'stats']);
+  assert.deepStrictEqual(ctl.render(T0 + 10).pages, ['nowplaying', 'lyrics']);
   assert.ok(ctl.onMessage(call(2, [1]), T0 + 20));
   const m = ctl.render(T0 + 20);
-  assert.deepStrictEqual(m.pages, ['nowplaying', 'lyrics', 'stats', 'discord']);
+  assert.deepStrictEqual(m.pages, ['nowplaying', 'lyrics', 'discord']);
   assert.strictEqual(m.page, 'nowplaying');
   assert.strictEqual(m.discord.active, true);
   ctl.onMessage(RECONNECTING, T0 + 30);
-  assert.deepStrictEqual(ctl.render(T0 + 30).pages, ['nowplaying', 'lyrics', 'stats', 'discord']);
+  assert.deepStrictEqual(ctl.render(T0 + 30).pages, ['nowplaying', 'lyrics', 'discord']);
   assert.strictEqual(ctl.getPage(), 'nowplaying');
   ctl.onMessage(OFF, T0 + 40);
-  assert.deepStrictEqual(ctl.render(T0 + 40).pages, ['nowplaying', 'lyrics', 'stats']);
+  assert.deepStrictEqual(ctl.render(T0 + 40).pages, ['nowplaying', 'lyrics']);
 });
 
 test('discord page sits after the enabled pages; swipes reach it and wrap', () => {
-  const ctl = setup(['nowplaying', 'stats']);
+  const ctl = setup(['nowplaying']);
   ctl.onMessage(call(3), T0);
-  assert.deepStrictEqual(ctl.render(T0).pages, ['nowplaying', 'stats', 'discord']);
-  assert.strictEqual(swipe(ctl, 200, T0 + 100), 'swipe-prev'); // wraps backwards onto discord
+  assert.deepStrictEqual(ctl.render(T0).pages, ['nowplaying', 'discord']);
+  assert.strictEqual(swipe(ctl, 200, T0 + 100), 'swipe-prev');
   assert.strictEqual(ctl.getPage(), 'discord');
-  // no subscribe topics for discord
-  const sub = ctl.takeCommands().filter((c) => c.type === 'subscribe');
-  assert.deepStrictEqual(sub[sub.length - 1], { type: 'subscribe', topics: [] });
   swipe(ctl, -200, T0 + 400);
   assert.strictEqual(ctl.getPage(), 'nowplaying');
 });
@@ -97,26 +93,24 @@ test('call ends while shown → back to the page shown before it', () => {
   assert.strictEqual(ctl.getPage(), 'discord');
   ctl.onMessage(NOCALL, T0 + 30);
   assert.strictEqual(ctl.getPage(), 'lyrics');
-  assert.deepStrictEqual(ctl.render(T0 + 30).pages, ['nowplaying', 'lyrics', 'stats']);
-  const sub = ctl.takeCommands().filter((c) => c.type === 'subscribe');
-  assert.deepStrictEqual(sub[sub.length - 1].topics, ['lyrics']);
+  assert.deepStrictEqual(ctl.render(T0 + 30).pages, ['nowplaying', 'lyrics']);
 });
 
 test('return target disabled meanwhile → nowplaying; ending while elsewhere does not move', () => {
   const ctl = setup();
   ctl.onMessage(call(2), T0);
-  ctl.setPage('stats', T0 + 10);
+  ctl.setPage('lyrics', T0 + 10);
   ctl.setPage('discord', T0 + 20);
-  ctl.onMessage({ type: 'hello', serverTime: SERVER_T0, config: { pages: ['nowplaying', 'lyrics'] } }, T0 + 25);
-  assert.strictEqual(ctl.getPage(), 'discord'); // still in the call: stays
+  ctl.onMessage({ type: 'hello', serverTime: SERVER_T0, config: { pages: ['nowplaying'] } }, T0 + 25);
+  assert.strictEqual(ctl.getPage(), 'discord');
   ctl.onMessage(OFF, T0 + 30);
   assert.strictEqual(ctl.getPage(), 'nowplaying');
 
   const c2 = setup();
   c2.onMessage(call(2), T0);
-  c2.setPage('stats', T0 + 10);
+  c2.setPage('lyrics', T0 + 10);
   c2.onMessage(OFF, T0 + 20);
-  assert.strictEqual(c2.getPage(), 'stats');
+  assert.strictEqual(c2.getPage(), 'lyrics');
 });
 
 test('reconnecting keeps the page, clears names and shows the message', () => {
@@ -131,7 +125,7 @@ test('reconnecting keeps the page, clears names and shows the message', () => {
   assert.deepStrictEqual(tileNames({ discord: d }), [null, null, null, null, null, null]);
   assert.strictEqual(d.header, '');
   assert.deepStrictEqual(d.strip, []);
-  ctl.onMessage(call(3), T0 + 5000); // came back
+  ctl.onMessage(call(3), T0 + 5000);
   assert.strictEqual(ctl.getPage(), 'discord');
   assert.strictEqual(ctl.render(T0 + 5000).discord.reconnecting, false);
   ctl.onMessage(OFF, T0 + 10000);
@@ -180,14 +174,12 @@ test('speaking highlight lingers 500 ms after speaking stops', () => {
   assert.strictEqual(ctl.render(T0 + 1000).discord.tiles[1].speaking, true);
   assert.strictEqual(ctl.render(T0 + 1499).discord.tiles[1].speaking, true);
   assert.strictEqual(ctl.render(T0 + 1500).discord.tiles[1].speaking, false);
-  // an unrelated update during the linger keeps the original stop time
   ctl.onMessage(call(3, [1]), T0 + 2000);
   ctl.onMessage(call(3, []), T0 + 2100);
   ctl.onMessage(call(3, [2]), T0 + 2300);
   assert.strictEqual(ctl.render(T0 + 2400).discord.tiles[1].speaking, true);
   assert.strictEqual(ctl.render(T0 + 2600).discord.tiles[1].speaking, false);
   assert.strictEqual(ctl.render(T0 + 2600).discord.tiles[2].speaking, true);
-  // never speaking → never highlighted
   assert.strictEqual(ctl.render(T0 + 2600).discord.tiles[0].speaking, false);
 });
 
@@ -196,7 +188,7 @@ test('stable slots: someone leaving does not move the others', () => {
   ctl.onMessage(call(4), T0);
   assert.deepStrictEqual(tileNames(ctl.render(T0)), ['Alex Rivera', 'Brook', 'Casey Lin', 'Devon', null, null]);
   const msg = call(4);
-  msg.call.participants.splice(1, 1); // Brook leaves
+  msg.call.participants.splice(1, 1);
   ctl.onMessage(msg, T0 + 10);
   assert.deepStrictEqual(tileNames(ctl.render(T0 + 10)), ['Alex Rivera', null, 'Casey Lin', 'Devon', null, null]);
   msg.call.participants.push({ id: 'new', name: 'Nova', avatarUrl: null, self: false, muted: false, deafened: false, speaking: false });
@@ -222,16 +214,14 @@ test('more than 6: roster pages via arrows, strip names offscreen speakers', () 
   assert.strictEqual(d.rosterPage, 1);
   assert.deepStrictEqual(tileNames({ discord: d }), ['Gray Moss', 'Harper', 'Indigo Vale', null, null, null]);
   assert.deepStrictEqual(d.strip, ['Brook']);
-  assert.strictEqual(ctl.getPage(), 'discord'); // arrow taps never change the app page
-  tap(ctl, 'roster-next', T0 + 300); // no wrap
+  assert.strictEqual(ctl.getPage(), 'discord');
+  tap(ctl, 'roster-next', T0 + 300);
   assert.strictEqual(ctl.render(T0 + 400).discord.rosterPage, 1);
   tap(ctl, 'roster-prev', T0 + 500);
   assert.strictEqual(ctl.render(T0 + 600).discord.rosterPage, 0);
-  // lingering speakers on the other page are in the strip too
   ctl.onMessage(call(9, [1]), T0 + 1000);
   assert.deepStrictEqual(ctl.render(T0 + 1200).discord.strip, ['Harper']);
   assert.deepStrictEqual(ctl.render(T0 + 1500).discord.strip, []);
-  // swipes still change pages on the discord page
   assert.strictEqual(swipe(ctl, -200, T0 + 2000), 'swipe-next');
   assert.strictEqual(ctl.getPage(), 'nowplaying');
 });
@@ -243,7 +233,7 @@ test('roster shrinks back to one page → reflow and clamp', () => {
   ctl.rosterStep(1, T0);
   assert.strictEqual(ctl.render(T0).discord.rosterPage, 1);
   const msg = call(8);
-  msg.call.participants.splice(0, 3); // 5 left, slots 3..7 → reflow onto one page
+  msg.call.participants.splice(0, 3);
   ctl.onMessage(msg, T0 + 10);
   const d = ctl.render(T0 + 10).discord;
   assert.strictEqual(d.rosterPages, 1);
@@ -259,7 +249,7 @@ test('no auto-dim on the discord page during a call; other pages keep their time
   let t = T0 + 10;
   for (; t < T0 + dimMs * 2; t += 1000) ctl.tick(t);
   assert.strictEqual(ctl.isDimmed(), false);
-  ctl.onMessage(NOCALL, t); // back to nowplaying; timers start from here
+  ctl.onMessage(NOCALL, t);
   assert.strictEqual(ctl.getPage(), 'nowplaying');
   ctl.tick(t + 1000);
   assert.strictEqual(ctl.isDimmed(), false);
@@ -273,26 +263,24 @@ test('no auto-dim on the discord page during a call; other pages keep their time
 test('other pages still dim during a call', () => {
   const ctl = setup(undefined, 'Paused');
   ctl.onMessage(call(2), T0);
-  ctl.setPage('stats', T0 + 10);
+  ctl.setPage('lyrics', T0 + 10);
   ctl.tick(T0 + 10 + ctl.getConfig().dimMs + 10);
   assert.strictEqual(ctl.isDimmed(), true);
-  // wake-only rule unchanged: first input only wakes
   assert.strictEqual(swipe(ctl, -200, T0 + 2000000), null);
-  assert.strictEqual(ctl.getPage(), 'stats');
+  assert.strictEqual(ctl.getPage(), 'lyrics');
 });
 
 test('malformed discord messages are tolerated', () => {
   const ctl = setup();
   assert.ok(ctl.onMessage({ type: 'discord' }, T0));
-  assert.deepStrictEqual(ctl.render(T0).pages, ['nowplaying', 'lyrics', 'stats']);
+  assert.deepStrictEqual(ctl.render(T0).pages, ['nowplaying', 'lyrics']);
   ctl.onMessage({ type: 'discord', status: 'connected', call: { participants: [null, { name: 'Zed' }, 5] } }, T0);
   const d = ctl.render(T0).discord;
   assert.strictEqual(d.header, 'Group call');
   assert.strictEqual(d.count, 1);
   assert.strictEqual(d.tiles[0].name, 'Zed');
-  // a call with status "off" is ignored
   ctl.onMessage({ type: 'discord', status: 'off', call: call(2).call }, T0);
-  assert.deepStrictEqual(ctl.render(T0).pages, ['nowplaying', 'lyrics', 'stats']);
+  assert.deepStrictEqual(ctl.render(T0).pages, ['nowplaying', 'lyrics']);
 });
 
 test('song change while on the Discord page shows a track pill; elsewhere it does not', () => {
@@ -307,7 +295,7 @@ test('song change while on the Discord page shows a track pill; elsewhere it doe
   ctl.onHello({ type: 'hello', serverTime: T, config: CTP.DEFAULT_CONFIG }, T);
   ctl.onMessage(st('One', 'Band'), T);
   ctl.onMessage(call, T);
-  ctl.onMessage(st('Two', 'Band'), T + 10);            // not on the Discord page: no pill
+  ctl.onMessage(st('Two', 'Band'), T + 10);
   assert.notStrictEqual(ctl.render(T + 20).toastKind, 'track');
   ctl.pageStep(-1, T + 30);
   assert.strictEqual(ctl.getPage(), 'discord');
@@ -315,11 +303,10 @@ test('song change while on the Discord page shows a track pill; elsewhere it doe
   let r = ctl.render(T + 50);
   assert.strictEqual(r.toastKind, 'track');
   assert.strictEqual(r.toast, 'Three · Other Band');
-  assert.strictEqual(ctl.render(T + 3500).toastKind, 'track');   // lasts longer than other toasts
+  assert.strictEqual(ctl.render(T + 3500).toastKind, 'track');
   assert.strictEqual(ctl.render(T + 4100).toast, null);
-  ctl.onMessage(st('Three', 'Other Band'), T + 5000);            // same song: nothing new
+  ctl.onMessage(st('Three', 'Other Band'), T + 5000);
   assert.strictEqual(ctl.render(T + 5010).toast, null);
-  // leaving the Discord page takes the pill with it
   ctl.onMessage(st('Four', 'Band'), T + 6000);
   assert.strictEqual(ctl.render(T + 6010).toastKind, 'track');
   ctl.pageStep(1, T + 6020);

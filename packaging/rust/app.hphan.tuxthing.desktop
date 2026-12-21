@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TuxThing
+GenericName=Car Thing Status
+Comment=See what the Car Thing service is doing
+Exec=tuxthing-desktop
+Icon=app.hphan.tuxthing
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=Car Thing;Spotify;now playing;
+StartupWMClass=tuxthing-desktop

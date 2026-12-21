@@ -1,0 +1,4 @@
+# Spotify Car Thing in normal boot (adb gadget): stock firmware, then ThingLabs/DeskThing firmware.
+# Only the logged-in user at the seat gets access, through an ACL.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="18d1", ATTR{idProduct}=="4e40", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1d6b", ATTR{idProduct}=="1014", MODE="0660", TAG+="uaccess"

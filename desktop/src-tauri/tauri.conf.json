@@ -1,0 +1,34 @@
+{
+  "productName": "TuxThing",
+  "identifier": "app.hphan.tuxthing",
+  "build": {
+    "beforeDevCommand": {
+      "script": "npm run build",
+      "wait": true
+    },
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "create": false,
+        "title": "TuxThing",
+        "width": 360,
+        "height": 420,
+        "resizable": false,
+        "maximizable": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ]
+  }
+}

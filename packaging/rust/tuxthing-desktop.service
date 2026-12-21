@@ -1,0 +1,14 @@
+[Unit]
+Description=TuxThing: tray icon and status flyout for the Car Thing service
+Documentation=file:///usr/share/doc/tuxthing/README.md
+PartOf=graphical-session.target
+After=graphical-session.target tuxthing.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/tuxthing-desktop --hidden --foreground
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

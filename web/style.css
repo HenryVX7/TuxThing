@@ -1,6 +1,3 @@
-/* tuxthing — 800x480 now-playing screen. Chromium 69: no flex gap, no inset,
-   no aspect-ratio, no backdrop-filter. */
-
 html, body {
   margin: 0;
   padding: 0;
@@ -53,7 +50,7 @@ body.preview #stage {
 
 #bg-img {
   position: absolute;
-  /* oversize so the blurred edges stay off-screen; "cover" for a square image */
+
   left: -60px;
   top: -220px;
   width: 920px;
@@ -75,9 +72,6 @@ body.preview #stage {
   display: none;
 }
 
-/* Pages live in #track, which slides with translate3d (the only animated property).
-   Each page is placed once per transition with a static translate3d; pages that are
-   neither settled nor incoming are display:none so their updates cost no layout. */
 #track {
   position: absolute;
   left: 0; top: 0;
@@ -99,9 +93,7 @@ body.preview #stage {
 .page.shown { display: block; }
 .page .view { display: block; }
 
-/* the shared blurred background stays fixed and constant; pages bring their own
-   scrim instead of changing #bg opacity (no filter/blur ever changes during a slide) */
-#pg-lyrics, #pg-stats { background: rgba(0, 0, 0, 0.35); }
+#pg-lyrics { background: rgba(0, 0, 0, 0.35); }
 #pg-nowplaying #clock-view { display: none; background: rgba(0, 0, 0, 0.3); }
 #pg-nowplaying.clock #np { display: none; }
 #pg-nowplaying.clock #clock-view { display: block; }
@@ -210,7 +202,6 @@ body.preview #stage {
   width: 300px;
 }
 
-/* Player reports no length (e.g. some browser videos): hide the bar and times. */
 .no-timeline #progress {
   visibility: hidden;
 }
@@ -264,13 +255,11 @@ body.preview #stage {
 }
 
 #stage.seeking #seek-badge { display: block; }
-/* No green on the seekbar (user preference): emphasis is size + white only. */
+
 #stage.seeking #bar { height: 14px; border-radius: 7px; margin-top: -3px; background: rgba(255, 255, 255, 0.32); }
 #stage.seeking #bar-fill { height: 14px; background: #fff; }
 #stage.seeking #times { color: #fff; }
 
-/* Armed seekbar ("tap to highlight, swipe to seek"): transform/opacity only for the
-   animated parts; colours switch instantly (paint only, no layout). */
 #bar { transform: scaleY(1); transition: transform 0.2s cubic-bezier(0.22, 0.61, 0.36, 1); }
 #elapsed, #total { transform-origin: 0 50%; transition: transform 0.2s, opacity 0.2s; }
 #total { transform-origin: 100% 50%; }
@@ -282,7 +271,7 @@ body.preview #stage {
   width: 180px;
   margin-left: -90px;
   text-align: center;
-  white-space: nowrap; /* device fonts are wider than desktop; never wrap the arrows */
+  white-space: nowrap;
   font-size: 16px;
   font-weight: 700;
   color: rgba(255, 255, 255, 0.85);
@@ -335,10 +324,15 @@ body.preview #stage {
 
 /* ---------------------------------------------------------------- clocks */
 
-#small-clock {
+#corner {
   position: absolute;
   right: 28px;
-  top: 16px;
+  top: 12px;
+  display: flex;
+  align-items: center;
+}
+
+#small-clock {
   font-size: 22px;
   font-weight: 600;
   color: rgba(255, 255, 255, 0.85);
@@ -381,14 +375,26 @@ body.preview #stage {
   position: absolute;
   left: 20px;
   top: 12px;
-  padding: 4px 14px;
-  border-radius: 16px;
-  background: #b3261e;
-  color: #fff;
-  font-size: 18px;
-  font-weight: 600;
-  line-height: 24px;
+  padding: 7px 16px;
+  border-radius: 18px;
+  background: #1c1c1c;
+  color: #aaa;
+  font-size: 20px;
+  line-height: 23px;
 }
+
+#offline-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 5px;
+  background: #d9822b;
+  margin-right: 10px;
+  vertical-align: 1px;
+  animation: offline-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes offline-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
 
 #stage.offline #offline { display: block; }
 
@@ -413,7 +419,6 @@ body.preview #stage {
   transition: opacity 0.08s linear, transform 0.12s ease-out;
 }
 
-/* row 1: target (player icon + name, or speaker glyph + "System") and the percentage */
 #vol-src {
   position: absolute;
   left: 20px;
@@ -467,7 +472,6 @@ body.preview #stage {
   font-variant-numeric: tabular-nums;
 }
 
-/* row 2: speaker/muted state icon + bar */
 #ic-vol {
   position: absolute;
   left: 20px;
@@ -529,7 +533,7 @@ body.preview #stage {
   transform: translateY(0);
 }
 
-#toast-mic {
+#toast-mic, #toast-mic-off {
   display: none;
   width: 52px;
   height: 52px;
@@ -538,28 +542,35 @@ body.preview #stage {
 
 #toast.error { background: #f4c7c3; }
 
-/* big mic toast in the middle of the screen */
 #toast.mic {
   left: 200px;
   top: 150px;
   width: 400px;
-  padding: 22px 0 24px;
+  padding: 22px 28px 24px;
   border-radius: 24px;
-  font-size: 40px;
+  font-size: 32px;
   font-weight: 700;
+  line-height: 1.2;
+  white-space: normal;
   transform: scale(0.92);
 }
+#toast.mic #toast-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: break-word;
+}
 #toast.mic.show { transform: scale(1); }
-#toast.mic #toast-mic { display: block; }
-#toast.mic-muted { background: #d32f2f; color: #fff; }
-#toast.mic-live { background: #1db954; color: #000; }
+#toast.mic-live #toast-mic { display: block; }
+#toast.mic-muted #toast-mic-off { display: block; }
+#toast.mic-muted { background: #a8524a; color: #fff; }
+#toast.mic-live { background: #3f7a55; color: #fff; }
 
-/* song changed while the Discord page is shown: a Discord-dark pill drops in from the
-   top edge (over the call header, clear of the clock) and slides back up when it leaves */
 #toast.track {
   left: 150px;
   top: 12px;
-  width: 452px;                   /* + 48px padding: ends at x 650, clear of the clock */
+  width: 452px;
   padding: 7px 24px;
   background: #2b2d31;
   color: #f2f3f5;
@@ -604,32 +615,25 @@ body.preview #stage {
 
 #mic-badge {
   display: none;
-  position: absolute;
-  right: 140px;
-  top: 12px;
+  margin-right: 12px;
+  width: 28px;
   height: 28px;
-  padding: 0 12px 0 6px;
   border-radius: 14px;
-  background: #d32f2f;
+  background: #a8524a;
   color: #fff;
-  font-size: 17px;
-  font-weight: 700;
-  line-height: 28px;
-  letter-spacing: 0.5px;
 }
 
 #mic-badge .ic {
+  display: block;
   width: 20px;
   height: 20px;
-  margin: 4px 4px 0 0;
-  float: left;
+  margin: 4px;
 }
 
 #stage.mic-muted #mic-badge { display: block; }
-#stage.view-clock #mic-badge { right: 24px; }
+#stage.view-clock #mic-badge { margin-right: 0; }
 
 /* ---------------------------------------------------------------- lyrics page */
-
 
 #ly-head {
   position: absolute;
@@ -662,7 +666,7 @@ body.preview #stage {
 #ly-title, #ly-artist {
   position: absolute;
   left: 70px;
-  width: 470px;                    /* clear of the fixed mic badge + clock */
+  width: 470px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -689,11 +693,10 @@ body.preview #stage {
   width: 760px;
   height: 370px;
   overflow: hidden;
-  /* soft fade at top and bottom edges (prefixed form works in Chromium 69) */
+
   -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0) 0, #000 24%, #000 76%, rgba(0, 0, 0, 0) 100%);
 }
 
-/* The whole lyric column is rendered once per track; only its translate3d changes. */
 #ly-lines {
   position: absolute;
   left: 0;
@@ -704,8 +707,6 @@ body.preview #stage {
   will-change: transform;
 }
 
-/* Every line has the SAME font metrics; emphasis is transform: scale + opacity only,
-   so changing the current line never triggers layout. */
 .ly-line {
   padding: 7px 24px;
   font-size: 34px;
@@ -714,7 +715,7 @@ body.preview #stage {
   text-align: center;
   word-break: break-word;
   overflow: hidden;
-  max-height: 126px;               /* 3 lines max */
+  max-height: 126px;
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
@@ -732,14 +733,11 @@ body.preview #stage {
 #ly-lines.instant,
 #ly-lines.instant .ly-line { transition: none; }
 
-/* manual scroll: column follows the finger / momentum frames directly */
 #ly-lines.manual { transition: none; }
-/* held (idle) after a drag: short ease, e.g. back to the bound after an overscroll */
+
 #ly-lines.snap { transition: transform 0.3s cubic-bezier(0.22, 0.61, 0.36, 1); }
 
-/* selected line (tap again to seek): just full size + full opacity, no pill/hint (user preference). */
 .ly-line.sel { opacity: 1; transform: scale(1); }
-
 
 #ly-status {
   display: none;
@@ -755,88 +753,18 @@ body.preview #stage {
 #lyrics-view.st-msg #ly-status { display: block; }
 #lyrics-view.st-msg #ly-lines { display: none; }
 
-/* ---------------------------------------------------------------- stats page */
-
-.card {
-  position: absolute;
-  width: 336px;
-  height: 158px;
-  padding: 12px 16px;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.08);
-  overflow: hidden;
-}
-
-#card-cpu { left: 24px; top: 56px; }
-#card-temp { left: 408px; top: 56px; }
-#card-gpu { left: 24px; top: 254px; }
-#card-ram { left: 408px; top: 254px; }
-
-.c-label {
-  font-size: 16px;
-  line-height: 20px;
-  font-weight: 700;
-  letter-spacing: 1px;
-  text-transform: uppercase;
-  color: rgba(255, 255, 255, 0.6);
-}
-
-.c-big {
-  font-size: 48px;
-  line-height: 56px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-
-.c-sub {
-  font-size: 17px;
-  line-height: 22px;
-  color: rgba(255, 255, 255, 0.7);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.spark {
-  position: absolute;
-  left: 16px;
-  bottom: 12px;
-  width: 336px;
-  height: 54px;
-  overflow: visible;
-}
-
-.spark polyline {
-  fill: none;
-  stroke-width: 2.5;
-  stroke-linejoin: round;
-  stroke-linecap: round;
-  vector-effect: non-scaling-stroke;
-}
-
-#sp-cpu { stroke: #4fc3f7; }
-#sp-temp { stroke: #ffb74d; }
-#sp-gpu { stroke: #81c784; }
-#sp-ram { stroke: #ba68c8; }
-
-.card.na .c-big { color: rgba(255, 255, 255, 0.35); }
-
 /* ---------------------------------------------------------------- discord page */
 
-/* Discord's dark palette (#313338 page, #2b2d31 surfaces, #1e1f22 badges, blurple #5865f2),
-   except speaking: a thick white ring + white wave dots under the name (never green).
-   Animations (transform/opacity only): the stepped wave dots, the 1 s leave ring, the roster
-   group slide and the song pill. */
 #pg-discord { background: #313338; }
 
 #dc-head {
   position: absolute;
   left: 24px;
   top: 14px;
-  width: 470px;                    /* clear of the fixed mic badge + clock */
+  width: 470px;
   height: 56px;
 }
-#discord-view.has-ctl #dc-head { width: 284px; } /* ends at x 308: clear of the 4 call buttons (from x 320) */
+#discord-view.has-ctl #dc-head { width: 284px; }
 
 #dc-title {
   font-size: 24px;
@@ -857,14 +785,13 @@ body.preview #stage {
 
 #dc-grid {
   position: absolute;
-  z-index: 0;                      /* keeps the stacked badges' z-index inside the grid */
+  z-index: 0;
   left: 64px;
   top: 82px;
   width: 672px;
   height: 324px;
 }
 
-/* No boxes: people float on the page background. The tile is only a layout/tap area. */
 .dc-tile {
   position: absolute;
   width: 180px;
@@ -883,7 +810,7 @@ body.preview #stage {
   height: 84px;
   border-radius: 42px;
   overflow: hidden;
-  background: #5865f2;             /* app.js picks a default-avatar colour from the id */
+  background: #5865f2;
 }
 
 .dc-av img {
@@ -933,8 +860,6 @@ body.preview #stage {
 
 .dc-tile.self .dc-you { display: inline-block; vertical-align: middle; }
 
-/* Wave dots while someone speaks: three dots rise and fall in turn. Discord only
-   reports start/stop, so the wave doesn't follow loudness. Transform-only animation. */
 .dc-sub {
   position: absolute;
   left: 0;
@@ -960,8 +885,7 @@ body.preview #stage {
   height: 10px;
   border-radius: 5px;
   background: #fff;
-  /* steps: ~7 frames/s. The Car Thing draws in software, and a smooth 60 fps wave
-     measured ~100% of a core; stepped ~27-33%, only while someone speaks on this page. */
+
   -webkit-animation: dc-wave 0.9s steps(1, end) infinite;
   animation: dc-wave 0.9s steps(1, end) infinite;
 }
@@ -984,14 +908,10 @@ body.preview #stage {
 .dc-tile.speaking .dc-wave { display: inline-block; }
 .dc-tile.self.speaking .dc-you { margin-right: 10px; }
 
-/* Status badges: every one that applies, stacked up the avatar's lower-right edge like coins
-   (bottom to top: deafened, mic off, muted for you). The bottom badge sits where the single
-   badge always sat; each next one overlaps the one below by 6 px, its dark outline ring
-   tucked over that badge's edge but clear of its glyph (glyph inset 7 px + ~1 px). Static. */
 .dc-flags {
   position: absolute;
   left: 108px;
-  bottom: 62px;                    /* tile 156 - avatar bottom edge 94 */
+  bottom: 62px;
   width: 30px;
 }
 
@@ -1017,8 +937,6 @@ body.preview #stage {
 .dc-tile.muted .dc-name, .dc-tile.deafened .dc-name, .dc-tile.muted .dc-av, .dc-tile.deafened .dc-av { opacity: 0.6; }
 .dc-tile.lmuted .dc-name, .dc-tile.lmuted .dc-av { opacity: 0.4; }
 
-/* Selected for volume: a static soft blurple disc behind the avatar (the white ring stays
-   for speaking only). Painted once per selection change; nothing animates. */
 .dc-halo {
   display: none;
   position: absolute;
@@ -1032,9 +950,6 @@ body.preview #stage {
 .dc-tile.sel { overflow: visible; }
 .dc-tile.sel .dc-halo { display: block; }
 
-/* Volume panel for the selected person: name · bar (0–200 %, mark at 100 %) · percent.
-   Local mute shows on the tile (red speaker-off badge); the fill dims. Flat colours; the
-   fill is a scaleX transform. */
 #dc-panel {
   display: none;
   position: absolute;
@@ -1109,13 +1024,11 @@ body.preview #stage {
 #dc-panel.lmuted #dc-p-fill { background: #4e5058; }
 #dc-panel.lmuted #dc-p-pct { color: #949ba4; }
 
-/* Arrow buttons sit 3/4 down the screen (centre y 360): the physical knob is above the
-   top-right corner and gets in the way of a finger at mid-height. */
 .dc-arrow {
   position: absolute;
   top: 82px;
   width: 64px;
-  height: 360px;                  /* tap area 82..442 */
+  height: 360px;
 }
 
 .dc-arrow .ic {
@@ -1169,7 +1082,7 @@ body.preview #stage {
 /* ---- call controls (v7.2): header row right of the title, left of the mic badge + clock */
 #dc-ctl {
   position: absolute;
-  right: 252px;                    /* right edge x = 548 (mic badge starts at ~x 580); 4 buttons start at x 320 */
+  right: 252px;
   top: 14px;
   height: 48px;
   white-space: nowrap;
@@ -1205,9 +1118,6 @@ body.preview #stage {
 
 #dc-leave { background: #da373c; color: #fff; }
 
-/* Hold-to-leave: a ring around the button fills clockwise in 1 s. Two half rings, each a
-   clipped circle with two coloured border sides, rotate in turn (transform only). Released
-   early, the transitions are dropped and it snaps back. */
 .dc-ring {
   position: absolute;
   left: -6px;
@@ -1257,7 +1167,6 @@ body.preview #stage {
 }
 #dc-sheet.show { display: block; }
 
-/* ends at y 378: clear of the toast (y 392) */
 #dc-sheet-box {
   position: absolute;
   left: 190px;
@@ -1326,7 +1235,6 @@ body.preview #stage {
 }
 .dc-row.off { visibility: hidden; }
 
-/* pager in the title row: ‹ 1 / 2 › */
 .dc-sheet-arrow {
   position: absolute;
   top: 8px;
@@ -1370,7 +1278,7 @@ body.preview #stage {
 #dc-sheet.m-loading .dc-sheet-arrow, #dc-sheet.m-confirm .dc-sheet-arrow,
 #dc-sheet.m-confirm #dc-sheet-page, #dc-sheet.m-confirm #dc-sheet-x { display: none; }
 #dc-sheet.m-confirm .dc-sheet-btn { display: block; }
-/* the confirm step is a compact dialog: question, then the two buttons */
+
 #dc-sheet.m-confirm #dc-sheet-box { top: 120px; height: 210px; }
 #dc-sheet.m-confirm .dc-sheet-btn { top: 128px; }
 #dc-sheet.m-confirm #dc-sheet-title {
@@ -1381,7 +1289,7 @@ body.preview #stage {
   line-height: 36px;
   text-align: center;
   white-space: normal;
-  max-height: 72px;               /* two lines; long names are clipped */
+  max-height: 72px;
 }
 
 #dc-msg {
@@ -1404,7 +1312,6 @@ body.preview #stage {
 #discord-view.st-msg #dc-ctl,
 #discord-view.st-msg #dc-sheet { display: none; }
 
-/* simulated dim (preview only; the device dims its real backlight) */
 #dim {
   position: absolute;
   left: 0; top: 0;

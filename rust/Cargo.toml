@@ -1,0 +1,54 @@
+[package]
+name = "tuxthing"
+version = "1.0.0-alpha.2"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+time = { version = "0.3", features = ["local-offset"] }
+toml = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+futures-util = "0.3"
+bytes = "1"
+dirs = "6"
+interprocess = { version = "2", features = ["tokio"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+log = "0.4"
+ring = "0.17"
+base64 = "0.22"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+wait-timeout = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+png = "0.18"
+widestring = "1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Security_Credentials", "Win32_System_JobObjects",
+    "Win32_System_Threading"
+] }
+windows = { version = "0.62", features = [
+    "Foundation", "Foundation_Collections", "Media_Control",
+    "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com",
+    "Win32_System_WinRT", "Win32_Foundation", "Win32_System_Threading",
+    "Win32_System_Com_StructuredStorage", "Win32_UI_Shell_PropertiesSystem",
+    "Win32_System_Variant", "Storage_Streams", "ApplicationModel",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi",
+    "Win32_System_Diagnostics_ToolHelp", "Win32_Security"
+] }
+
+[dev-dependencies]
+png = "0.18"

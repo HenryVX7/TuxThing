@@ -211,7 +211,7 @@ test('pending volume cleared on disconnect / new hello; no sends while disconnec
   assert.strictEqual(ctl.render(T0 + 2).volume.visible, true);
   // reconnect: ids keep increasing, old acks (0) don't eat new pending steps
   ctl.onHello({ type: 'hello', serverTime: SERVER_T0 }, T0 + 3);
-  assert.deepStrictEqual(ctl.takeCommands(), [{ type: 'subscribe', topics: [] }]);
+  assert.deepStrictEqual(ctl.takeCommands(), [{ type: 'subscribe', topics: ['lyrics'] }]);
   ctl.knob(1, T0 + 4);
   assert.deepStrictEqual(ctl.takeCommands(), [{ type: 'volume_step', id: 2, steps: 1 }]);
   ctl.onState(mkState({ volumeAck: 0 }), T0 + 5);
@@ -339,6 +339,7 @@ test('recovery preserves the idle clock, backlight and wake-only input', () => {
 
 test('stalled established socket recovers unless a fresh state arrives', () => {
   const ctl = setup({ device: true });
+  ctl.onMessage({ type: 'lyrics', trackKey: CTP.trackKeyOf(mkPlayer()), status: 'ok', lines: [{ t: 0, text: 'la' }] }, T0);
   ctl.pageStep(1, T0 + 5);
   assert.strictEqual(ctl.recoveryDue(T0 + 29999), false);
   assert.strictEqual(ctl.recoveryDue(T0 + 30000), true);
@@ -449,7 +450,7 @@ test('no dim while playing; non-device never sends backlight', () => {
 test('device hello re-asserts backlight on', () => {
   const ctl = CTP.createControls({ device: true, now: T0 });
   ctl.onHello({ type: 'hello', serverTime: SERVER_T0 }, T0);
-  assert.deepStrictEqual(ctl.takeCommands(), [{ type: 'backlight', on: true }, { type: 'subscribe', topics: [] }]);
+  assert.deepStrictEqual(ctl.takeCommands(), [{ type: 'backlight', on: true }, { type: 'subscribe', topics: ['lyrics'] }]);
 });
 
 // ------------------------------------------------------------------ toast / time

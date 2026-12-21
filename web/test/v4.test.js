@@ -1,6 +1,4 @@
 'use strict';
-// v4: lyric manual scroll / momentum / tap-to-seek, and the armed ("tap to highlight,
-// swipe to seek") seekbar. Run: node --test web/test/
 const test = require('node:test');
 const assert = require('node:assert');
 const CTP = require('../controls.js');
@@ -11,7 +9,6 @@ const SPOT = 'org.mpris.MediaPlayer2.spotify';
 const KEY = SPOT + '|Song|Artist';
 const BAR = { left: 472, width: 300 };
 
-// 20 lines, t = 2 s + 4 s·i; layout: 60 px boxes stacked (line 7 wraps: 140 px)
 const LINES = [];
 for (let i = 0; i < 20; i++) LINES.push({ t: 2000 + 4000 * i, text: 'line ' + i });
 function mkGeom() {
@@ -22,7 +19,6 @@ function mkGeom() {
   return { centerY: 185, top: 78, left: 20, width: 760, height: 370, tops, heights };
 }
 const GEOM = mkGeom();
-// viewport-relative y → stage y
 const SY = (vy) => GEOM.top + vy;
 
 function mkPlayer(over) {
@@ -44,16 +40,15 @@ function setup(opts) {
   const ctl = CTP.createControls({ now: T0 });
   ctl.onMessage({ type: 'hello', serverTime: SERVER_T0 }, T0);
   ctl.onMessage(mkState(opts.state), T0);
+  ctl.onMessage({ type: 'lyrics', trackKey: KEY, status: 'ok', lines: LINES }, T0);
   if (opts.lyrics !== false) {
     ctl.setPage('lyrics', T0);
-    ctl.onMessage({ type: 'lyrics', trackKey: KEY, status: 'ok', lines: LINES }, T0);
     ctl.setLyricsGeometry(KEY, GEOM);
   }
   ctl.takeCommands();
   return ctl;
 }
 const sc = (ctl, now) => ctl.render(now).lyrics.scroll;
-// following at T0: position 60000 + 250 lead → line 14 (t=58000); centre = 185 - (tops[14] + 30)
 const FOLLOW_T0 = 185 - (GEOM.tops[14] + 30);
 
 function vdrag(ctl, x, y0, y1, t, steps, stepMs) {
@@ -69,7 +64,6 @@ test('momentum is closed-form and frame-rate independent', () => {
   const h = CTP.momentumAt(0, 2, 50);
   const b = CTP.momentumAt(h.y, h.v, 50);
   assert.ok(Math.abs(a.y - b.y) < 1e-9 && Math.abs(a.v - b.v) < 1e-12);
-  // friction 0.95 per 60 Hz frame-equivalent
   assert.ok(Math.abs(CTP.momentumAt(0, 1, 1000 / 60).v - 0.95) < 1e-9);
   const d = CTP.momentumDuration(2);
   assert.ok(Math.abs(Math.abs(CTP.momentumAt(0, 2, d).v) - CTP.MOMENTUM_MIN_V) < 1e-9);
@@ -78,13 +72,12 @@ test('momentum is closed-form and frame-rate independent', () => {
 
 test('scroll bounds, rubber band, centre offsets, hit-testing on layout boxes', () => {
   const b = CTP.scrollBounds(GEOM);
-  assert.strictEqual(b.max, 185 - 30);                                 // first line centred
-  assert.strictEqual(b.min, 185 - (GEOM.tops[19] + 30));               // last line centred
+  assert.strictEqual(b.max, 185 - 30);
+  assert.strictEqual(b.min, 185 - (GEOM.tops[19] + 30));
   assert.strictEqual(CTP.rubberBand(b.max + 100, b), b.max + 35);
   assert.strictEqual(CTP.rubberBand(b.min - 100, b), b.min - 35);
   assert.strictEqual(CTP.rubberBand(0, b), 0);
   assert.strictEqual(CTP.centerOffset(GEOM, 7), 185 - (GEOM.tops[7] + 70));
-  // line 7 is a 140 px (wrapped) box: any y inside it hits it, regardless of visual scale
   const col = -300;
   assert.strictEqual(CTP.lineAtY(GEOM, col, GEOM.tops[7] + col + 1), 7);
   assert.strictEqual(CTP.lineAtY(GEOM, col, GEOM.tops[7] + col + 139), 7);
@@ -94,9 +87,9 @@ test('scroll bounds, rubber band, centre offsets, hit-testing on layout boxes', 
 
 test('release velocity uses the last 100 ms and is 0 if the finger stopped', () => {
   const s = [{ t: 0, y: 0 }, { t: 50, y: 10 }, { t: 100, y: 60 }, { t: 150, y: 160 }];
-  assert.strictEqual(CTP.releaseVelocity(s, 150), (160 - 10) / 100); // samples within 100 ms: t=50..150
-  assert.strictEqual(CTP.releaseVelocity(s, 231), 0);                  // stale
-  assert.strictEqual(CTP.releaseVelocity([{ t: 0, y: 0 }, { t: 10, y: 1000 }], 10), 4); // capped
+  assert.strictEqual(CTP.releaseVelocity(s, 150), (160 - 10) / 100);
+  assert.strictEqual(CTP.releaseVelocity(s, 231), 0);
+  assert.strictEqual(CTP.releaseVelocity([{ t: 0, y: 0 }, { t: 10, y: 1000 }], 10), 4);
 });
 
 // ================================================================== lyric scroll
@@ -107,21 +100,21 @@ test('following by default; vertical drag scrolls the column 1:1', () => {
   assert.strictEqual(s.mode, 'follow');
   assert.strictEqual(s.y, FOLLOW_T0);
   ctl.pointerDown(400, 300, null, null, T0);
-  ctl.pointerMove(400, 290, T0 + 20);                  // not locked yet
+  ctl.pointerMove(400, 290, T0 + 20);
   assert.strictEqual(sc(ctl, T0 + 20).mode, 'follow');
   ctl.pointerMove(400, 250, T0 + 40);
   s = sc(ctl, T0 + 40);
   assert.strictEqual(s.mode, 'drag');
-  assert.strictEqual(s.y, FOLLOW_T0 - 50);             // content stays under the finger
+  assert.strictEqual(s.y, FOLLOW_T0 - 50);
   ctl.pointerMove(400, 330, T0 + 60);
   assert.strictEqual(sc(ctl, T0 + 60).y, FOLLOW_T0 + 30);
-  assert.strictEqual(ctl.render(T0 + 60).drag, null);  // not a page drag
+  assert.strictEqual(ctl.render(T0 + 60).drag, null);
   assert.strictEqual(ctl.getPage(), 'lyrics');
 });
 
 test('release with velocity → momentum that decelerates, then idle, then resumes after 4 s', () => {
   const ctl = setup();
-  const tEnd = vdrag(ctl, 400, 300, 180, T0, 6, 16); // 120 px up in 96 ms
+  const tEnd = vdrag(ctl, 400, 300, 180, T0, 6, 16);
   assert.strictEqual(ctl.pointerUp(400, 180, tEnd), 'lyrics-scroll');
   let s = sc(ctl, tEnd);
   assert.strictEqual(s.mode, 'momentum');
@@ -130,13 +123,11 @@ test('release with velocity → momentum that decelerates, then idle, then resum
   const y2 = ctl.scrollFrame(tEnd + 200).y;
   assert.ok(y1 < y0 && y2 < y1, 'keeps moving up');
   assert.ok(y0 - y1 > y1 - y2, 'decelerates');
-  // eventually stops
   let t = tEnd + 200;
   while (ctl.scrollFrame(t).mode === 'momentum') t += 16;
   s = sc(ctl, t);
   assert.strictEqual(s.mode, 'idle');
   const stopY = s.y;
-  // auto-follow does NOT move the column while manual, though the current line advances
   const idxBefore = ctl.render(t).lyrics.index;
   ctl.tick(t + 3990);
   assert.strictEqual(sc(ctl, t + 3990).mode, 'idle');
@@ -149,15 +140,15 @@ test('release with velocity → momentum that decelerates, then idle, then resum
 test('slow release → idle (no momentum); 4 s resume timer restarted by touches, held touch blocks it', () => {
   const ctl = setup();
   const tEnd = vdrag(ctl, 400, 300, 200, T0, 5, 40);
-  ctl.pointerMove(400, 200, tEnd + 200);              // finger rests
+  ctl.pointerMove(400, 200, tEnd + 200);
   ctl.pointerUp(400, 200, tEnd + 300);
   assert.strictEqual(sc(ctl, tEnd + 300).mode, 'idle');
   const t1 = tEnd + 300;
   ctl.tick(t1 + 3000);
-  ctl.pointerDown(100, 400, null, null, t1 + 3000);   // touch and hold
+  ctl.pointerDown(100, 400, null, null, t1 + 3000);
   ctl.tick(t1 + 9000);
-  assert.strictEqual(sc(ctl, t1 + 9000).mode, 'idle'); // held: never resumes
-  ctl.pointerUp(100, 400, t1 + 9000);                 // tap outside the viewport
+  assert.strictEqual(sc(ctl, t1 + 9000).mode, 'idle');
+  ctl.pointerUp(100, 400, t1 + 9000);
   ctl.tick(t1 + 12999);
   assert.strictEqual(sc(ctl, t1 + 12999).mode, 'idle');
   ctl.tick(t1 + 13000);
@@ -167,7 +158,6 @@ test('slow release → idle (no momentum); 4 s resume timer restarted by touches
 test('clamp: rubber band while dragging past the first line, eases back to the bound on release', () => {
   const ctl = setup();
   const b = CTP.scrollBounds(GEOM);
-  // three slow drags down (340 px each) from line 14 reach past the first line
   let t = T0;
   for (let k = 0; k < 2; k++) { t = vdrag(ctl, 400, 100, 440, t, 4, 300); ctl.pointerUp(400, 440, t + 10); t += 100; }
   const yStart = sc(ctl, t).y;
@@ -185,7 +175,7 @@ test('clamp: rubber band while dragging past the first line, eases back to the b
 test('clamp: momentum hard-stops at the last line', () => {
   const ctl = setup();
   const b = CTP.scrollBounds(GEOM);
-  const tEnd = vdrag(ctl, 400, 440, 290, T0, 5, 10); // quick 150 px fling up
+  const tEnd = vdrag(ctl, 400, 440, 290, T0, 5, 10);
   ctl.pointerUp(400, 290, tEnd);
   assert.strictEqual(sc(ctl, tEnd).mode, 'momentum');
   let t = tEnd;
@@ -202,34 +192,32 @@ test('a touch during momentum stops it and does not select a line', () => {
   assert.strictEqual(ctl.pointerUp(400, SY(185), tEnd + 200), 'momentum-stop');
   const s = sc(ctl, tEnd + 400);
   assert.strictEqual(s.mode, 'idle');
-  assert.strictEqual(s.y, yAt);                        // frozen where the finger caught it
+  assert.strictEqual(s.y, yAt);
   assert.strictEqual(s.selected, null);
   assert.deepStrictEqual(ctl.takeCommands(), []);
 });
 
 test('tap selects a line (hint), tap another moves selection, tap again seeks to t-200 and resumes', () => {
   const ctl = setup();
-  // line 16 is 2 lines below the centred line 14 (centres 60 px apart)
   const y16 = SY(185 + 120);
   assert.strictEqual(tapAt(ctl, y16, T0 + 100), 'tap-select');
   let s = sc(ctl, T0 + 100);
   assert.strictEqual(s.selected, 16);
   assert.strictEqual(s.selectedText, CTP.formatDuration(LINES[16].t));
-  assert.strictEqual(s.mode, 'idle');                  // column holds still while selecting
-  assert.strictEqual(s.y, FOLLOW_T0 + 0);              // (position at T0+100 still line 14)
+  assert.strictEqual(s.mode, 'idle');
+  assert.strictEqual(s.y, FOLLOW_T0 + 0);
   assert.strictEqual(tapAt(ctl, SY(185 + 60), T0 + 300), 'tap-select');
   assert.strictEqual(sc(ctl, T0 + 300).selected, 15);
   assert.deepStrictEqual(ctl.takeCommands(), []);
   assert.strictEqual(tapAt(ctl, SY(185 + 60), T0 + 500), 'tap-seek');
   assert.deepStrictEqual(ctl.takeCommands(), [{ type: 'seek_to', position_ms: LINES[15].t - 200 }]);
-  s = sc(ctl, T0 + 560); // (the tap lands on release, T0+560)
+  s = sc(ctl, T0 + 560);
   assert.strictEqual(s.mode, 'follow');
   assert.strictEqual(s.selected, null);
-  assert.strictEqual(ctl.render(T0 + 560).lyrics.index, 15); // glides to the line we jumped to
+  assert.strictEqual(ctl.render(T0 + 560).lyrics.index, 15);
   assert.strictEqual(s.y, 185 - (GEOM.tops[15] + 30));
 });
 
-// slow drags down until the first line is centred (returns the time afterwards)
 function toTop(ctl, t) {
   for (let k = 0; k < 4; k++) { t = vdrag(ctl, 400, 100, 440, t, 4, 300); ctl.pointerUp(400, 440, t + 10); t += 100; }
   return t;
@@ -243,10 +231,9 @@ test('seek target never negative; tapping empty space clears the selection', () 
   tapAt(ctl, SY(185), t);
   assert.strictEqual(sc(ctl, t + 100).selected, 0);
   ctl.onMessage({ type: 'lyrics', trackKey: KEY, status: 'ok', lines: [{ t: 100, text: 'x' }].concat(LINES.slice(1)) }, t + 150);
-  ctl.setLyricsGeometry(KEY, GEOM);      // same track: selection survives a re-measure
-  assert.strictEqual(tapAt(ctl, SY(185), t + 200), 'tap-seek'); // line 0 now at t=100 → max(0, -100)
+  ctl.setLyricsGeometry(KEY, GEOM);
+  assert.strictEqual(tapAt(ctl, SY(185), t + 200), 'tap-seek');
   assert.deepStrictEqual(ctl.takeCommands(), [{ type: 'seek_to', position_ms: 0 }]);
-  // empty space above the first line clears a selection
   t = toTop(ctl, t + 1000);
   tapAt(ctl, SY(185), t);
   assert.strictEqual(sc(ctl, t + 100).selected, 0);
@@ -286,17 +273,14 @@ test('track change, page change and Back reset to auto-follow instantly', () => 
   ctl.pointerUp(400, 200, T0 + 400);
   tapAt(ctl, SY(185), T0 + 500);
   assert.strictEqual(sc(ctl, T0 + 600).mode, 'idle');
-  // same track, new state → stays manual
   ctl.onMessage(mkState(), T0 + 700);
   assert.strictEqual(sc(ctl, T0 + 700).mode, 'idle');
-  // track change
   ctl.onMessage(mkState({ player: mkPlayer({ title: 'Other song' }) }), T0 + 800);
   ctl.onMessage({ type: 'lyrics', trackKey: SPOT + '|Other song|Artist', status: 'ok', lines: LINES }, T0 + 800);
   ctl.setLyricsGeometry(SPOT + '|Other song|Artist', GEOM);
   let s = ctl.render(T0 + 800).lyrics.scroll;
   assert.strictEqual(s.mode, 'follow');
   assert.strictEqual(s.selected, null);
-  // page change
   tapAt(ctl, SY(185), T0 + 900);
   assert.strictEqual(ctl.render(T0 + 1000).lyrics.scroll.mode, 'idle');
   ctl.pageStep(1, T0 + 1100);
@@ -304,7 +288,6 @@ test('track change, page change and Back reset to auto-follow instantly', () => 
   s = ctl.render(T0 + 1200).lyrics.scroll;
   assert.strictEqual(s.mode, 'follow');
   assert.strictEqual(s.selected, null);
-  // Back
   tapAt(ctl, SY(185), T0 + 1300);
   ctl.keyDown('Escape', false, T0 + 1400);
   ctl.keyUp('Escape', T0 + 1450);
@@ -318,15 +301,15 @@ test('wake-only touch on the lyrics page does nothing else', () => {
   const ctl = CTP.createControls({ device: true, now: T0 });
   ctl.onMessage({ type: 'hello', serverTime: SERVER_T0 }, T0);
   ctl.onMessage(mkState({ player: mkPlayer({ status: 'Paused' }) }), T0);
-  ctl.setPage('lyrics', T0);
   ctl.onMessage({ type: 'lyrics', trackKey: KEY, status: 'ok', lines: LINES }, T0);
+  ctl.setPage('lyrics', T0);
   ctl.setLyricsGeometry(KEY, GEOM);
-  ctl.tick(T0 + 600000); // dimmed
+  ctl.tick(T0 + 600000);
   ctl.takeCommands();
   assert.strictEqual(tapAt(ctl, SY(185), T0 + 600100), null);
   assert.deepStrictEqual(ctl.takeCommands(), [{ type: 'backlight', on: true }]);
   assert.strictEqual(ctl.render(T0 + 600200).lyrics.scroll.selected, null);
-  vdrag(ctl, 400, 300, 150, T0 + 610000, 3, 16); // (not dimmed anymore) normal drag works
+  vdrag(ctl, 400, 300, 150, T0 + 610000, 3, 16);
   assert.strictEqual(ctl.render(T0 + 610048).lyrics.scroll.mode, 'drag');
 });
 
@@ -337,7 +320,7 @@ test('horizontal drags on the lyrics page still change pages; knob still volume'
   assert.deepStrictEqual(ctl.render(T0 + 30).drag, { dx: -40 });
   assert.strictEqual(sc(ctl, T0 + 30).mode, 'follow');
   assert.strictEqual(ctl.pointerUp(450, 302, T0 + 100), 'swipe-next');
-  assert.strictEqual(ctl.getPage(), 'stats');
+  assert.strictEqual(ctl.getPage(), 'nowplaying');
   ctl.setPage('lyrics', T0 + 200);
   ctl.takeCommands();
   ctl.knob(1, T0 + 300);
@@ -378,23 +361,21 @@ test('tap on the bar arms it; no-seek player gets a toast and nothing arms', () 
 test('armed: a horizontal swipe anywhere scrubs (relative, live, throttled) instead of paging', () => {
   const ctl = npSetup();
   tapBar(ctl, T0);
-  // touch starts on the art at T0+1000 → from = 61000 (extrapolated)
   ctl.pointerDown(400, 200, 'art', null, T0 + 1000);
-  ctl.pointerMove(420, 201, T0 + 1020);                     // 20 px → locks x
-  assert.strictEqual(ctl.render(T0 + 1020).drag, null);     // no page drag
+  ctl.pointerMove(420, 201, T0 + 1020);
+  assert.strictEqual(ctl.render(T0 + 1020).drag, null);
   assert.strictEqual(ctl.render(T0 + 1020).scrubbing, true);
   assert.deepStrictEqual(ctl.takeCommands(), [{ type: 'seek_to', position_ms: 61000 + 5000 }]);
-  assert.strictEqual(ctl.render(T0 + 1020).elapsedText, '1:06'); // live target in the label
-  ctl.pointerMove(480, 201, T0 + 1060);                     // throttled
+  assert.strictEqual(ctl.render(T0 + 1020).elapsedText, '1:06');
+  ctl.pointerMove(480, 201, T0 + 1060);
   assert.deepStrictEqual(ctl.takeCommands(), []);
-  ctl.tick(T0 + 1175);                                       // trailing send
+  ctl.tick(T0 + 1175);
   assert.deepStrictEqual(ctl.takeCommands(), [{ type: 'seek_to', position_ms: 61000 + 20000 }]);
-  ctl.pointerMove(400 - 800, 201, T0 + 1300);               // clamp to 0
+  ctl.pointerMove(400 - 800, 201, T0 + 1300);
   assert.strictEqual(ctl.pointerUp(-400, 201, T0 + 1310), 'scrub');
   assert.deepStrictEqual(ctl.takeCommands(), [{ type: 'seek_to', position_ms: 0 }]);
   assert.strictEqual(ctl.getPage(), 'nowplaying');
-  assert.strictEqual(ctl.isArmed(), true);                  // still armed after a scrub
-  // the bar does not jump back to a stale server position right after
+  assert.strictEqual(ctl.isArmed(), true);
   ctl.onMessage(mkState({ serverTime: SERVER_T0 + 1400 }), T0 + 1400);
   assert.ok(ctl.positionMs(T0 + 1400) < 1000);
 });
@@ -422,18 +403,16 @@ test('tapping the bar again while armed disarms it (toggle), and the next tap re
 
 test('disarm 3 s after the last touch ends; each touch restarts it', () => {
   const ctl = npSetup();
-  tapBar(ctl, T0);                       // touch ends T0+60
+  tapBar(ctl, T0);
   ctl.tick(T0 + 2000);
-  // a scrub ends at T0+2500 and restarts the timer
   ctl.pointerDown(300, 200, null, null, T0 + 2000);
   ctl.pointerMove(340, 200, T0 + 2100);
   ctl.pointerUp(340, 200, T0 + 2500);
   ctl.tick(T0 + 5000);
   assert.strictEqual(ctl.isArmed(), true);
-  // a scrub ends at T0+5500
   ctl.pointerDown(300, 200, null, null, T0 + 5000);
   ctl.pointerMove(340, 200, T0 + 5100);
-  ctl.tick(T0 + 9000);                   // finger still down: no disarm
+  ctl.tick(T0 + 9000);
   assert.strictEqual(ctl.isArmed(), true);
   ctl.pointerUp(340, 200, T0 + 9000);
   ctl.tick(T0 + 11999);
@@ -450,7 +429,6 @@ test('armed: a tap anywhere else ONLY disarms (tap art does not play/pause)', ()
   assert.strictEqual(ctl.pointerUp(200, 200, T0 + 560), 'disarm');
   assert.strictEqual(ctl.isArmed(), false);
   assert.deepStrictEqual(ctl.takeCommands(), []);
-  // now unarmed, the same tap plays/pauses again
   ctl.pointerDown(200, 200, 'art', null, T0 + 700);
   assert.strictEqual(ctl.pointerUp(200, 200, T0 + 760), 'tap-art');
 });
@@ -476,7 +454,7 @@ test('Back, page change, track/player change and knob seek mode disarm', () => {
 
   tapBar(ctl, T0 + 900);
   ctl.keyDown('Enter', false, T0 + 1000);
-  ctl.tick(T0 + 1600);                    // long-press → seek mode
+  ctl.tick(T0 + 1600);
   assert.strictEqual(ctl.isSeeking(), true);
   assert.strictEqual(ctl.isArmed(), false);
 });
@@ -490,6 +468,6 @@ test('wake-only tap on the bar does not arm; touches count as input for auto-clo
   assert.strictEqual(ctl.render(T0 + 31100).view, 'nowplaying');
   tapBar(ctl, T0 + 40000);
   assert.strictEqual(ctl.isArmed(), true);
-  ctl.tick(T0 + 61000);                   // 21 s after the last touch: no auto-clock yet
+  ctl.tick(T0 + 61000);
   assert.strictEqual(ctl.render(T0 + 61000).view, 'nowplaying');
 });

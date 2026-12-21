@@ -1,0 +1,48 @@
+# Maintainer: Henry <github at henrythephan dot com>
+
+pkgname=tuxthing-desktop
+_tag=1.0.0-alpha.2
+pkgver=${_tag//-/}
+pkgrel=1
+pkgdesc="Status window for the TuxThing Car Thing service (Tauri, WebKitGTK)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/HenryVX7/TuxThing"
+license=('MIT')
+depends=('tuxthing' 'webkit2gtk-4.1' 'gtk3' 'gtk-layer-shell' 'glib2' 'cairo' 'gdk-pixbuf2' 'libsoup3' 'dbus' 'libgcc' 'glibc' 'hicolor-icon-theme')
+makedepends=('cargo' 'nodejs' 'npm')
+provides=("tuxthing-rs-desktop=$pkgver")
+conflicts=('tuxthing-rs-desktop')
+replaces=('tuxthing-rs-desktop')
+options=('!lto' '!debug')
+source=("tuxthing-$_tag.tar.gz::$url/archive/refs/tags/v$_tag.tar.gz")
+sha256sums=('SKIP')
+
+_srcdir="TuxThing-$_tag"
+
+prepare() {
+  cd "$_srcdir/desktop"
+  npm ci --no-audit --no-fund
+  cd src-tauri
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_srcdir/desktop"
+  npm run build
+  cd src-tauri
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --features tauri/custom-protocol
+}
+
+package() {
+  cd "$_srcdir"
+  install -Dm755 desktop/src-tauri/target/release/tuxthing-desktop "$pkgdir/usr/bin/tuxthing-desktop"
+  install -Dm644 packaging/rust/app.hphan.tuxthing.desktop "$pkgdir/usr/share/applications/app.hphan.tuxthing.desktop"
+  install -Dm644 desktop/src-tauri/icons/icon.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/app.hphan.tuxthing.png"
+  if [[ -f packaging/rust/tuxthing-desktop.service ]]; then
+    install -Dm644 packaging/rust/tuxthing-desktop.service "$pkgdir/usr/lib/systemd/user/tuxthing-desktop.service"
+  fi
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

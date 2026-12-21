@@ -1,124 +1,96 @@
 # TuxThing
 
-TuxThing turns a Spotify Car Thing into a desk screen for your Linux PC. A small service on the PC drives the Car Thing over USB, so it keeps working after Spotify's shutdown and needs no account.
+TuxThing turns a Spotify Car Thing into a desk screen for your Linux PC, with [experimental Windows support](#windows-experimental). A small service written in Rust on the PC drives the Car Thing over USB, so it keeps working after Spotify's shutdown and needs no account.
 
-| Now Playing | Lyrics | Stats |
-|---|---|---|
-| ![Now Playing](docs/screenshots/now-playing.png) | ![Synced lyrics](docs/screenshots/lyrics.png) | ![PC stats](docs/screenshots/stats.png) |
+| Now Playing | Lyrics |
+|---|---|
+| ![Now Playing](docs/screenshots/now-playing.png) | ![Synced lyrics](docs/screenshots/lyrics.png) |
 
 - **Now Playing** for any MPRIS player: Spotify, Firefox and YouTube, mpv. The screen shows album art and progress, and updates the moment a track changes.
 - **Volume knob** that follows the player on screen (Spotify's volume, Firefox's volume) and falls back to system volume.
-- **Synced lyrics** from [lrclib.net](https://lrclib.net). Drag to scroll, tap a line twice to jump to it.
-- **PC stats**: CPU and GPU load and temperature, VRAM, RAM, with 60 second graphs.
+- **Synced lyrics** from [lrclib.net](https://lrclib.net). Drag to scroll, tap a line twice to jump to it. The page hides itself when a song has none.
 - **Mic mute** on the M button, with a red badge while muted.
 - **Macros**: long-press 1, 3 or 4 to run your own commands.
 - **Discord voice page** that shows who is speaking in your call, with per-person volume, mute, deafen, move and leave. See [Discord voice page](#discord-voice-page).
 - **Idle clock, dimming, and sleep.** The screen turns off after 30 minutes without the PC.
-- **Settings page** in your browser, with a live mirror of the Car Thing's screen.
+- **Desktop app** with a tray icon: what's playing, checks with fixes, logs and settings.
 
 ## Requirements
 
 - A Car Thing flashed with DeskThing or ThingLabs firmware. TuxThing does not flash firmware; follow the [DeskThing guide](https://deskthing.app) or [superbird-tool](https://github.com/Car-Thing-Hax-Community/superbird-tool) first.
-- Linux with PipeWire or PulseAudio, Python 3.11 or newer, and a systemd user session. See [Supported distributions](#supported-distributions).
+- Linux with PipeWire (`wpctl`, `pactl`), a systemd user session and `adb`. The packages pull these in.
+- Windows 10 or 11 for an experimental build. See [Windows (experimental)](#windows-experimental).
 - Close the DeskThing desktop app before you start. It ships its own `adb`, and the two fight over the device.
-
-## Supported distributions
-
-I use TuxThing with a real Car Thing on Arch Linux and on Fedora 44. The Fedora 45 package also builds and runs in a clean container. The other rows come from what TuxThing needs: Python 3.11 or newer, PipeWire or PulseAudio, a systemd user session, `adb` and udev. If you try one, open an issue with what happened.
-
-| Distribution | Status | How to install |
-|---|---|---|
-| Arch, EndeavourOS, CachyOS, Manjaro | Tested on Arch | Arch package |
-| Fedora 44 | Tested on Fedora 44 | COPR |
-| Fedora 45 | Package tested in a container | COPR |
-| Debian 12+, Ubuntu 24.04+, Linux Mint 22+, Pop!_OS 24.04 | Expected to work | From source |
-| openSUSE Tumbleweed | Expected to work | From source |
-| Ubuntu 22.04, Linux Mint 21 | Needs Python 3.11 | From source, with a newer Python |
-| NixOS, Fedora Silverblue, Bazzite, SteamOS | Needs extra work | Add the udev rule through your system configuration |
-| Distros without systemd (Void, Alpine, Artix, Gentoo with OpenRC) | Runs, without service management | Start `tuxthing serve` from your init system; `tuxthing setup` can't manage the service |
 
 ## Install
 
+TuxThing 1.0 is in pre-release. Packages are built from this repository; the AUR and COPR packages follow once they are published (`packaging/rust/README.md`).
+
 ### Arch
 
-Download `tuxthing-<version>-1-any.pkg.tar.zst` from the [latest release](https://github.com/HenryVX7/TuxThing/releases/latest) and install it:
+Download `tuxthing-<version>-x86_64.pkg.tar.zst` and, for the tray app, `tuxthing-desktop-<version>-x86_64.pkg.tar.zst` from the [releases](https://github.com/HenryVX7/TuxThing/releases), or build them with `makepkg` from `packaging/rust/arch` and `packaging/rust/arch-desktop` as described in `packaging/rust/README.md`. Install both in one go:
 
 ```sh
-sudo pacman -U ./tuxthing-*-any.pkg.tar.zst
-```
-
-To build the package yourself instead:
-
-```sh
-git clone https://github.com/HenryVX7/TuxThing.git
-cd TuxThing
-make package
-sudo pacman -U /tmp/tuxthing-pkg-build/tuxthing-*.pkg.tar.zst
+sudo pacman -U ./tuxthing-*.pkg.tar.zst
 ```
 
 ### Fedora
 
-Install from the [COPR repository](https://copr.fedorainfracloud.org/coprs/henryvx/TuxThing/). dnf then updates TuxThing with the rest of your system:
+Once the COPR packages are built, dnf installs and updates TuxThing with the rest of your system:
 
 ```sh
 sudo dnf copr enable henryvx/TuxThing
-sudo dnf install tuxthing
+sudo dnf install tuxthing tuxthing-desktop
 ```
 
-You can also download the RPM for your Fedora release from the [latest release](https://github.com/HenryVX7/TuxThing/releases/latest) and install it with `sudo dnf install ./tuxthing-*.fc45.noarch.rpm`. The spec file is in `packaging/fedora/`.
+`packaging/rust/fedora/` has the specs for a local `rpmbuild`.
 
-### Then run setup
+### Upgrading from tuxthing-rs or TuxThing 0.x
 
-Plug in the Car Thing, then run setup as your normal user:
+The `tuxthing` package replaces the `tuxthing-rs` packages and the Python TuxThing 0.x. Your settings and Discord login stay, and so do Car Things set up by `tuxthing-rs`; a Car Thing set up by TuxThing 0.x needs `tuxthing setup` once. The service unit is now `tuxthing.service`; see [Upgrading](packaging/rust/README.md#upgrading-from-tuxthing-rs-or-python) for the one-time steps, or run `tuxthing doctor`, which lists anything left over.
+
+### Then set up
+
+As your normal user, start the service:
+
+```sh
+systemctl --user enable --now tuxthing
+```
+
+The Car Thing's buttons, knob and macros control playback, volume and the mic on the PC. Any program on the PC can send those controls and run your macros too. To make it read-only, run `systemctl --user edit tuxthing` and add:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/tuxthing --read-only
+```
+
+An override from an older version that passes `--allow-control` still works; the flag no longer does anything.
+
+Plug in the Car Thing, then run setup:
 
 ```sh
 tuxthing setup
 ```
 
-### Other distributions (from source)
+Setup waits for the Car Thing, installs the loader page and sleep daemon on it, turns off the unused stock apps, enrolls it with this PC and checks that the screen connects. With more than one Car Thing or Android device plugged in, add `--serial SERIAL` (from `adb devices`). TuxThing only talks to Car Things you enrolled this way. Run `tuxthing doctor` when something looks wrong; it explains each problem and how to fix it.
 
-Install the dependencies. Package names can differ between releases.
+Open **TuxThing** from your app menu for the tray app. Its menu has **Start at sign-in**.
 
-```sh
-sudo dnf install python3-aiohttp python3-dbus-next android-tools pulseaudio-utils      # Fedora
-sudo apt install python3-aiohttp python3-dbus-next adb pulseaudio-utils               # Debian, Ubuntu, Mint
-sudo zypper install python3-aiohttp python3-dbus-next android-tools pulseaudio-utils  # openSUSE
-```
+## Windows (experimental)
 
-Clone into `~/Applications/tuxthing`, since the user service from a checkout expects that path. Then install the udev rule and run setup from the checkout:
+The Windows build is a per-user installer with the tray app and the service, in `%LOCALAPPDATA%\Programs\TuxThing`. It isn't released yet; `packaging/rust/README.md` explains how to build it with `npm run package`. Now Playing, the volume knob, mic mute and the desktop window were tried on one Windows 10 PC with an earlier build; the installer, its upgrade and uninstall, signing and player icons have not been tested on Windows yet.
 
-```sh
-git clone https://github.com/HenryVX7/TuxThing.git ~/Applications/tuxthing
-cd ~/Applications/tuxthing
-python3 -m venv --system-site-packages .venv && .venv/bin/pip install --no-deps -e .
-sudo install -m644 packaging/arch/60-tuxthing.rules /etc/udev/rules.d/60-tuxthing.rules
-sudo udevadm control --reload-rules
-.venv/bin/tuxthing setup
-```
+- Now Playing comes from apps that show up in the Windows media overlay, such as Spotify and Firefox. The knob turns the volume of that app, or the system volume if Windows has no audio session for it.
+- The Car Thing's buttons, knob and macros control the PC, and any program on the PC can send those controls and run your macros too. To make it read-only, turn off **Controls** at the top of Settings; TuxThing restarts the service and remembers the choice. This switch hasn't been tested on Windows yet.
+- You need [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools) with the folder on your `PATH`, so `adb` works in a new terminal. Windows 10 lists the Car Thing in `adb devices` with its built-in WinUSB driver. If yours doesn't, install the [Google USB driver](https://developer.android.com/studio/run/win-usb), or use [Zadig](https://zadig.akeo.ie/) to install WinUSB for the device with USB ID `1d6b:1014`.
+- Set the Car Thing up with `tuxthing.exe setup` from the install folder.
 
-### What setup does
-
-Setup enables the user service, waits for the Car Thing, installs the loader page and sleep daemon on it, turns off the unused stock apps, and checks the result. You can run it again at any time. Run `tuxthing doctor` when something looks wrong; it explains each problem and how to fix it.
-
-## Set up with an AI agent
-
-The repo ships an agent skill at [`skills/tuxthing-setup/`](skills/tuxthing-setup/SKILL.md). It walks a coding agent through the prerequisites, install, `tuxthing setup`, verification and troubleshooting, and it asks before any `sudo` command.
-
-To use it with Claude Code, copy the folder into your skills directory:
-
-```sh
-cp -r skills/tuxthing-setup ~/.claude/skills/
-```
-
-Other agents that read `SKILL.md` files work the same way; check your agent's docs for its skills folder. Then paste this prompt:
-
-> Set up TuxThing on this machine using the tuxthing-setup skill. My Car Thing is plugged in over USB. Ask me before running anything with sudo, and finish when `tuxthing doctor` reports no problems.
-
-If your agent has no skill support, point it at `skills/tuxthing-setup/SKILL.md` in the prompt instead.
+TuxThing keeps its settings in `%APPDATA%\tuxthing` and its Car Things in `%LOCALAPPDATA%\tuxthing`.
 
 ## Controls
 
-Swipe left or right to move between **Now Playing**, **Lyrics** and **Stats**. Back returns to Now Playing.
+Swipe left or right to move between **Now Playing** and **Lyrics**. The Lyrics page only shows up for songs with synced lyrics. Back returns to Now Playing.
 
 | Input | Press or turn | Long press (0.6 s) |
 |---|---|---|
@@ -148,22 +120,9 @@ When the screen shows the idle clock or sits dimmed, your first touch or press w
 
 ## Settings
 
-Open **TuxThing Settings** from your app menu, or go to <http://127.0.0.1:8780/settings>. Press `/` to search for a setting. Try `volume step` or `sleep`.
+Open **TuxThing** from your app menu or the tray icon, then **Settings**. It covers controls, lyrics, the knob, seek, idle, the microphone, Discord, the Car Thing and button macros, and saves each change at once. **Details** lists the service's checks with fixes, and **Logs** its recent log.
 
-In **Overview**, you can watch the live screen or pause the mirror. Choose **Open desktop preview** to try the controls with your mouse and keyboard. Use **Back to settings** to return in the same tab.
-
-![Settings page with status and a live mirror of the Car Thing](docs/screenshots/settings.png)
-
-<details>
-<summary>Button macros</summary>
-
-![Macros for buttons 1, 3 and 4](docs/screenshots/settings-macros.png)
-
-</details>
-
-You can change the knob, timers, microphone and screen pages without pressing Save. For button commands, choose **Save macros** or **Discard changes**. **Test** runs the saved command on your PC.
-
-TuxThing stores settings in `~/.config/tuxthing/config.toml` and macros in `~/.config/tuxthing/macros.toml`. You can edit both by hand; the service picks up changes within 2 seconds.
+TuxThing stores settings in `~/.config/tuxthing/config.toml` and macros in `~/.config/tuxthing/macros.toml`. You can edit both by hand; the service picks up changes within 2 seconds. Macros run unless the service is read-only (`--read-only`, or Controls off in Settings on Windows).
 
 ## Discord voice page
 
@@ -174,11 +133,11 @@ The Discord page shows you who is talking in your call. It needs the official Di
 To set it up:
 
 1. Create an application at <https://discord.com/developers/applications>. Any name works.
-2. Copy its Application ID and paste it into Settings → Preferences → Discord voice.
+2. Copy its Application ID and paste it into the desktop app's Settings → Discord.
 3. Optional: on the application's OAuth2 page, turn on **Public Client**. TuxThing can then renew its access without asking you again.
-4. Turn on **Discord voice page**, choose **Connect** and approve TuxThing in the Discord app.
+4. Turn on **Voice page**, choose **Connect** and approve TuxThing in the Discord app.
 
-You don't need a bot or a client secret. TuxThing reads your call from the Discord app on your PC and keeps its access token in your desktop keyring. It doesn't log or save names or call details.
+You don't need a bot or a client secret. TuxThing reads your call from the Discord app on your PC and keeps its access token in your desktop keyring (Windows Credential Manager on Windows). It doesn't log or save names or call details.
 
 During a call, you can swipe to the Discord page as the last page. It disappears when you hang up and won't open by itself. Anyone talking gets a white ring and three wave dots. With more than six people in the call, tap the arrows to page through groups of six.
 
@@ -192,7 +151,7 @@ The buttons at the top of the page:
 
 If the song changes while you're on the Discord page, a pill with the title and artist drops in from the top for 4 seconds.
 
-Turn on **Demo call** to try the page without Discord. You get a call with fictional people who take turns talking, and TuxThing doesn't contact Discord while it's on. The buttons work in the demo, and the call comes back 5 seconds after you leave it.
+Set `demo = true` under `[discord]` in `config.toml` to try the page without Discord. You get a call with fictional people who take turns talking, and TuxThing doesn't contact Discord while it's on. The buttons work in the demo, and the call comes back 5 seconds after you leave it.
 
 ## Idle, dim and sleep
 
@@ -202,40 +161,42 @@ Turn on **Demo call** to try the page without Discord. You get a call with ficti
 
 ## Privacy
 
-TuxThing talks to one outside service unless you turn on the Discord voice page. While you have the Lyrics page open, the PC sends the current track's title, artist, album and length to lrclib.net and keeps the results in memory. Turn lyrics off in Settings to stop that. The PC also downloads album art from the URL your player reports, such as Spotify's image CDN, and passes it to the Car Thing.
+Lyrics are off until you turn them on; the desktop app asks once. With lyrics on, the PC sends every track's title, artist, album and length to lrclib.net while the Car Thing is connected, to know whether to show the Lyrics page. That includes videos playing in your browser. It keeps the results in memory. The PC also downloads album art from the URL your player reports, such as Spotify's image CDN, and passes it to the Car Thing.
 
 With the Discord voice page on, the PC reads your call from the Discord app over a local socket. It contacts discord.com only to get or renew its access token, and downloads avatars of the people in your call from Discord's CDN. Names and call details stay in memory.
 
-The settings page and its API listen on 127.0.0.1 only, and the API rejects requests from other websites.
+The Car Thing's web page listens on 127.0.0.1 only and rejects requests from other websites. Settings go through a socket only your user can open.
 
 ## Uninstall
 
 ```sh
-tuxthing uninstall-device   # turns the Car Thing's stock apps back on, removes the sleep daemon
+tuxthing uninstall-device   # turns the Car Thing's stock apps back on, removes the sleep daemon, forgets it
 systemctl --user disable --now tuxthing
-sudo pacman -R tuxthing      # Arch
-sudo dnf remove tuxthing     # Fedora
+sudo pacman -R tuxthing-desktop tuxthing      # Arch
+sudo dnf remove tuxthing-desktop tuxthing     # Fedora
 ```
 
 The Car Thing keeps the TuxThing loader page until you reflash it or reinstall DeskThing.
 
 ## Troubleshooting
 
-Run `tuxthing doctor` first. [`skills/tuxthing-setup/troubleshooting.md`](skills/tuxthing-setup/troubleshooting.md) lists symptoms and fixes for the common problems: missing permissions, a Car Thing stuck on "Waiting for PC", a screen that never sleeps, lyrics that don't show, and Discord connection problems.
+Run `tuxthing doctor` first. It checks the service, the audio tools, adb, the udev rule, the settings and the Car Thing itself, and prints a fix for each problem. The desktop app shows the same checks under **Details**.
 
 ## Develop
 
+You need stable Rust and Node 24. For the desktop app also the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) (WebKitGTK 4.1 on Linux).
+
 ```sh
-python3 -m venv .venv && .venv/bin/pip install -e . pytest pytest-asyncio
-make test     # pytest + node --test web/test/
-make dev      # run from the checkout on port 8781, without touching the Car Thing
+make test     # Rust format, clippy and tests, the Node service and web tests, the desktop checks
+make dev      # the service in demo mode on port 8781, without touching the Car Thing or your players
 ```
 
 - Open <http://127.0.0.1:8781/> for the desktop preview. Arrow keys or the mouse wheel act as the knob, Enter presses it, 1 to 4, M and Esc map to the buttons, and PageUp/PageDown change pages. Mouse drags act as touch.
-- The Car Thing runs Chromium 69. Keep the files in `web/` (outside `web/settings/`) to ES2018: no `?.`, `??`, class fields or `globalThis`. In CSS, skip flexbox `gap`, `inset`, `aspect-ratio` and `backdrop-filter`, and animate only `transform` and `opacity`.
+- `cd desktop && npm ci && npm run dev` runs the desktop app against the running service.
+- The Car Thing runs Chromium 69. Keep the files in `web/` to ES2018: no `?.`, `??`, class fields or `globalThis`. In CSS, skip flexbox `gap`, `inset`, `aspect-ratio` and `backdrop-filter`, and animate only `transform` and `opacity`. `make test` runs `scripts/check-es2018.js`, which flags newer syntax in that code.
 - To reload the Car Thing's page after you edit `web/`, run `adb forward tcp:9222 tcp:2222` and send `Page.reload` over the Chrome DevTools Protocol at `http://127.0.0.1:9222/json`. The same connection takes screenshots of the real screen.
-- [SPEC.md](SPEC.md) documents the design and the WebSocket and settings APIs.
-- `packaging/aur/README.md` and `packaging/fedora/README.md` explain how to build and publish the AUR and Fedora packages.
+- `docs/plans/rust-pilot.md` documents the service, the desktop app and the hardware checklist, `docs/known-gaps.md` what is still open, and [SPEC.md](SPEC.md) the WebSocket protocol and the Car Thing's behaviour.
+- `packaging/rust/README.md` explains the packages, the Windows installer and releases.
 
 ### Hardware notes
 
@@ -249,12 +210,12 @@ make dev      # run from the checkout on port 8781, without touching the Car Thi
 ## Layout
 
 ```
-tuxthing/        PC service: MPRIS, volume, mic, macros, lyrics, stats, settings API, adb device manager, setup
-web/             Car Thing UI (Chromium 69) and settings page, with node tests
+rust/            the service: MPRIS and SMTC, volume, mic, macros, lyrics, Discord, adb device manager, setup, doctor
+desktop/         Tauri 2 tray and settings app, and the Windows installer
+web/             Car Thing UI (Chromium 69), compiled into the service, with node tests
 device/          loader page and sleep daemon that setup installs on the Car Thing
-packaging/       Arch PKGBUILD, AUR PKGBUILD, Fedora spec, systemd unit, udev rule, desktop entry
-skills/          agent skill for guided setup
-tests/           pytest suite
+packaging/rust/  Arch, AUR and Fedora packages, systemd units, udev rules, desktop entry
+docs/            design notes, known gaps, screenshots
 ```
 
 ## License

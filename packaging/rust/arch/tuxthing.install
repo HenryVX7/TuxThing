@@ -1,0 +1,40 @@
+_moving_over() {
+  cat <<'MSG'
+==> Moving over from tuxthing-rs or the Python tuxthing 0.x? As your normal user:
+      systemctl --user disable --now tuxthing-rs.service
+    (if the unit file is gone already, run instead:
+      rm -f ~/.config/systemd/user/default.target.wants/tuxthing-rs.service)
+    Move a `systemctl --user edit tuxthing-rs` override with
+      mv ~/.config/systemd/user/tuxthing-rs.service.d ~/.config/systemd/user/tuxthing.service.d
+    and change /usr/bin/tuxthing-rs to /usr/bin/tuxthing in it, then
+      systemctl --user daemon-reload
+      systemctl --user enable --now tuxthing.service
+    `tuxthing doctor` lists anything left over.
+MSG
+}
+
+post_install() {
+  cat <<'MSG'
+==> TuxThing is installed. As your normal user (not root), start it with:
+      systemctl --user enable --now tuxthing
+    The Car Thing's buttons, knob and macros control this PC, and so can any
+    local program. Enroll a Car Thing with `tuxthing setup`. To make it
+    read-only, run `systemctl --user edit tuxthing` and add:
+      [Service]
+      ExecStart=
+      ExecStart=/usr/bin/tuxthing --read-only
+==> The udev rule gives the logged-in user access to the Car Thing: replug it.
+    Firmware modes and access without a login: /usr/share/tuxthing/udev/.
+MSG
+  _moving_over
+}
+
+post_upgrade() {
+  if (( $(vercmp "$2" 1.0.0alpha.2) < 0 )); then
+    _moving_over
+    return
+  fi
+  cat <<'MSG'
+==> A running tuxthing.service restarts itself within about 10 s to load this version.
+MSG
+}

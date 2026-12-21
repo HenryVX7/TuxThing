@@ -1,6 +1,11 @@
-.venv/
-__pycache__/
-*.pyc
-.pytest_cache/
 node_modules/
 .release-denylist
+/rust/target/
+*.pfx
+*.p12
+/.cache/
+/ci-out/
+/dist/
+/packages/
+/release.env
+/response.json

@@ -1,0 +1,52 @@
+# Maintainer: Henry <github at henrythephan dot com>
+
+pkgname=tuxthing
+_tag=1.0.0-alpha.2
+pkgver=${_tag//-/}
+pkgrel=1
+pkgdesc="Now-playing screen for a Spotify Car Thing driven by a Linux PC"
+arch=('x86_64' 'aarch64')
+url="https://github.com/HenryVX7/TuxThing"
+license=('MIT')
+depends=('libgcc' 'glibc' 'android-tools' 'pipewire-pulse' 'wireplumber')
+optdepends=('libsecret: keep the Discord login in the keyring (secret-tool)')
+makedepends=('cargo')
+provides=("tuxthing-rs=$pkgver")
+conflicts=('tuxthing-rs')
+replaces=('tuxthing-rs')
+options=('!lto' '!debug')
+install=tuxthing.install
+source=("tuxthing-$_tag.tar.gz::$url/archive/refs/tags/v$_tag.tar.gz")
+sha256sums=('SKIP')
+
+_srcdir="TuxThing-$_tag"
+
+prepare() {
+  cd "$_srcdir/rust"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_srcdir/rust"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$_srcdir/rust"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$_srcdir"
+  install -Dm755 rust/target/release/tuxthing "$pkgdir/usr/bin/tuxthing"
+  install -Dm644 packaging/rust/tuxthing.service "$pkgdir/usr/lib/systemd/user/tuxthing.service"
+  install -Dm644 packaging/rust/udev/60-tuxthing.rules "$pkgdir/usr/lib/udev/rules.d/60-tuxthing.rules"
+  install -Dm644 -t "$pkgdir/usr/share/tuxthing/udev" packaging/rust/udev/optional/*.rules
+  install -Dm644 packaging/rust/README.md "$pkgdir/usr/share/doc/tuxthing/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/tuxthing/LICENSE"
+}

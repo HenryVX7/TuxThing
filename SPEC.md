@@ -3,6 +3,12 @@
 A now-playing screen for a Spotify Car Thing (superbird) running DeskThing-flashed firmware,
 driven by a small Python service on the Linux PC it's plugged into. Replaces DeskThing.
 
+This spec was written for the Python service, which was removed in 1.0.0-alpha.2 (owner decision,
+2026-12-20). The WebSocket protocol, the hardware facts, the Car Thing behaviour and the config keys
+still hold: the Rust service in `rust/` serves the same `web/` UI and installs the same `device/`
+files. Module names, the settings page, the setup flow and the packaging below describe the removed
+Python code; `docs/plans/rust-pilot.md` describes the Rust service.
+
 ## Architecture
 
 ```
@@ -25,6 +31,24 @@ driven by a small Python service on the Linux PC it's plugged into. Replaces Des
 - Server binds **127.0.0.1:8780** only.
 - Desktop preview: open `http://127.0.0.1:8780/` in a normal browser (no `?device=1`); keyboard simulates the hardware.
 
+### Platform layer
+
+The hub never talks to the OS directly. It depends on four ports, and `__main__.serve` gets the implementations from `tuxthing/platform.py`.
+
+- `tuxthing/ports.py`: `typing.Protocol` classes.
+  - `MediaSource`: `players` (id → `PlayerState`), `on_change`, `run()`, `stop()`, `refresh_all()`, `play_pause` / `next` / `previous` / `seek_to(id, position_ms)`, `owner_pid(id)`, `art(url) -> (bytes, content type) | None`.
+  - `AudioBackend`: `player_streams(PlayerRef) -> StreamMatch | None`, `read_system()`, `step_system(delta)` (clamped 0..100), `set_system_mute(muted | None)` (None toggles), `set_streams_volume`, `set_streams_mute`. `Volume` keeps the queue, coalescing, target choice and state on top of it.
+  - `MicBackend`: list inputs, the default input, read mute, toggle mute. `Mic` sits on top of it.
+  - `AudioWatcher`: `async (on_event) -> None`, emitting `sink`, `sink-input`, `source`, `server` and `resync`. `resync` means the watcher (re)started and anything may have changed while it wasn't watching.
+- `tuxthing/player.py`: `PlayerState` and `now_ms`, free of `dbus_next` so Windows code can import them (`mpris.py` re-exports both).
+- `tuxthing/platform.py`: `media_source()`, `audio_backend()`, `mic_backend()`, `audio_watcher()` and `is_windows()`, chosen by `sys.platform` with lazy imports. Every other platform falls back to the Linux pieces, and the Linux build never imports `tuxthing.windows`.
+- Linux backends: `MprisWatcher` (`mpris.py`, dbus-next), `PulseAudioBackend` and `watch_pactl` (`volume.py`, `wpctl` / `pactl`), `PulseMic` (`mic.py`).
+- Windows backends (experimental, round 1): `SmtcSource` (`windows/media.py`, the media session API through pywinrt; player ids `smtc:<AppUserModelId>`, art handed over as bytes under the `tuxthing-art:` scheme that `ArtCache` serves through `art()`), `CoreAudioBackend`, `CoreAudioMic` and `watch_core_audio` (`windows/audio.py`, Core Audio through pycaw and comtypes on one COM thread; the watcher polls every second). Their pure logic lives in `windows/smtc_model.py` and `windows/audio_model.py` and is tested on Linux.
+- Paths: config in `$XDG_CONFIG_HOME/tuxthing` on Linux and `%APPDATA%\tuxthing` on Windows, state (the set-up devices record) in `$XDG_STATE_HOME/tuxthing` and `%LOCALAPPDATA%\tuxthing`; `$TUXTHING_CONFIG_DIR` wins on both. Config and state files are read and written as UTF-8, and files pushed to the Car Thing keep LF line endings: the sleep daemon script and conf go through a temp file written with LF, and `.gitattributes` keeps the text files in `device/` LF in a Windows checkout.
+- On Windows, `install_loader`, `install_sleepd` and `uninstall_device` accept and close connections on the service port while they run, unless the service already listens: a refused local connection blocks the adb server for 2 s, and the Car Thing retries all the time. `tuxthingw` is `tuxthing` without a console; it logs to `tuxthing.log` in the state directory, and adb runs without opening windows.
+- Discord on Windows: the same RPC protocol over the named pipes `\\.\pipe\discord-ipc-{0..9}` (`windows/discord_pipe.py`), and the login in Windows Credential Manager (`windows/credentials.py`), else memory only.
+- What round 1 leaves out on Windows fails quietly: a macro press shows a toast and logs one warning, and the default `macros.toml` (and the header the settings page writes) says macros aren't supported on Windows yet instead of describing `sh -c`; icons resolve to none; `tuxthing setup` (exit 2) and `tuxthing doctor` (exit 0) print how to run `tuxthing install-loader` and `tuxthing serve` instead. adb log lines carry a USB driver hint (Google USB driver, or WinUSB via Zadig for `1d6b:1014`) on Windows.
+
 ## Hardware facts (verified)
 
 - Car Thing browser: **Chromium 69.0.3497.128**, aarch64, 800×480 landscape. JS must be **ES2018 max**: NO `?.`, NO `??`, NO class fields / private fields, NO `globalThis`, NO top-level await, NO ES modules needed (plain `<script>` tags are fine; `type="module"` works in 69 but keep it simple). CSS: no `backdrop-filter`, no `gap` for flexbox (grid `gap` is OK), no `aspect-ratio`, no `inset`. `filter: blur()` is fine.
@@ -37,6 +61,13 @@ driven by a small Python service on the Linux PC it's plugged into. Replaces Des
 - Backlight: `/sys/class/backlight/aml-bl/brightness` (current 108, max 255). Writable as root via `adb shell`.
 - Root FS is read-only; `mount -o remount,rw /` before writing. Chromium is a supervisord program: `supervisorctl restart chromium`. It launches `--app=file:///usr/share/qt-superbird-app/webapp/index.html` with `--remote-debugging-port=2222` (use `adb forward tcp:9222 tcp:2222` + CDP for screenshots).
 - `adb` is the system one (`/usr/bin/adb`). Device serial currently `SB0000000001`. Do NOT run DeskThing (it ships a different adb and they fight).
+- Stock supervisord programs that setup turns off: `superbird` (the dead stock Spotify UI, about 60 % of a core), `swupdate` (the OTA updater), `bluetoothd` (unused). `backlight`, `chromium`, `earlyoom` and the sleep daemon are never touched (`PROTECTED_PROGRAMS`).
+- Backlight: `supervisorctl start` of a program that is already running exits non-zero ("already started"), so `DIM_CMD` and `ON_CMD` (one `adb shell` call each) discard supervisorctl's status and take their exit status from the sysfs write. Stopping a stopped stock daemon or starting a running one fails the same way, so those calls are best effort.
+- adb server restarts: every reverse rule dies with the adb server, and transport ids restart from 1, so a new id can equal one recorded before the restart. When the server restarts (or `adb track-devices` dies with it), `DeviceManager` forgets every applied rule instead of comparing transport ids.
+- `adb track-devices` only sends a frame when something changes. While a device sits in "no permissions", the tracker re-evaluates the last frame every `NOPERM_RECHECK` (2 s), and after `NOPERM_POLLS` (2) observations in a row it runs `adb kill-server` (at most once per `KILL_SERVER_MIN_INTERVAL`).
+- Screenshot forward: the first `adb forward` uses `tcp:0` so adb picks a free local port and prints it. After a reconnect drops the forward, TuxThing rebinds that same local port, so a repair doesn't leak a new forward each time. DevTools' `webSocketDebuggerUrl` names whatever host and port Chromium thinks it has, so TuxThing points it at the forward.
+- Sleep daemon activation: `supervisorctl reread` + `update` picks up a new or changed conf and drops the legacy `ctp-sleepd` program; the `restart` after it applies a changed script when the conf itself didn't change.
+- `sync; reboot` exits non-zero as a rule, because adbd is killed mid-command.
 
 ## Behaviour (user-approved)
 
@@ -65,16 +96,27 @@ driven by a small Python service on the Linux PC it's plugged into. Replaces Des
 
 ### Client → server
 ```jsonc
-{"type": "hello", "device": true}                 // first message; device=true only when loaded with ?device=1
+{"type": "hello", "device": true, "key": "<64 hex>"} // first message; device=true only when loaded with ?device=1; key from the loader's #k= fragment
+{"type": "subscribe", "topics": ["lyrics"]}       // replaces this connection's topics (v2, Subscriptions)
 {"type": "volume_step", "id": 17, "steps": -1}    // id: client-monotonic int; steps: ±n detents
-{"type": "mute_toggle"}
+{"type": "mute_toggle"}                           // output mute (the knob's target: player or system)
+{"type": "mic_toggle"}                            // PC microphone mute (v2, Mic mute)
 {"type": "play_pause"}
 {"type": "next"}
 {"type": "previous"}
 {"type": "seek_to", "position_ms": 63000}         // absolute, current player
 {"type": "cycle_player"}
+{"type": "macro", "slot": 1}                      // run macro 1, 3 or 4 (v2, Macros)
 {"type": "backlight", "on": false}                // only honoured from device clients
+{"type": "discord_user", "id": "…", "volume": 80} // v7.1; discord_self, discord_leave, discord_channels, discord_move in v7.2
 ```
+Rust service (`rust/src/web.rs`):
+- Messages are JSON text frames of at most 4096 bytes; a larger one closes the connection. Anything that doesn't parse, has an unknown `type` or lacks a required field (`on`, `position_ms`, `id` and `steps`) is ignored without a reply. `device`, `key`, `topics` and `slot` are optional.
+- `hello` may come again; each one is answered with a `state`. A connection counts as the device only when it came through the device port (Host `127.0.0.1:8780`) and the first such `hello` with `device: true` carries the key of an enrolled serial, or needs no key while a legacy enrollment or an unenrolled `--device` serial allows it (rust-pilot.md, Device key). `backlight` from any other connection is dropped.
+- `volume_step`: `steps` is clamped to ±50 and multiplied by `knob.volume_step`. Stepping up unmutes.
+- `mic_toggle` flips the mute of the configured microphone (`[mic] match`, else the default input) and the next `state` carries the new `mic`. With no microphone found, nothing is toggled and `state.mic.present` stays false; the Rust service sends no "Mic not connected" toast.
+- `seek_to` is clamped to the track length and refused when the current player can't seek.
+- With control off (`--read-only`) every message except `hello`, `subscribe`, `backlight` and `macro` gets the toast `Controls are read-only`; `macro` gets the refusal from v2, Macros. A control that can't be queued (no current player, seek not allowed, the worker's queue full) gets the toast `Control unavailable`.
 
 ### Server → client
 ```jsonc
@@ -101,7 +143,8 @@ driven by a small Python service on the Linux PC it's plugged into. Replaces Des
 ```
 - Server sends `state` on: connect (after hello), any MPRIS change (metadata, status, Seeked, player added/removed), any volume change (from `pactl subscribe` sink/server events or our own steps), pin change. Debounce bursts ~50 ms. Also a periodic `state` every 5 s (refreshes position).
 - **Volume correctness**: server processes `volume_step` messages strictly in order (single asyncio queue), runs `wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ N%+|-` (and `wpctl set-mute @DEFAULT_AUDIO_SINK@ 0` when stepping up while muted), re-reads the level, then sends `state` with the updated `volumeAck` for that connection. Client display = `state.volume.level + sum(steps of pending ids > volumeAck) * volumeStep`, clamped 0..100. Pending entries with id ≤ volumeAck are dropped. This makes the knob drift-free.
-- Seeking: MPRIS `SetPosition(trackid, pos_us)` (trackid from `mpris:trackid`); fall back to `Seek(offset_us)` if no trackid.
+- Seeking: MPRIS `SetPosition(trackid, pos_us)` (trackid from `mpris:trackid`); fall back to `Seek(offset_us)` if no trackid. The new position is applied optimistically; a `Seeked` signal, if the player sends one, corrects it.
+- MPRIS position: `Position` never emits `PropertiesChanged`, so the watcher re-reads it whenever `PlaybackStatus`, `Metadata` or `Rate` changes. Before applying a status or rate change it extrapolates the old position up to now, so the new base stays right. MPRIS has no `CanPlayPause`: `canPlayPause` is true when the player can play or pause.
 - `/art?u=` only serves URLs equal to an artUrl currently/previously (LRU ~50) reported by a player (no open proxy / arbitrary file read). Supports `http(s)://` (fetch, cache in memory, LRU) and `file://`.
 - `/icon/<id>`: resolve MPRIS `DesktopEntry` → `<entry>.desktop` in XDG data dirs (incl. flatpak exports) → `Icon=` → absolute path, or icon-theme lookup (hicolor + current theme, prefer largest png ≤ 512 or scalable svg; also `/usr/share/pixmaps`). 404 if none.
 
@@ -129,7 +172,7 @@ CLI (A's `__main__`): `python -m tuxthing` (serve) · `python -m tuxthing instal
 ## v2 features (user-approved, supersedes conflicting v1 rules above)
 
 ### Navigation & input changes
-- Pages: **nowplaying → lyrics → stats**, horizontal swipe changes page (swipe left = next, right = previous), **wraps**. Page dots at bottom. Back (Escape) always → nowplaying. There is **no clock page**; the full-screen clock only appears automatically (30 s paused/stopped/no player) **and only from nowplaying**; lyrics/stats stay put. Any input dismisses auto-clock (wake-only rule unchanged). Dim after 10 min idle applies on every page.
+- Pages: **nowplaying → lyrics**, horizontal swipe changes page (swipe left = next, right = previous), **wraps**. Page dots at bottom. Back (Escape) always → nowplaying. There is **no clock page**; the full-screen clock only appears automatically (30 s paused/stopped/no player) **and only from nowplaying**; lyrics stays put. Any input dismisses auto-clock (wake-only rule unchanged). Dim after 10 min idle applies on every page.
 - **M (KeyM) = toggle the PC microphone mute** (no longer toggles the clock). Short press only.
 - Long-press **1, 3, 4** = run macro slot 1/3/4. (Short presses unchanged: 1 prev, 3 next, 4 cycle player.)
 - Touch (device has a touchscreen; Chromium 69 gets touch events; desktop preview uses mouse — support both):
@@ -155,18 +198,14 @@ CLI (A's `__main__`): `python -m tuxthing` (serve) · `python -m tuxthing instal
 - Client → `{"type":"macro","slot":1}`. Server runs `sh -c <command>` detached (own process group, stdin/stdout/stderr to DEVNULL, cwd $HOME), replies to that conn `{"type":"macro_result","slot":1,"label":"Open Discord","phase":"started"}`; if it exits non-zero within 10 s → `{"type":"macro_result",...,"phase":"failed","code":N}`. Unconfigured slot → `{"type":"toast","text":"Macro 1 not set"}`. UI toasts "▶ label" / "✗ label failed".
 
 ### Subscriptions (on-demand data)
-- Client → `{"type":"subscribe","topics":["lyrics"]}` (replaces that connection's topic set; send on every page change; `[]` on nowplaying). Topics: `"lyrics"`, `"stats"`.
+- Client → `{"type":"subscribe","topics":["lyrics"]}` (replaces that connection's topic set; sent after every hello, `[]` when the lyrics page is turned off). Topic: `"lyrics"`. Subscribing again retries a failed lookup; the client does that when the page is opened after an error.
 
 ### Lyrics (only fetched while some connection subscribes to "lyrics")
 - Source: `GET https://lrclib.net/api/get?track_name=&artist_name=&album_name=&duration=<s>` (User-Agent `tuxthing`), fallback `GET https://lrclib.net/api/search?track_name=&artist_name=` picking the best match with `syncedLyrics`. **Synced only** (`syncedLyrics` LRC → parse `[mm:ss.xx]` tags, multiple tags per line allowed, skip empty/metadata lines). In-memory LRU cache (~100 tracks, including "none" results). No disk cache. Timeouts 8 s.
 - Server → subscribed conns, on subscribe and on current-track change while subscribed:
   `{"type":"lyrics","trackKey":"<player id>|<title>|<artist>","status":"loading"|"ok"|"none"|"error","lines":[{"t":12340,"text":"..."}]}` (`lines` only when ok; `t` = ms). Client picks the current line from the extrapolated position (same as progress bar).
+- The lyrics page is only in the carousel while the current track has synced lyrics (or the lookup failed, so it can be retried). While loading it stays if it is on screen and is hidden otherwise. When it goes away under the user, Now Playing is shown, and lyrics come back with the next track that has them unless the user changed page or is seeking.
 - UI: lyrics page — small art + title/artist header; current line large & centered, ±2 surrounding lines dimmed, smooth-ish scroll (CSS transform transition). Status texts: "Loading lyrics…", "No synced lyrics", "Couldn't load lyrics".
-
-### Stats (only collected while some connection subscribes to "stats")
-- Every 1 s to subscribed conns: `{"type":"stats","t":<serverTime>,"cpu":{"load":37.5,"temp":54.1},"gpu":{"load":12,"temp":48,"vramUsedMb":1534,"vramTotalMb":8192}|null,"ram":{"usedMb":5120,"totalMb":128000}}`.
-- CPU load from /proc/stat deltas; CPU temp from hwmon `k10temp` `temp1_input` (Tctl) (null if missing); RAM from /proc/meminfo (MemTotal − MemAvailable); GPU from a long-running `nvidia-smi --query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total --format=csv,noheader,nounits -lms 1000` started on first subscriber and killed when none remain (null if nvidia-smi missing/fails).
-- UI: stats page — 4 cards (CPU, CPU temp, GPU, RAM; GPU card also shows temp + VRAM), each with a big number and a 60-sample sparkline (history kept client-side, starts empty when the page opens).
 
 ---
 
@@ -181,12 +220,15 @@ CLI (A's `__main__`): `python -m tuxthing` (serve) · `python -m tuxthing instal
   2. Else name: case-insensitive match between the stream's `application.name` /
      `application.process.binary` and the player's Identity or bus-name suffix (Spotify: stream has
      no pid, `application.name` = "Spotify" = Identity; Firefox Identity is "Mozilla firefox",
-     stream name "Firefox" → match if either contains the other, or bus suffix `firefox` matches).
+     stream name "Firefox" → match if either contains the other as a whole word, at least 3
+     characters long ("firefox" in "mozilla firefox", not "vlc" in "vlcsomething"), or bus suffix
+     `firefox` matches).
   - A player can have several streams (e.g. Firefox tabs): set ALL matched streams; report the level of
     the first uncorked one (else the first).
 - Applying: compute the absolute target (current level ± steps × volumeStep, clamped 0..100) and
-  `pactl set-sink-input-volume <index> N%`; mute via `pactl set-sink-input-mute <index> toggle|0`;
-  turning up while muted unmutes (same rule as system). Resolve stream indices fresh for every
+  `pactl set-sink-input-volume <index> N%` (pactl's relative steps don't stop at 100%); mute via
+  `pactl set-sink-input-mute <index> 1|0`, an explicit value rather than `toggle`, so several streams
+  of one player stay in sync; turning up while muted unmutes (same rule as system). Resolve stream indices fresh for every
   operation (they change when streams are recreated). System fallback keeps using wpctl as today.
 - Refresh on `pactl subscribe` **sink-input** events too (new/change/remove), plus current-player changes.
 - `state.volume` becomes:
@@ -220,13 +262,13 @@ wake_for_s = 30
 match = ""               # "" = system default input; else substring of the source description/nick
 [features]
 lyrics = true            # false = lyrics page hidden, never contacts lrclib
-stats = true             # false = stats page hidden
 ```
 - Live apply: changes take effect without restart. Device clients get the new client config by a fresh
   `hello` (server re-sends hello to all conns). Changing `[device]` values re-pushes the sleep daemon
   (agent B's `device.install_sleepd(port, sleep_after_s, wake_for_s)`).
-- `hello.config` gains `pages` (e.g. `["nowplaying","lyrics","stats"]` minus disabled features).
+- `hello.config` gains `pages` (e.g. `["nowplaying","lyrics"]` minus disabled features).
 - First start: if config.toml doesn't exist, write it with defaults (`[mic] match = ""`, the system default input).
+- Strings are written with `json.dumps`: JSON string escapes are valid TOML basic-string escapes.
 - Data files: `config.data_dir()` → directory containing `web/` and `device/`. Order: `$TUXTHING_DATA_DIR`,
   then the repo checkout (if `<pkg>/../web/index.html` exists, i.e. dev), then `/usr/share/tuxthing`.
 
@@ -236,7 +278,15 @@ stats = true             # false = stats page hidden
 - Every `/api/*` request MUST: have `Host` = `127.0.0.1:<port>` or `localhost:<port>` (anti DNS-rebinding);
   carry header `X-TuxThing-Token: <token>` (mirror WebSocket: `Sec-WebSocket-Protocol: tuxthing, <token>`
   instead, negotiating only `tuxthing`; constant-time compare); if an `Origin` header is present it must be
-  `http://127.0.0.1:<port>` or `http://localhost:<port>`. No CORS headers ever. Otherwise 403.
+  `http://127.0.0.1:<port>` or `http://localhost:<port>`. No CORS headers ever: the middleware also strips
+  any `Access-Control-*` header a handler sets on `/api` and `/settings` responses. Otherwise 403.
+- Browser WebSockets cannot set custom headers, which is why the mirror carries the token in
+  `Sec-WebSocket-Protocol`. Never put credentials in URLs (query strings end up in logs and history), and
+  never echo the token back as the selected protocol: the server selects `tuxthing` only.
+- `GET /settings` embeds the token in the page, so it gets the same `Host` and `Origin` checks as `/api`: the
+  token must never be handed to a DNS-rebinding hostname or to a framing origin.
+- `hub.discord_lock` serialises Discord authorize and forget: a running `authorize()` must not save a token
+  after `forget()` (Settings → Disconnect) has deleted it.
   The Car Thing UI (`/`, `/ws`, `/art`, `/icon`, `/static`) is unchanged and does not use `/api`.
 - Endpoints (JSON):
   - `GET /api/status` → `{version, uptime_s, device: {connected, serial, transport, brightness?}, players:[…],
@@ -264,8 +314,14 @@ stats = true             # false = stats page hidden
   `tuxthing setup [--device-only] [--no-wait]`, `tuxthing doctor`, `tuxthing uninstall-device`,
   `tuxthing install-loader`, `tuxthing --version`. B implements `tuxthing/setup.py` (`run_setup(...)`,
   `run_doctor(...)` returning exit codes) and A just dispatches.
+- Logging: `serve` logs at INFO for the journal. `setup`, `doctor` and `uninstall-device` log at WARNING,
+  because they print their own ✓/✗ lines and library INFO lines would only be noise there.
+- Upgrades: the package writes its version to `<data_dir>/VERSION`. When that file changes under a running
+  service, `serve` exits with status 75 (`EX_TEMPFAIL`, `RESTART_EXIT_CODE`). It must be non-zero, because
+  the unit has `Restart=on-failure` and systemd then starts the new version; a clean exit 0 would leave the
+  service stopped.
 - Packaging (B): `packaging/arch/PKGBUILD` (pkgname tuxthing, arch any, depends python python-aiohttp
-  python-dbus-next android-tools pipewire-pulse wireplumber; optdepends nvidia-utils) built from the local git
+  python-dbus-next android-tools pipewire-pulse wireplumber) built from the local git
   checkout/tag; installs: python package (python -m build/installer), `/usr/bin/tuxthing`,
   `/usr/share/tuxthing/{web,device}`, `/usr/lib/systemd/user/tuxthing.service` (ExecStart=/usr/bin/tuxthing serve),
   `/usr/lib/udev/rules.d/60-tuxthing.rules`, `/usr/share/applications/tuxthing-settings.desktop`
@@ -280,10 +336,12 @@ deafen, hold to leave, move within the current server). Shipped in v0.3.0.
 
 Hard limits: official Discord client over local RPC IPC only. No bot, no client mods, no audio
 processing, no hosted service, no client secret. Never log or persist names, ids, channel names or
-tokens (tokens: desktop keyring via `secret-tool`, else memory only).
+tokens (tokens: desktop keyring via `secret-tool`, Windows Credential Manager on Windows, else memory only).
 
 ### Discord access (verified 2026-12-16 on the user's machine)
-- IPC socket `$XDG_RUNTIME_DIR/discord-ipc-{0..9}` (then `$TMPDIR`, `$TMP`, `$TEMP`, `/tmp`). Frame =
+- IPC socket `$XDG_RUNTIME_DIR/discord-ipc-{0..9}` (then `$TMPDIR`, `$TMP`, `$TEMP`, `/tmp`; Flatpak and
+  Snap builds put it in `$XDG_RUNTIME_DIR/app/com.discordapp.Discord` and `$XDG_RUNTIME_DIR/snap.discord`,
+  tried last). Frame =
   `<uint32 LE opcode><uint32 LE length><json>`; ops 0 HANDSHAKE `{v:1, client_id}`, 1 FRAME, 2 CLOSE,
   3 PING (answer 4 PONG with the same payload). READY can take up to ~20 s while the client is busy.
 - `AUTHORIZE` with `{client_id, scopes: ["rpc", "identify"], code_challenge, code_challenge_method: "S256"}`
@@ -459,7 +517,8 @@ firmware: no loader, no sleep daemon, superbird/swupdate/bluetoothd running.
   Settings → Reinstall loader use, and `tuxthing setup` itself) and when an attach finds the loader and the
   sleep daemon conf present (migrates existing users). `uninstall_device` removes the serial.
 - `DeviceManager.on_attach(serial)` fires once per attach (new appearance or new transport id of a
-  known serial; not on an adb server restart) right after `adb reverse` is applied. The Hub then runs
+  known serial; not on an adb server restart) right after `adb reverse` is applied. The callback is called
+  synchronously while `DeviceManager` holds its lock, so it must not block: it only spawns work. The Hub then runs
   one read-only probe (`probe_install`: `grep` the loader + `test -f` the sleepd conf; no remount;
   5 s timeout) under `device_lock`. Loader missing on a recorded serial → `install_loader(port,
   sleep_after_s, wake_for_s, serial=…)` once; success logs "Car Thing was back on its stock software
@@ -470,3 +529,24 @@ firmware: no loader, no sleep daemon, superbird/swupdate/bluetoothd running.
 - `tuxthing doctor`: loader missing + a stock daemon running → "The Car Thing is running its stock
   Spotify software again (system slot _b)" with the fix (`tuxthing setup --device-only` or
   Settings → System → Reinstall loader). The slot comes from `/proc/cmdline` (`_a` / `_b` only).
+
+## v9: device clock (user-approved)
+
+The Car Thing has no battery-backed clock: every power-up starts at 2015-01-01 00:00 UTC
+(`/dev/rtc0` is the virtual `aml_vrtc`). `/` is read-only; `/var` and `/var/lib` are persistent ext4.
+- On every attach (`on_attach`, before the v8 install probe; independent of `auto_repair`) the Hub
+  runs one time-boxed `adb shell` under `device_lock` (`device.clock_set_cmd`): `date -u -s @EPOCH`,
+  falling back to `date -u -D %s -s EPOCH`, then `hwclock -w -u` best effort, printing `date +%s`.
+  Best effort, one DEBUG log line, never delays the attach or the repair. While the same serial
+  stays attached it resyncs every `Hub.clock_resync_s` (4 h) for drift; the loop is cancelled on
+  `close()` and ends on unplug.
+- `tuxthing-sleepd` saves `date +%s` to `/var/lib/tuxthing/clock` every 5 min (`CLOCK_SAVE_EVERY`),
+  after a clock step and on exit (temp file + `mv`; never saves a clock still before 2016). At start
+  it sets a clock that is behind the saved value to saved + 5 s. Missing/corrupt/out-of-range
+  files are ignored. A clock step (> 120 s or backwards) shifts its timers, so a PC sync never
+  counts as time without the PC. Existing installs get it on the next loader reinstall / repair.
+- UI: `CTP.effectiveTimeOffset(stored, deviceNow)` (copied verbatim into the loader page, tested
+  for parity) ignores a saved offset over a year when the device clock is 2025 or later
+  (it was learned against the 2015 clock); otherwise the saved offset is used as before.
+- `tuxthing doctor` reads `date +%s` on the device: OK within 60 s of the PC, else a warning
+  with the fix (replug; reinstall loader).

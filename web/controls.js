@@ -1,31 +1,3 @@
-/*
- * tuxthing — controls state machine (DOM-free, ES2018, Chromium 69 safe).
- *
- * Owns input interpretation (keys, knob, touch/mouse gestures), page state
- * (nowplaying → lyrics → stats), auto-clock / wake-only / dim timers, seek mode
- * and progress-bar scrubbing, the volume display model, mic/macro/server toasts,
- * lyrics line selection and stats history, and the dynamic Discord voice page
- * (roster slots, speaking linger, roster paging, per-person volume selection, call
- * controls: M = Discord mute, deafen, hold-to-leave, move sheet).
- * Every entry point takes `now` (local ms, i.e. Date.now()) so it is fully
- * testable; server time is derived as now + offset (offset learned from
- * hello/state.serverTime).
- *
- * Usage:
- *   var ctl = CTP.createControls({device: true, timeOffset: 0, now: Date.now()});
- *   ctl.onMessage(msg, now)          // any server message (hello/state/lyrics/stats/toast/macro_result)
- *   ctl.onDisconnect(now);
- *   ctl.keyDown(code, repeat, now) -> bool handled
- *   ctl.keyUp(code, now) -> bool handled
- *   ctl.wheel(deltaX, deltaY, now) / ctl.knob(+1|-1, now)
- *   ctl.pageStep(+1|-1, now) / ctl.setPage(name, now)
- *   ctl.pointerDown(x, y, zone, barRect, now) / pointerMove(x, y, now) / pointerUp(x, y, now)
- *   ctl.tick(now)                    // call every ~100 ms (timers)
- *   ctl.takeCommands() -> [protocol messages to send]
- *   ctl.render(now) -> render model
- *
- * Exposed on window.CTP in the browser and module.exports in node.
- */
 (function (root, factory) {
   'use strict';
   var api = factory();
@@ -53,53 +25,48 @@
 
   var VOLUME_OVERLAY_MS = 1500;
   var TOAST_MS = 2000;
-  var TRACK_TOAST_MS = 4000;    // "now playing" pill on the Discord page
+  var TRACK_TOAST_MS = 4000;
+  var MIC_TOAST_NAME_MAX = 32;
   var SEEK_THROTTLE_MS = 150;
-  var SEEK_HOLD_MS = 1500;      // keep optimistic position after a seek this long
-  var VOLUME_PENDING_TTL_MS = 4000; // safety net if an ack never arrives
+  var SEEK_HOLD_MS = 1500;
+  var VOLUME_PENDING_TTL_MS = 4000;
 
-  var PAGES = ['nowplaying', 'lyrics', 'stats'];
-  // 'discord' is never in hello.config.pages: it is appended while a call is on (or
-  // reconnecting). Discord messages go to every client, so it needs no topic.
-  var PAGE_TOPICS = { nowplaying: [], lyrics: ['lyrics'], stats: ['stats'], discord: [] };
+  var PAGES = ['nowplaying', 'lyrics'];
 
-  var DISCORD_LINGER_MS = 500;  // speaking highlight stays this long after SPEAKING_STOP
-  var ROSTER_SIZE = 6;          // 3×2 tiles per roster page
+  var DISCORD_LINGER_MS = 500;
+  var ROSTER_SIZE = 6;
   var DISCORD_RECONNECTING_TEXT = 'Reconnecting to Discord…';
-  var DISCORD_USER_STEP = 5;        // per-person volume per knob detent (percent)
+  var DISCORD_USER_STEP = 5;
   var DISCORD_USER_MAX = 200;
-  var DISCORD_OPTIMISTIC_MS = 2000; // keep a local volume/mute until the server reports it, at most this long
-  var DISCORD_LEAVE_HOLD_MS = 1000; // hold the Leave button this long
-  var DISCORD_SHEET_ROWS = 5;       // channels per page of the move sheet
-  var DISCORD_SHEET_LOAD_MS = 8000; // give up waiting for the channel list
+  var DISCORD_OPTIMISTIC_MS = 2000;
+  var DISCORD_LEAVE_HOLD_MS = 1000;
+  var DISCORD_SHEET_ROWS = 5;
+  var DISCORD_SHEET_LOAD_MS = 8000;
   var DISCORD_CAPS = ['selfMute', 'deafen', 'leave', 'move'];
 
   var SWIPE_MIN_PX = 60;
   var SWIPE_MAX_MS = 600;
-  var SWIPE_MAX_SLOPE = 0.6;    // |dy| must be ≤ 0.6·|dx| ("mostly horizontal")
+  var SWIPE_MAX_SLOPE = 0.6;
   var TAP_MAX_MOVE_PX = 20;
-  var DRAG_LOCK_PX = 12;        // movement before a gesture locks to an axis
-  var DRAG_COMMIT_FRAC = 0.3;   // slow drags past 30 % of the width also change page
+  var DRAG_LOCK_PX = 12;
+  var DRAG_COMMIT_FRAC = 0.3;
   var STAGE_WIDTH = 800;
-  var LYRICS_LEAD_MS = 250;     // start the glide early so the line is centred when sung
-  var SCROLL_RESUME_MS = 4000;  // manual lyric scroll → resume auto-follow after this idle time
-  var MOMENTUM_FRICTION = 0.95; // velocity kept per 60 Hz frame-equivalent
-  var MOMENTUM_LAMBDA = -Math.log(MOMENTUM_FRICTION) / (1000 / 60); // per ms (time-based decay)
-  var MOMENTUM_MIN_V = 0.02;    // px/ms: below this momentum stops
-  var MOMENTUM_MAX_V = 4;       // px/ms cap on fling velocity
-  var VELOCITY_WINDOW_MS = 100; // release velocity from the last 100 ms of movement
-  var VELOCITY_STALE_MS = 80;   // finger still for this long before release → no fling
-  var RUBBER_BAND = 0.35;       // drag resistance past the first/last line
+  var LYRICS_LEAD_MS = 250;
+  var SCROLL_RESUME_MS = 4000;
+  var MOMENTUM_FRICTION = 0.95;
+  var MOMENTUM_LAMBDA = -Math.log(MOMENTUM_FRICTION) / (1000 / 60);
+  var MOMENTUM_MIN_V = 0.02;
+  var MOMENTUM_MAX_V = 4;
+  var VELOCITY_WINDOW_MS = 100;
+  var VELOCITY_STALE_MS = 80;
+  var RUBBER_BAND = 0.35;
   var SEEK_TAP_BACKOFF_MS = 200;
-  var ARM_TIMEOUT_MS = 3000;    // armed seekbar disarms this long after the last touch ends
-  var STATS_HISTORY = 60;
+  var ARM_TIMEOUT_MS = 3000;
 
-  // Knob direction. Flip KNOB_SIGN to -1 if clockwise turns out to be DOWN on hardware.
   var KNOB_SIGN = 1;
   var UP = 1;
   var DOWN = -1;
 
-  /** DeskThing direction rule. Returns +1 (UP), -1 (DOWN) or 0 (no movement). */
   function wheelDirection(deltaX, deltaY) {
     var dx = Number(deltaX) || 0;
     var dy = Number(deltaY) || 0;
@@ -113,10 +80,6 @@
     return dir * KNOB_SIGN;
   }
 
-  /**
-   * Classify a finished gesture. Returns +1 (swipe left → next page),
-   * -1 (swipe right → previous page) or 0 (not a swipe).
-   */
   function classifySwipe(dx, dy, dtMs) {
     var ax = Math.abs(dx);
     var ay = Math.abs(dy);
@@ -126,10 +89,6 @@
     return dx < 0 ? 1 : -1;
   }
 
-  /**
-   * Decide what a released horizontal page drag does: +1 next, -1 previous, 0 snap back.
-   * Either a quick flick (classifySwipe) or a drag past DRAG_COMMIT_FRAC of the width.
-   */
   function dragDecision(dx, dy, dtMs, width) {
     var sw = classifySwipe(dx, dy, dtMs);
     if (sw) return sw;
@@ -138,10 +97,6 @@
     return 0;
   }
 
-  /**
-   * Axis lock for a gesture in progress: 'x' once horizontal movement passes
-   * DRAG_LOCK_PX and dominates, 'y' if vertical movement wins first, else null.
-   */
   function dragAxis(dx, dy) {
     var ax = Math.abs(dx);
     var ay = Math.abs(dy);
@@ -150,16 +105,11 @@
     return null;
   }
 
-  /**
-   * Armed-seekbar scrub: relative and live. A full stage width of finger travel
-   * ≈ the whole track. Returns the clamped target position.
-   */
   function scrubTarget(fromMs, dx, lengthMs, width) {
     var w = width || STAGE_WIDTH;
     return clamp(fromMs + dx / w * lengthMs, 0, lengthMs);
   }
 
-  /** Direction to slide from page `from` to page `to` (+1 = content moves left). */
   function pageDirection(from, to, pages) {
     var list = pages || PAGES;
     var n = list.length;
@@ -168,7 +118,6 @@
     return d <= n / 2 ? 1 : -1;
   }
 
-  /** Page next to `page` in direction dir (wrapping) within `pages` (default: all pages). */
   function neighborPage(page, dir, pages) {
     var list = pages || PAGES;
     var n = list.length;
@@ -177,10 +126,6 @@
     return list[((i + (dir > 0 ? 1 : -1)) % n + n) % n];
   }
 
-  /**
-   * Enabled pages from hello.config.pages, in canonical order. Unknown names are ignored,
-   * nowplaying is always kept; anything unusable → all pages (older servers send no list).
-   */
   function normalizePages(list) {
     if (!Array.isArray(list)) return PAGES.slice();
     var out = [];
@@ -190,7 +135,6 @@
     return out;
   }
 
-  /** Current lyric index with the glide lead applied (line is centred as it's sung). */
   function lyricsIndexAt(lines, posMs) {
     return lyricsIndex(lines, posMs + LYRICS_LEAD_MS);
   }
@@ -199,8 +143,6 @@
     Digit1: true, Digit2: true, Digit3: true, Digit4: true,
     KeyM: true, Enter: true, Escape: true
   };
-  // Keys that have a long-press action: their short action fires on keyup.
-  // Keys without one fire on keydown (lower latency).
   var LONG_ACTION = { Enter: 'seek', Digit2: 'mute', Digit1: 'macro', Digit3: 'macro', Digit4: 'macro' };
   var MACRO_SLOT = { Digit1: 1, Digit3: 3, Digit4: 4 };
 
@@ -220,7 +162,6 @@
     return typeof v === 'number' && isFinite(v);
   }
 
-  /** ms → "m:ss" (or "h:mm:ss" for ≥ 1 h). */
   function formatDuration(ms) {
     if (typeof ms !== 'number' || !isFinite(ms) || ms < 0) ms = 0;
     var total = Math.floor(ms / 1000);
@@ -231,10 +172,26 @@
     return m + ':' + pad2(s);
   }
 
+  // BEGIN effectiveTimeOffset (copied verbatim into device/loader/index.html)
   /**
-   * Break an epoch ms into calendar fields. If tzOffsetMin (minutes east of UTC)
-   * is a number, use it; otherwise use the browser's local time zone.
+   * Offset (server - device ms) to use before the server has been heard from.
+   * The Car Thing has no battery-backed clock: after a power-up it starts at
+   * 2015-01-01, so the offset saved against that clock is ~11 years. Once the
+   * device clock is right again (the PC sets it; the sleep daemon restores it at
+   * boot), that stale offset would push the time years ahead: when the device
+   * clock looks sane (2025 or later) and the saved offset is over a year, use the
+   * device clock as is. Otherwise keep the saved offset.
    */
+  var CLOCK_SANE_MS = 1735689600000;           // 2025-01-01T00:00:00Z
+  var STALE_OFFSET_MS = 365 * 24 * 3600 * 1000;
+  function effectiveTimeOffset(stored, deviceNowMs) {
+    if (typeof stored !== 'number' || !isFinite(stored)) return 0;
+    if (typeof deviceNowMs === 'number' && deviceNowMs >= CLOCK_SANE_MS &&
+        Math.abs(stored) > STALE_OFFSET_MS) return 0;
+    return stored;
+  }
+  // END effectiveTimeOffset
+
   function dateParts(ms, tzOffsetMin) {
     var d;
     if (typeof tzOffsetMin === 'number' && isFinite(tzOffsetMin)) {
@@ -247,7 +204,6 @@
       day: d.getDate(), month: d.getMonth(), year: d.getFullYear() };
   }
 
-  /** 12-hour clock, e.g. "3:07 PM". */
   function formatClock(ms, tzOffsetMin) {
     var p = dateParts(ms, tzOffsetMin);
     var h12 = p.h % 12;
@@ -255,78 +211,13 @@
     return h12 + ':' + pad2(p.m) + ' ' + (p.h < 12 ? 'AM' : 'PM');
   }
 
-  /** e.g. "Wednesday, December 16". */
   function formatDate(ms, tzOffsetMin) {
     var p = dateParts(ms, tzOffsetMin);
     return DAYS[p.dow] + ', ' + MONTHS[p.month] + ' ' + p.day;
   }
 
-  // ------------------------------------------------------------ stats helpers
-
-  /** "37%" / "—". */
-  function formatPct(v) {
-    return isNum(v) ? Math.round(v) + '%' : '—';
-  }
-
-  /** "54°C" / "—". */
-  function formatTemp(v) {
-    return isNum(v) ? Math.round(v) + '°C' : '—';
-  }
-
-  /** MiB → "5.0 GB" (one decimal below 100 GB, integer above) / "—". */
-  function formatGb(mb) {
-    if (!isNum(mb)) return '—';
-    var gb = mb / 1024;
-    return (gb < 100 ? gb.toFixed(1) : String(Math.round(gb))) + ' GB';
-  }
-
-  /** Fixed-size ring buffer of samples (numbers or null). */
-  function createRing(size) {
-    var buf = [];
-    return {
-      push: function (v) {
-        buf.push(isNum(v) ? v : null);
-        if (buf.length > size) buf.shift();
-      },
-      values: function () { return buf.slice(); },
-      clear: function () { buf = []; },
-      size: size
-    };
-  }
-
-  /**
-   * SVG polyline "points" for a sparkline. Newest sample at the right edge,
-   * `capacity` samples span the full width. Null samples are skipped.
-   * If min/max are not numbers they are derived from the data (with padding).
-   */
-  function sparkPoints(values, width, height, min, max, capacity) {
-    var cap = capacity || STATS_HISTORY;
-    var nums = [];
-    var i;
-    for (i = 0; i < values.length; i++) if (isNum(values[i])) nums.push(values[i]);
-    if (!nums.length) return '';
-    var lo = isNum(min) ? min : Math.min.apply(null, nums) - 2;
-    var hi = isNum(max) ? max : Math.max.apply(null, nums) + 2;
-    if (hi - lo < 1e-9) hi = lo + 1;
-    var step = cap > 1 ? width / (cap - 1) : 0;
-    var n = values.length;
-    var pts = [];
-    for (i = 0; i < n; i++) {
-      var v = values[i];
-      if (!isNum(v)) continue;
-      var x = width - (n - 1 - i) * step;
-      var y = height - (clamp(v, lo, hi) - lo) / (hi - lo) * height;
-      pts.push(Math.round(x * 10) / 10 + ',' + Math.round(y * 10) / 10);
-    }
-    return pts.join(' ');
-  }
-
   // ------------------------------------------------------------ lyrics helpers
 
-  /**
-   * Normalize state.volume. Older servers send only {level, muted}: treat as system.
-   * target 'player' carries playerId/name/iconUrl; anything else is the system sink.
-   */
   function normalizeVolume(v, prevLevel) {
     var player = v && v.target === 'player';
     var name = player && typeof v.name === 'string' && v.name ? v.name : (player ? 'Player' : 'System');
@@ -341,44 +232,34 @@
   }
 
   // ------------------------------------------------------------ lyric scroll helpers
-  //
-  // Column offset y = translateY of the lyric column inside its viewport.
-  // geom: {centerY, top, left, width, height, tops[], heights[]} in px; tops/heights
-  // are the stable layout boxes of each line inside the column (scale() never changes them).
 
-  /** Column offset that centres line i. */
   function centerOffset(geom, i) {
     var k = clamp(i < 0 ? 0 : i, 0, geom.tops.length - 1);
     return geom.centerY - (geom.tops[k] + geom.heights[k] / 2);
   }
 
-  /** Allowed column offsets: first line no lower than centre, last line no higher. */
   function scrollBounds(geom) {
     return { min: centerOffset(geom, geom.tops.length - 1), max: centerOffset(geom, 0) };
   }
 
-  /** Resistance past the bounds while dragging. */
   function rubberBand(y, b) {
     if (y > b.max) return b.max + (y - b.max) * RUBBER_BAND;
     if (y < b.min) return b.min + (y - b.min) * RUBBER_BAND;
     return y;
   }
 
-  /** Exponential-decay momentum, closed form (frame-rate independent). */
   function momentumAt(y0, v0, dtMs) {
     var t = dtMs > 0 ? dtMs : 0;
     var e = Math.exp(-MOMENTUM_LAMBDA * t);
     return { y: y0 + v0 * (1 - e) / MOMENTUM_LAMBDA, v: v0 * e };
   }
 
-  /** Time until a fling at v0 decays below MOMENTUM_MIN_V. */
   function momentumDuration(v0) {
     var a = Math.abs(v0);
     if (a <= MOMENTUM_MIN_V) return 0;
     return Math.log(a / MOMENTUM_MIN_V) / MOMENTUM_LAMBDA;
   }
 
-  /** Release velocity (px/ms) from recent {t, y} samples; 0 if the finger had stopped. */
   function releaseVelocity(samples, now) {
     if (!samples || samples.length < 2) return 0;
     var last = samples[samples.length - 1];
@@ -392,9 +273,8 @@
     return clamp((last.y - first.y) / (last.t - first.t), -MOMENTUM_MAX_V, MOMENTUM_MAX_V);
   }
 
-  /** Line whose layout box contains viewport-relative y, given column offset; -1 if none. */
   function lineAtY(geom, colY, yInViewport) {
-    var cy = yInViewport - colY; // column coordinates
+    var cy = yInViewport - colY;
     var tops = geom.tops;
     var lo = 0;
     var hi = tops.length - 1;
@@ -407,14 +287,12 @@
     return -1;
   }
 
-  /** "<player id>|<title>|<artist>" as the server builds it. */
   function trackKeyOf(p) {
     if (!p) return null;
     function s(v) { return v === null || v === undefined ? '' : String(v); }
     return s(p.id) + '|' + s(p.title) + '|' + s(p.artist);
   }
 
-  /** Index of the last line with t ≤ posMs (lines sorted by t); -1 before the first. */
   function lyricsIndex(lines, posMs) {
     if (!lines || !lines.length) return -1;
     var lo = 0;
@@ -431,8 +309,6 @@
     }
     return ans;
   }
-
-  var STATS_OFF = { version: -1, sample: null, hist: { cpu: [], cpuTemp: [], gpu: [], ram: [] } };
 
   var LYRICS_STATUS_TEXT = {
     loading: 'Loading lyrics…',
@@ -453,26 +329,23 @@
 
   // ------------------------------------------------------------ discord helpers
 
-  /** "Alex Rivera" → "AR", "sam" → "S", "" → "?" (surrogate-pair safe). */
   function initialsOf(name) {
     var words = String(name || '').replace(/^\s+|\s+$/g, '').split(/\s+/);
     var out = '';
     for (var i = 0; i < words.length && out.length < 4; i++) {
-      if (i > 0 && i < words.length - 1) continue; // first and last word only
+      if (i > 0 && i < words.length - 1) continue;
       var ch = Array.from(words[i])[0];
       if (ch) out += ch.toUpperCase();
     }
     return out || '?';
   }
 
-  /** Call-control capabilities: only literal true counts. */
   function normalizeCaps(c) {
     var out = {};
     for (var i = 0; i < DISCORD_CAPS.length; i++) out[DISCORD_CAPS[i]] = !!(c && c[DISCORD_CAPS[i]] === true);
     return out;
   }
 
-  /** Validate a {type:"discord"} message → {status, caps, call} (call null or normalised). */
   function normalizeDiscord(msg) {
     var status = msg && (msg.status === 'connected' || msg.status === 'reconnecting') ? msg.status : 'off';
     var caps = normalizeCaps(msg && msg.caps);
@@ -499,7 +372,6 @@
         muted: !!p.muted,
         deafened: !!p.deafened,
         speaking: !!p.speaking,
-        // your local volume for them (100 = normal) and your local mute; never for yourself
         volume: !self && isNum(p.volume) ? clamp(Math.round(p.volume), 0, DISCORD_USER_MAX) : 100,
         localMute: !self && !!p.localMute
       });
@@ -512,12 +384,11 @@
         kind: kind,
         channel: kind === 'server' && typeof c.channel === 'string' && c.channel ? c.channel : null,
         participants: parts,
-        me: { mute: me.mute === true, deaf: me.deaf === true } // your own Discord mute / deafen
+        me: { mute: me.mute === true, deaf: me.deaf === true }
       }
     };
   }
 
-  /** {type:"discord_channels"} → [{id, name}] (strings only, ≤ 50). */
   function normalizeChannels(list) {
     var out = [];
     if (!Array.isArray(list)) return out;
@@ -562,73 +433,62 @@
     var tzOffsetMin = typeof opts.tzOffsetMinutes === 'number' && isFinite(opts.tzOffsetMinutes) ? opts.tzOffsetMinutes : null;
 
     var hasState = false;
-    // level/muted are of the knob's current target (the player's stream, or the system sink)
     var volume = { level: 0, muted: false, target: 'system', playerId: null, name: 'System', iconUrl: null };
     var volumeAck = 0;
     var players = [];
     var pinned = null;
-    var player = null; // local copy; position may be optimistic during/after seek
-    var mic = null;    // {present, muted, name} | null
+    var player = null;
+    var mic = null;
 
     var resume = (device && opts.resume) || {};
     var page = PAGES.indexOf(resume.page) >= 0 ? resume.page : 'nowplaying';
-    var enabledPages = PAGES.slice(); // hello.config.pages
-    var pages = PAGES.slice(); // swipe order: enabled pages (+ 'discord' while a call is on)
+    var enabledPages = PAGES.slice();
+    var pages = PAGES.slice();
     var pageDir = 1;
 
-    // Discord voice page
     var dc = {
       status: 'off',
       call: null,
-      stopAt: {},      // id -> local ms of the speaking → not-speaking edge (linger)
-      slots: {},       // id -> stable slot index (roster page = floor(slot / 6))
+      stopAt: {},
+      slots: {},
       rosterPage: 0,
-      returnTo: 'nowplaying', // page shown before the discord page was opened
-      holdAt: -Infinity,      // last tick the discord page suppressed auto-dim
-      sel: null,              // id of the person selected for volume (v7.1) | null
-      selSlot: -1,            // their slot when selected (slots only change on a reflow)
-      opt: {},                // id -> optimistic {volume, volAt, mute, muteAt} until the server reports it
-      caps: normalizeCaps(null), // v7.2 call controls the server allows
-      meOpt: {},              // optimistic own {mute, muteAt, deaf, deafAt}
-      leaveHold: null,        // {at, fired} while the Leave button is held
-      sheet: null             // move sheet: {mode: 'loading'|'list'|'confirm', at, channels, page, pick, callKey}
+      returnTo: 'nowplaying',
+      holdAt: -Infinity,
+      sel: null,
+      selSlot: -1,
+      opt: {},
+      caps: normalizeCaps(null),
+      meOpt: {},
+      leaveHold: null,
+      sheet: null
     };
     var lyricsOff = false;
+    var lyricsReturn = false;
     var clockAuto = resume.clockAuto === true;
     var dimmed = resume.dimmed === true;
     var notPlayingSince = t0;
     var lastInputAt = t0;
 
-    var held = {};        // code -> {downAt, fired}
-    var seek = null;      // knob seek mode: {entryPos, lastDetentAt, playerId, title}
-    var scrub = null;     // armed-seekbar scrub in progress: {from} (extrapolated position at touch start)
-    var armed = false;    // seekbar armed by a tap: horizontal swipes anywhere scrub instead of paging
+    var held = {};
+    var seek = null;
+    var scrub = null;
+    var armed = false;
     var armTouchEndAt = 0;
-    var seekOut = { target: 0, pending: false, lastSentAt: -Infinity, lastSentMs: null }; // throttled seek_to sender
+    var seekOut = { target: 0, pending: false, lastSentAt: -Infinity, lastSentMs: null };
     var positionHoldUntil = -Infinity;
-    var gesture = null;   // {x0, y0, t0, x, y, zone, swallow}
+    var gesture = null;
 
-    var pendingVol = [];  // [{id, steps, at}]
+    var pendingVol = [];
     var nextVolId = 1;
     var volumeShownAt = -Infinity;
-    var toast = null;     // {text, at, kind}
+    var toast = null;
     var awaitingCycle = false;
 
-    var lyGeom = null;      // lyric layout from the app: {key, centerY, top, left, width, height, tops, heights}
-    // Manual lyric scroll. mode: 'follow' (auto) | 'drag' | 'momentum' | 'idle' (held, waiting to resume)
+    var lyGeom = null;
     var lsc = { mode: 'follow', y: 0, from: 0, v0: 0, t0: 0, samples: [], lastAt: 0, selected: null };
 
-    var lyricsByKey = {};   // trackKey -> {status, lines}
-    var lyricsKeys = [];    // insertion order, small LRU
-
-    var stats = null;       // last sample
-    var statsVersion = 0;
-    var hist = {
-      cpu: createRing(STATS_HISTORY),
-      cpuTemp: createRing(STATS_HISTORY),
-      gpu: createRing(STATS_HISTORY),
-      ram: createRing(STATS_HISTORY)
-    };
+    var lyricsByKey = {};
+    var lyricsKeys = [];
 
     var outbox = [];
 
@@ -684,14 +544,12 @@
     }
 
     function volumeDisplay() {
-      // Replay pending (unacked) steps on top of the server level, clamping per
-      // step exactly like the server does (wpctl -l 1.0 caps at 100, floor 0).
       var lvl = volume.level;
       var muted = volume.muted;
       for (var i = 0; i < pendingVol.length; i++) {
         var s = pendingVol[i].steps;
         lvl = clamp(lvl + s * cfg.volumeStep, 0, 100);
-        if (s > 0) muted = false; // turning up while muted unmutes
+        if (s > 0) muted = false;
       }
       return { level: Math.round(lvl), muted: muted };
     }
@@ -729,7 +587,6 @@
 
     // ------------------------------------------------------------ wake / pages
 
-    /** Registers input; returns true if this input was consumed as wake-only. */
     function wakeIfNeeded(now) {
       lastInputAt = now;
       var woke = false;
@@ -738,7 +595,7 @@
         woke = true;
       }
       if (clockAuto) {
-        clockAuto = false; // auto-clock only ever covers the nowplaying page
+        clockAuto = false;
         woke = true;
       }
       return woke;
@@ -751,7 +608,7 @@
     }
 
     function sendSubscription() {
-      emit({ type: 'subscribe', topics: PAGE_TOPICS[page].slice() });
+      emit({ type: 'subscribe', topics: enabledPages.indexOf('lyrics') >= 0 ? ['lyrics'] : [] });
     }
 
     // ------------------------------------------------------------ lyric scroll
@@ -768,7 +625,6 @@
       return e && e.status === 'ok' && e.lines.length ? e.lines : null;
     }
 
-    /** Scrolling/tapping lyrics is possible: lyrics page showing synced lines we have geometry for. */
     function lyricsReady() {
       if (page !== 'lyrics' || currentView() !== 'lyrics' || !lyGeom) return false;
       var lines = currentLyricLines();
@@ -779,7 +635,6 @@
       return centerOffset(lyGeom, lyricsIndexAt(currentLyricLines(), positionMs(now)));
     }
 
-    /** Momentum position at `now`, hard-clamped; {y, done, at} (at = when it stopped). */
     function momentumState(now) {
       var b = scrollBounds(lyGeom);
       var dur = momentumDuration(lsc.v0);
@@ -789,14 +644,12 @@
       return { y: m.y, done: now - lsc.t0 >= dur, at: lsc.t0 + dur };
     }
 
-    /** Column offset currently displayed (follow target or manual position). */
     function scrollOffset(now) {
       if (lsc.mode === 'follow') return followOffset(now);
       if (lsc.mode === 'momentum') return momentumState(now).y;
       return lsc.y;
     }
 
-    /** State transitions that depend only on time: momentum end, 4 s resume. */
     function advanceScroll(now) {
       if (lsc.mode === 'follow') return;
       if (!lyricsReady()) { resetScroll(); return; }
@@ -813,11 +666,11 @@
 
     function lyricsDragMove(now) {
       if (lsc.mode !== 'drag') {
-        lsc.from = scrollOffset(now); // grab the column where it is (follow target / momentum / held)
+        lsc.from = scrollOffset(now);
         lsc.mode = 'drag';
         lsc.samples = [];
       }
-      var raw = lsc.from + (gesture.y - gesture.y0); // content stays under the finger
+      var raw = lsc.from + (gesture.y - gesture.y0);
       lsc.samples.push({ t: now, y: raw });
       if (lsc.samples.length > 12) lsc.samples.shift();
       lsc.y = rubberBand(raw, scrollBounds(lyGeom));
@@ -830,7 +683,7 @@
       lsc.samples = [];
       lsc.lastAt = now;
       if (lsc.y > b.max || lsc.y < b.min) {
-        lsc.y = clamp(lsc.y, b.min, b.max); // ease back (app animates the snap)
+        lsc.y = clamp(lsc.y, b.min, b.max);
         lsc.mode = 'idle';
       } else if (Math.abs(v) > MOMENTUM_MIN_V) {
         lsc.mode = 'momentum';
@@ -843,7 +696,7 @@
     }
 
     function lyricTap(g, now) {
-      if (g.stopTap) return 'momentum-stop'; // a touch that stopped momentum never selects
+      if (g.stopTap) return 'momentum-stop';
       if (!lyricsReady()) return null;
       var vx = g.x - lyGeom.left;
       var vy = g.y - lyGeom.top;
@@ -865,11 +718,11 @@
         var target = clamp(lines[i].t - SEEK_TAP_BACKOFF_MS, 0, player.lengthMs);
         queueSeek(target, now);
         flushSeekOut(now, true);
-        resetScroll(); // glide to the line we just jumped to
+        resetScroll();
         return 'tap-seek';
       }
       if (lsc.mode === 'follow') {
-        lsc.y = colY; // hold the column still while a line is selected
+        lsc.y = colY;
         lsc.mode = 'idle';
       } else if (lsc.mode === 'momentum') {
         lsc.y = colY;
@@ -879,7 +732,6 @@
       return 'tap-select';
     }
 
-    /** App → controls: stable lyric layout (once per track, and on resize / font load). */
     function setLyricsGeometry(key, geom) {
       if (!geom || !geom.tops || !geom.tops.length) { lyGeom = null; resetScroll(); return; }
       if (!lyGeom || lyGeom.key !== key) resetScroll();
@@ -890,15 +742,32 @@
       };
     }
 
-    /** Per-frame momentum driver for the app's rAF loop: {mode, y}. */
     function scrollFrame(now) {
       advanceScroll(now);
       if (!lyricsReady()) return { mode: 'follow', y: null };
       return { mode: lsc.mode, y: scrollOffset(now) };
     }
 
-    /** quiet: don't send the subscription (caller sends it). dir: slide direction hint. */
-    function goPage(name, now, quiet, dir) {
+    function lyricsStatus() {
+      if (lyricsOff || (hasState && !(player && player.title))) return 'none';
+      var e = player && lyricsByKey[trackKeyOf(player)];
+      return e ? e.status : 'loading';
+    }
+
+    // An error keeps the page, so opening it can try again.
+    function lyricsAvailable() {
+      var s = lyricsStatus();
+      return s === 'ok' || s === 'error' || (s === 'loading' && page === 'lyrics');
+    }
+
+    function pageList() {
+      var list = enabledPages.filter(function (n) { return n !== 'lyrics' || lyricsAvailable(); });
+      if (discordActive()) list.push('discord');
+      return list;
+    }
+
+    function goPage(name, now, dir, auto) {
+      if (!auto) lyricsReturn = false;
       if (pages.indexOf(name) < 0) return false;
       clockAuto = false;
       if (name === page) return false;
@@ -907,53 +776,49 @@
       if (seek) exitSeek('keep', now);
       if (scrub) endScrub(now);
       page = name;
-      if (toast && toast.kind === 'track' && page !== 'discord') toast = null; // the song pill is Discord-page only
+      if (toast && toast.kind === 'track' && page !== 'discord') toast = null;
       validateSelection();
       closeSheet();
       dc.leaveHold = null;
       resetScroll();
       if (armed) disarm(now);
-      if (page === 'stats') {
-        hist.cpu.clear(); hist.cpuTemp.clear(); hist.gpu.clear(); hist.ram.clear();
-        stats = null;
-        statsVersion++;
-      }
-      if (!quiet) sendSubscription();
+      pages = pageList();
+      if (name === 'lyrics' && lyricsStatus() === 'error') sendSubscription();
       return true;
     }
 
     function stepPage(dir, now) {
       if (pages.length < 2) return;
-      goPage(neighborPage(page, dir, pages), now, false, dir > 0 ? 1 : -1);
+      goPage(neighborPage(page, dir, pages), now, dir > 0 ? 1 : -1);
     }
 
-    /** Apply the enabled page list; leaving a disabled page goes to nowplaying. */
-    function setPages(list, now, quiet) {
+    function setPages(list, now) {
       enabledPages = normalizePages(list);
-      rebuildPages(now, quiet);
+      rebuildPages(now);
     }
 
     function discordActive() {
       return dc.status === 'reconnecting' || !!dc.call;
     }
 
-    /**
-     * Swipe order = enabled pages + 'discord' while active. The discord page never opens
-     * by itself; when it disappears while shown we go back to the page shown before it.
-     */
-    function rebuildPages(now, quiet) {
-      var list = enabledPages.slice();
-      if (discordActive()) list.push('discord');
+    function rebuildPages(now) {
       var old = pages;
-      pages = list;
-      if (pages.indexOf(page) >= 0) return;
+      pages = pageList();
+      if (pages.indexOf(page) >= 0) {
+        if (lyricsReturn && page === 'nowplaying' && lyricsStatus() === 'ok' && pages.indexOf('lyrics') >= 0 &&
+            !clockAuto && !seek && !scrub && !armed && !gesture) {
+          lyricsReturn = false;
+          goPage('lyrics', now, 0, true);
+        }
+        return;
+      }
+      lyricsReturn = page === 'lyrics' && enabledPages.indexOf('lyrics') >= 0;
       var target = 'nowplaying';
       if (page === 'discord' && pages.indexOf(dc.returnTo) >= 0) target = dc.returnTo;
       var dir = old.indexOf(page) >= 0 && old.indexOf(target) >= 0 ? pageDirection(page, target, old) : 0;
-      goPage(target, now, quiet, dir || -1);
+      goPage(target, now, dir || -1, true);
     }
 
-    /** Stable slots: people keep their tile; newcomers take the lowest free slot. */
     function assignSlots(parts) {
       var present = {};
       var used = {};
@@ -975,7 +840,6 @@
         }
         if (dc.slots[pid] > maxSlot) maxSlot = dc.slots[pid];
       }
-      // Gaps left by people leaving may cost a whole roster page: only then reflow (join order).
       var need = Math.max(1, Math.ceil(parts.length / ROSTER_SIZE));
       if (Math.floor(maxSlot / ROSTER_SIZE) + 1 > need) {
         var order = parts.slice().sort(function (a, b) { return dc.slots[a.id] - dc.slots[b.id]; });
@@ -1028,7 +892,7 @@
         dc.rosterPage = clamp(dc.rosterPage, 0, rosterPageCount() - 1);
       }
       rebuildPages(now, false);
-      validateSelection(); // they left, moved to another roster group, or the call ended
+      validateSelection();
       validateControls();
     }
 
@@ -1041,7 +905,6 @@
       return null;
     }
 
-    /** Drop optimistic values the server now reports (or for people who left). */
     function reconcileOptimistic(parts) {
       var byId = {};
       for (var i = 0; i < parts.length; i++) byId[parts[i].id] = parts[i];
@@ -1056,7 +919,6 @@
       }
     }
 
-    /** Expire optimistic values the server never confirmed (failure toast, lost update). */
     function expireOptimistic(now) {
       for (var id in dc.opt) {
         if (!Object.prototype.hasOwnProperty.call(dc.opt, id)) continue;
@@ -1084,11 +946,10 @@
         Math.floor(dc.slots[p.id] / ROSTER_SIZE) === dc.rosterPage);
     }
 
-    /** Clear the selection once its person is gone, on another roster group, or off this page. */
     function validateSelection() {
       if (dc.sel === null) return;
       var p = findPerson(dc.sel);
-      if (!selectable(p) || dc.slots[p.id] !== dc.selSlot) dc.sel = null; // a reflow moved them
+      if (!selectable(p) || dc.slots[p.id] !== dc.selSlot) dc.sel = null;
     }
 
     function selectedPerson() {
@@ -1096,7 +957,6 @@
       return findPerson(dc.sel);
     }
 
-    /** Tap on roster tile `index` (0..5) of the shown group. */
     function tileTap(index, now) {
       if (!dc.call) return null;
       var want = dc.rosterPage * ROSTER_SIZE + index;
@@ -1104,7 +964,7 @@
       for (var i = 0; i < dc.call.participants.length; i++) {
         if (dc.slots[dc.call.participants[i].id] === want) { p = dc.call.participants[i]; break; }
       }
-      if (!selectable(p)) return null; // yourself, an empty slot, or reconnecting
+      if (!selectable(p)) return null;
       if (dc.sel === p.id) {
         dc.sel = null;
         return 'tile-deselect';
@@ -1119,7 +979,6 @@
       return dc.opt[id];
     }
 
-    /** Knob detent while someone is selected: their volume ±5, clamped; turning never unmutes. */
     function userVolumeStep(p, dir, now) {
       var cur = userVolume(p, now);
       var next = clamp(cur + dir * DISCORD_USER_STEP, 0, DISCORD_USER_MAX);
@@ -1140,7 +999,6 @@
 
     // ------------------------------------------------------ call controls (v7.2)
 
-    /** The Discord page is shown with a connected call: the call controls may act. */
     function callControlsOn() {
       return page === 'discord' && currentView() === 'discord' && dc.status === 'connected' && !!dc.call;
     }
@@ -1165,7 +1023,6 @@
       return !!(dc.call && dc.call.me.deaf);
     }
 
-    /** M on the Discord page with caps.selfMute: your Discord mute (never the system mic). */
     function discordMuteTarget() {
       return callControlsOn() && dc.caps.selfMute;
     }
@@ -1198,7 +1055,7 @@
     function openSheet(now) {
       if (!callControlsOn() || !canMove()) return null;
       if (!emit({ type: 'discord_channels' })) return null;
-      dc.sel = null; // the knob goes back to music volume; the sheet owns the page
+      dc.sel = null;
       dc.sheet = { mode: 'loading', at: now, channels: [], page: 0, pick: null, callKey: callKey() };
       return 'move-open';
     }
@@ -1207,7 +1064,6 @@
       dc.sheet = null;
     }
 
-    /** Close the sheet / drop a Leave hold when the call, page or caps no longer allow them. */
     function validateControls() {
       if (dc.sheet && (!callControlsOn() || !canMove() || dc.sheet.callKey !== callKey())) closeSheet();
       if (dc.leaveHold && (!callControlsOn() || !dc.caps.leave)) dc.leaveHold = null;
@@ -1226,10 +1082,9 @@
       return Math.max(1, Math.ceil(n / DISCORD_SHEET_ROWS));
     }
 
-    /** Tap while the move sheet is open (zones 'dc-sheet-*'; anything else closes it). */
     function sheetTap(zone, now) {
       var sh = dc.sheet;
-      if (zone === 'dc-sheet') return null; // inside the sheet, on nothing
+      if (zone === 'dc-sheet') return null;
       if (sh.mode === 'confirm') {
         if (zone === 'dc-sheet-ok') {
           var pick = sh.pick;
@@ -1262,8 +1117,8 @@
         closeSheet();
         return 'move-close';
       }
-      if (zone && zone.indexOf('dc-sheet-') === 0) return null; // a button not shown in this mode
-      closeSheet(); // a tap outside the sheet
+      if (zone && zone.indexOf('dc-sheet-') === 0) return null;
+      closeSheet();
       return 'move-close';
     }
 
@@ -1313,7 +1168,6 @@
       return isNum(t) && now - t < DISCORD_LINGER_MS;
     }
 
-    /** Touch arrows on the discord page: page the roster (no wrap). */
     function rosterStep(dir, now) {
       var n = rosterPageCount();
       var to = clamp(dc.rosterPage + (dir > 0 ? 1 : -1), 0, n - 1);
@@ -1352,7 +1206,6 @@
           var muted = p.muted;
           var deaf = p.deafened;
           if (p.self) {
-            // your own Discord mute/deafen, optimistic while a change is on its way
             if (dc.meOpt.mute !== undefined) muted = selfMuted(now) || (p.muted && !call.me.mute);
             if (dc.meOpt.deaf !== undefined) deaf = selfDeafened(now) || (p.deafened && !call.me.deaf);
           }
@@ -1364,7 +1217,7 @@
           if (p === selP) {
             selected = {
               id: p.id, name: p.name, volume: vol, localMute: lm,
-              frac: vol / DISCORD_USER_MAX,             // bar: 0..200 %, the 100 % mark sits at 0.5
+              frac: vol / DISCORD_USER_MAX,
               percentText: vol + '%'
             };
           }
@@ -1386,9 +1239,9 @@
         canNext: rp < n - 1,
         strip: strip,
         stripText: strip.join(', '),
-        selected: selected,    // the volume panel replaces the strip while set
-        controls: controlsModel(now), // header call controls (v7.2)
-        sheet: sheetModel()    // move sheet / confirm dialog, or null
+        selected: selected,
+        controls: controlsModel(now),
+        sheet: sheetModel()
       };
     }
 
@@ -1403,7 +1256,7 @@
       if (!force && now - seekOut.lastSentAt < SEEK_THROTTLE_MS) return;
       var ms = Math.round(seekOut.target);
       seekOut.pending = false;
-      if (ms === seekOut.lastSentMs && now - seekOut.lastSentAt < SEEK_HOLD_MS) return; // identical repeat
+      if (ms === seekOut.lastSentMs && now - seekOut.lastSentAt < SEEK_HOLD_MS) return;
       seekOut.lastSentMs = ms;
       emit({ type: 'seek_to', position_ms: ms });
       seekOut.lastSentAt = now;
@@ -1426,7 +1279,7 @@
       var pos = positionMs(now);
       setLocalPosition(pos, now);
       seek = { entryPos: pos, lastDetentAt: now, playerId: player.id, title: player.title };
-      if (armed) disarm(now); // knob seek mode and the armed bar are independent; seek mode wins
+      if (armed) disarm(now);
       return true;
     }
 
@@ -1436,7 +1289,6 @@
       queueSeek(clamp(cur + dir * cfg.seekStepMs, 0, player.lengthMs), now);
     }
 
-    /** mode: 'keep' (flush pending target) | 'revert' (seek back to entry) | 'drop' (no send). */
     function exitSeek(mode, now) {
       if (!seek) return;
       if (mode === 'revert') {
@@ -1498,7 +1350,6 @@
           break;
         }
         case 'KeyM':
-          // Discord page with caps.selfMute: your Discord mute; everywhere else: the Linux mic
           if (discordMuteTarget()) toggleSelfMute(now);
           else emit({ type: 'mic_toggle' });
           break;
@@ -1513,7 +1364,7 @@
 
     function doLong(code, now) {
       if (code === 'Enter') {
-        if (currentView() === 'nowplaying') enterSeek(now); // seek mode only from nowplaying
+        if (currentView() === 'nowplaying') enterSeek(now);
       } else if (code === 'Digit2') {
         emit({ type: 'mute_toggle' });
         volumeShownAt = now;
@@ -1537,7 +1388,7 @@
       if (repeat || held[code]) return true;
 
       if (wakeIfNeeded(now)) {
-        held[code] = { downAt: now, fired: true }; // swallow the rest of this press
+        held[code] = { downAt: now, fired: true };
         return true;
       }
 
@@ -1552,7 +1403,7 @@
           held[code] = { downAt: now, fired: true };
           return true;
         }
-        exitSeek('keep', now); // any other button leaves seek mode, then acts normally
+        exitSeek('keep', now);
       }
 
       if (dc.sheet && code === 'Escape') {
@@ -1562,8 +1413,6 @@
       }
 
       if (selectedPerson()) {
-        // Someone selected for volume: Back only clears the selection (stays on the page);
-        // a short knob press toggles their local mute, a long one does nothing.
         if (code === 'Escape') {
           dc.sel = null;
           held[code] = { downAt: now, fired: true };
@@ -1624,7 +1473,6 @@
       return knob(dir, now);
     }
 
-    /** Preview keys (PageUp/PageDown, [ ]) — same wake semantics as buttons. */
     function pageStep(dir, now) {
       if (wakeIfNeeded(now)) return true;
       stepPage(dir > 0 ? 1 : -1, now);
@@ -1636,11 +1484,6 @@
       return goPage(name, now);
     }
 
-    /**
-     * Touch / mouse press. x, y in stage pixels. zone is what the app hit-tested:
-     * 'art' | 'progress' | 'volume' | null. barRect {left, width} (stage px) is
-     * required for 'progress'.
-     */
     function pointerDown(x, y, zone, barRect, now) {
       gesture = { x0: x, y0: y, t0: now, x: x, y: y, zone: zone || null, swallow: false, axis: null };
       if (wakeIfNeeded(now)) {
@@ -1649,7 +1492,7 @@
       }
       validateControls();
       if (dc.sheet) {
-        gesture.modal = true; // the move sheet is modal: taps only, no page drags
+        gesture.modal = true;
         return true;
       }
       if (gesture.zone === 'dc-leave' && callControlsOn() && dc.caps.leave) {
@@ -1658,7 +1501,6 @@
         return true;
       }
       if (lsc.mode === 'momentum' && lyricsReady()) {
-        // like iOS: a touch during momentum just stops it (and never counts as a tap)
         lsc.y = scrollOffset(now);
         lsc.mode = 'idle';
         gesture.stopTap = true;
@@ -1666,7 +1508,7 @@
       if (lsc.mode !== 'follow') lsc.lastAt = now;
       if (armed && currentView() === 'nowplaying' && canSeekNow()) {
         gesture.armed = true;
-        gesture.scrubFrom = positionMs(now); // relative scrub starts from where playback is now
+        gesture.scrubFrom = positionMs(now);
       }
       return true;
     }
@@ -1679,12 +1521,11 @@
       lastInputAt = now;
       if (gesture.leave && dc.leaveHold && !dc.leaveHold.fired &&
           (Math.abs(x - gesture.x0) > TAP_MAX_MOVE_PX || Math.abs(y - gesture.y0) > TAP_MAX_MOVE_PX)) {
-        dc.leaveHold = null; // sliding off cancels
+        dc.leaveHold = null;
       }
       if (gesture.modal) return true;
       if (!gesture.axis) gesture.axis = dragAxis(x - gesture.x0, y - gesture.y0);
       if (gesture.armed) {
-        // armed seekbar: horizontal = scrub (never a page drag), vertical = nothing
         if (gesture.axis === 'x') {
           if (!scrub) scrub = { from: gesture.scrubFrom };
           scrubTo(x, now);
@@ -1695,16 +1536,6 @@
       return true;
     }
 
-    /**
-     * Returns the action taken: 'swipe-next' | 'swipe-prev' | 'drag-cancel' |
-     * 'tap-art' | 'tap-volume' | 'arm' | 'disarm' | 'tap-noseek' | 'scrub' |
-     * 'lyrics-scroll' | 'tap-select' | 'tap-seek' | 'tap-none' | 'momentum-stop' |
-   * 'roster-next' | 'roster-prev' | 'tile-select' | 'tile-deselect' | 'self-mute' | 'deafen' | 'leave' |
-   * 'leave-cancel' | 'move-open' | 'move-page' | 'move-pick' | 'move-back' | 'move' | 'move-close' | null.
-   * Discord tiles use zone 'dc-tile-<0..5>' (position in the shown roster group); call controls
-   * 'dc-move' | 'dc-mute' | 'dc-deafen' | 'dc-leave'; the move sheet 'dc-sheet-row-<0..4>' | 'dc-sheet-prev' |
-   * 'dc-sheet-next' | 'dc-sheet-ok' | 'dc-sheet-cancel' | 'dc-sheet' (inside, on nothing).
-     */
     function pointerUp(x, y, now) {
       var g = gesture;
       gesture = null;
@@ -1727,26 +1558,26 @@
         dc.leaveHold = null;
         if (lh && !lh.fired && isTap && now - lh.at >= DISCORD_LEAVE_HOLD_MS) {
           dc.leaveHold = lh;
-          fireLeave(now); // the tick was late: still a full hold
+          fireLeave(now);
           dc.leaveHold = null;
           return 'leave';
         }
         if (lh && lh.fired) return 'leave';
-        if (isTap) return 'leave-cancel'; // released early: never leaves
+        if (isTap) return 'leave-cancel';
       }
 
       if (g.armed) {
-        armTouchEndAt = now; // every touch restarts the 3 s disarm timer
+        armTouchEndAt = now;
         if (g.axis === 'x') {
           if (!scrub) scrub = { from: g.scrubFrom };
-          gesture = g; // scrubTo reads the gesture origin
+          gesture = g;
           scrubTo(g.x, now);
           gesture = null;
           endScrub(now);
           return 'scrub';
         }
-        if (!isTap) return null;           // vertical while armed: nothing
-        disarm(now);                       // any tap ONLY disarms — tapping the bar again toggles it off
+        if (!isTap) return null;
+        disarm(now);
         return 'disarm';
       }
       if (isTap && g.zone === 'progress' && currentView() === 'nowplaying') {
@@ -1766,8 +1597,8 @@
       }
       var sw = 0;
       if (g.axis === 'x') sw = dragDecision(dx, dy, now - g.t0, STAGE_WIDTH);
-      else if (!g.axis) sw = classifySwipe(dx, dy, now - g.t0); // no axis: tiny movement, never a swipe
-      if (g.axis === 'x' && !sw) return 'drag-cancel'; // the app snaps the page back
+      else if (!g.axis) sw = classifySwipe(dx, dy, now - g.t0);
+      if (g.axis === 'x' && !sw) return 'drag-cancel';
       if (sw) {
         stepPage(sw, now);
         return sw > 0 ? 'swipe-next' : 'swipe-prev';
@@ -1815,13 +1646,12 @@
     // ------------------------------------------------------------- timers
 
     function tick(now) {
-      // Long presses fire at the threshold, without waiting for keyup.
       for (var code in held) {
         if (!Object.prototype.hasOwnProperty.call(held, code)) continue;
         var h = held[code];
         if (!h.fired && now - h.downAt >= cfg.longPressMs) {
           h.fired = true;
-          if (!h.dcSel) doLong(code, now); // long press while someone is selected: nothing
+          if (!h.dcSel) doLong(code, now);
         }
       }
 
@@ -1832,7 +1662,6 @@
       }
       if (seek && !scrub && now - seek.lastDetentAt >= cfg.seekIdleMs) exitSeek('keep', now);
 
-      // Safety net: drop pending volume steps that were never acked.
       if (pendingVol.length && now - pendingVol[0].at > VOLUME_PENDING_TTL_MS) {
         var keep = [];
         for (var i = 0; i < pendingVol.length; i++) {
@@ -1848,8 +1677,6 @@
         fireLeave(now);
       }
       if (dc.sheet && dc.sheet.mode === 'loading' && now - dc.sheet.at >= DISCORD_SHEET_LOAD_MS) closeSheet();
-      // The discord page during a call (and while someone is selected) never dims; other
-      // pages' timers restart once it stops holding.
       if ((page === 'discord' && discordActive()) || selectedPerson()) dc.holdAt = now;
 
       if (!isPlaying()) {
@@ -1870,10 +1697,10 @@
       lastStateAt = now;
       if (msg && msg.config) cfg = mergeConfig(cfg, msg.config);
       connected = true;
-      pendingVol = []; // acks are per connection
+      pendingVol = [];
       if (device) emit({ type: 'backlight', on: !dimmed });
-      if (msg && msg.config) setPages(msg.config.pages, now, true); // older servers: all pages
-      sendSubscription(); // the new connection starts with no topics
+      if (msg && msg.config) setPages(msg.config.pages, now);
+      sendSubscription();
     }
 
     function onState(msg, now) {
@@ -1886,7 +1713,6 @@
       if (msg.volume) {
         var nv = normalizeVolume(msg.volume, volume.level);
         targetChanged = hasState && (nv.target !== volume.target || nv.playerId !== volume.playerId);
-        // Unacked steps were relative to the old target's level: drop them all.
         if (targetChanged) pendingVol = [];
         volume = nv;
       }
@@ -1899,11 +1725,10 @@
       players = Array.isArray(msg.players) ? msg.players : [];
       pinned = msg.pinned || null;
 
-      // Mic: toast on change (not on the first state we see).
       if (msg.mic && typeof msg.mic === 'object') {
         var nextMic = { present: !!msg.mic.present, muted: !!msg.mic.muted, name: msg.mic.name || '' };
         if (mic && nextMic.present && mic.muted !== nextMic.muted) {
-          showToast(nextMic.muted ? 'Mic muted' : 'Mic live', now, nextMic.muted ? 'mic-muted' : 'mic-live');
+          showToast(micToastName(nextMic.name), now, nextMic.muted ? 'mic-muted' : 'mic-live');
         }
         mic = nextMic;
       }
@@ -1915,7 +1740,7 @@
 
       if (!samePlayerTrack) {
         seekOut.pending = false;
-        seekOut.lastSentMs = null; // a new track may legitimately get the same position
+        seekOut.lastSentMs = null;
         scrub = null;
         armed = false;
         resetScroll();
@@ -1924,16 +1749,14 @@
         var stillOk = next && next.id === seek.playerId && next.title === seek.title &&
           next.canSeek && typeof next.lengthMs === 'number' && next.lengthMs > 0;
         if (!stillOk) {
-          seek = null; // track/player changed under us: abandon without sending
+          seek = null;
           seekOut.pending = false;
         }
       }
       if (next && prev && samePlayerTrack && (seek || scrub || now < positionHoldUntil)) {
-        // keep our optimistic position while seeking / right after a seek
         next.positionMs = prev.positionMs;
         next.positionAt = prev.positionAt;
         if (!seek && !scrub && prev.status !== next.status) {
-          // status changed (e.g. paused): re-anchor so extrapolation stays consistent
           var p = positionMs(now);
           next.positionMs = p;
           next.positionAt = serverNow(now);
@@ -1941,7 +1764,6 @@
       }
       player = next;
 
-      // On the Discord page the music is out of sight: name a new song in a pill.
       if (hasState && page === 'discord' && next && next.title &&
           (!prev || prev.id !== next.id || prev.title !== next.title || prev.artist !== next.artist)) {
         showToast(next.title + (next.artist ? ' \u00b7 ' + next.artist : ''), now, 'track');
@@ -1963,16 +1785,16 @@
       }
 
       if (before && !targetChanged) {
-        // a different target (e.g. player switch) doesn't pop the overlay by itself
         var after = volumeDisplay();
         if (after.level !== before.level || after.muted !== before.muted) volumeShownAt = now;
       }
       hasState = true;
+      rebuildPages(now);
     }
 
-    function onLyrics(msg) {
+    function onLyrics(msg, now) {
       if (!msg) return;
-      if (msg.status === 'disabled') { lyricsOff = true; return; } // feature off server-side (any/no track key)
+      if (msg.status === 'disabled') { lyricsOff = true; rebuildPages(now); return; }
       if (typeof msg.trackKey !== 'string') return;
       var status = msg.status;
       if (status !== 'loading' && status !== 'ok' && status !== 'none' && status !== 'error') return;
@@ -1986,35 +1808,10 @@
         lines.sort(function (a, b) { return a.t - b.t; });
         if (!lines.length) status = 'none';
       }
-      // Keep a few keys so a lyrics message racing ahead of its `state` isn't lost;
-      // render() only ever shows the entry for the current player's trackKey.
       if (!lyricsByKey[msg.trackKey]) lyricsKeys.push(msg.trackKey);
       lyricsByKey[msg.trackKey] = { status: status, lines: lines, key: msg.trackKey };
       while (lyricsKeys.length > 4) delete lyricsByKey[lyricsKeys.shift()];
-    }
-
-    function onStats(msg) {
-      if (!msg || page !== 'stats') return;
-      var cpu = msg.cpu || {};
-      var gpu = msg.gpu && typeof msg.gpu === 'object' ? msg.gpu : null;
-      var ram = msg.ram || {};
-      stats = {
-        cpuLoad: isNum(cpu.load) ? cpu.load : null,
-        cpuTemp: isNum(cpu.temp) ? cpu.temp : null,
-        gpu: gpu ? {
-          load: isNum(gpu.load) ? gpu.load : null,
-          temp: isNum(gpu.temp) ? gpu.temp : null,
-          vramUsedMb: isNum(gpu.vramUsedMb) ? gpu.vramUsedMb : null,
-          vramTotalMb: isNum(gpu.vramTotalMb) ? gpu.vramTotalMb : null
-        } : null,
-        ramUsedMb: isNum(ram.usedMb) ? ram.usedMb : null,
-        ramTotalMb: isNum(ram.totalMb) ? ram.totalMb : null
-      };
-      hist.cpu.push(stats.cpuLoad);
-      hist.cpuTemp.push(stats.cpuTemp);
-      hist.gpu.push(stats.gpu ? stats.gpu.load : null);
-      hist.ram.push(isNum(stats.ramUsedMb) && stats.ramTotalMb > 0 ? stats.ramUsedMb / stats.ramTotalMb * 100 : null);
-      statsVersion++;
+      rebuildPages(now);
     }
 
     function onMacroResult(msg, now) {
@@ -2024,20 +1821,24 @@
       else if (msg.phase === 'failed') showToast('✗ ' + label + ' failed', now, 'error');
     }
 
-    /** Dispatch any server message. Returns true if it was understood. */
+    function micToastName(name) {
+      var trimmed = String(name || '').trim();
+      if (!trimmed) return 'Microphone';
+      return trimmed.length > MIC_TOAST_NAME_MAX ? trimmed.slice(0, MIC_TOAST_NAME_MAX - 1).trim() + '\u2026' : trimmed;
+    }
+
     function onMessage(msg, now) {
       if (!msg || typeof msg !== 'object') return false;
       switch (msg.type) {
         case 'hello': onHello(msg, now); return true;
         case 'state': onState(msg, now); return true;
         case 'lyrics': onLyrics(msg, now); return true;
-        case 'stats': onStats(msg, now); return true;
         case 'macro_result': onMacroResult(msg, now); return true;
         case 'discord': onDiscord(msg, now); return true;
         case 'discord_channels': onChannels(msg); return true;
         case 'toast':
           if (typeof msg.text === 'string' && msg.text) showToast(msg.text, now);
-          if (dc.sheet && dc.sheet.mode === 'loading') closeSheet(); // the channel list failed
+          if (dc.sheet && dc.sheet.mode === 'loading') closeSheet();
           return true;
         default: return false;
       }
@@ -2051,7 +1852,7 @@
       scrub = null;
       seekOut.pending = false;
       awaitingCycle = false;
-      dc.sel = null;  // nothing could be sent anyway; the reconnect resends the roster
+      dc.sel = null;
       dc.opt = {};
       dc.meOpt = {};
       dc.sheet = null;
@@ -2080,7 +1881,7 @@
     }
 
     function lyricsModel(pos, now) {
-      if (lyricsOff || pages.indexOf('lyrics') < 0) {
+      if (lyricsOff || enabledPages.indexOf('lyrics') < 0) {
         return { status: 'disabled', text: LYRICS_STATUS_TEXT.disabled, lines: null, index: -1, key: player ? trackKeyOf(player) : null };
       }
       if (!player) return { status: 'noplayer', text: LYRICS_STATUS_TEXT.noplayer, lines: null, index: -1, key: null };
@@ -2117,8 +1918,8 @@
       return {
         view: currentView(),
         page: page,
-        pages: pages,          // enabled pages (carousel + dots)
-        pageDir: pageDir,      // direction of the last page change (+1 next / -1 previous)
+        pages: pages,
+        pageDir: pageDir,
         clockAuto: clockAuto,
         connected: connected,
         dimmed: dimmed,
@@ -2129,7 +1930,6 @@
         playing: isPlaying(),
         positionMs: pos,
         lengthMs: len,
-        // Players that don't report a length (e.g. some browser videos) get no bar/times.
         hasTimeline: !!(len && len > 0),
         canScrub: canSeekNow(),
         progress: len ? clamp(pos / len, 0, 1) : 0,
@@ -2138,14 +1938,13 @@
         seeking: !!seek,
         seekArmed: armed,
         scrubbing: !!scrub,
-        // horizontal page drag in progress: content follows the finger by dx px
         drag: gesture && !gesture.swallow && !gesture.armed && !gesture.modal && !scrub && gesture.axis === 'x' && pages.length > 1 ?
           { dx: gesture.x - gesture.x0 } : null,
         volume: {
           visible: volumeVisible(now),
           level: vd.level,
           muted: vd.muted,
-          target: volume.target,      // 'player' | 'system'
+          target: volume.target,
           playerId: volume.playerId,
           name: volume.name,
           iconUrl: volume.iconUrl
@@ -2153,20 +1952,8 @@
         micMuted: !!(mic && mic.present && mic.muted),
         toast: toastOn ? toast.text : null,
         toastKind: toastOn ? toast.kind : null,
-        // Always present so a page sliding in (not yet current) can render fresh content.
         lyrics: lyricsModel(pos, now),
-        discord: discordModel(now),
-        // Off the stats page there is no live history (it restarts when the page opens).
-        stats: page !== 'stats' ? STATS_OFF : {
-          version: statsVersion,
-          sample: stats,
-          hist: {
-            cpu: hist.cpu.values(),
-            cpuTemp: hist.cpuTemp.values(),
-            gpu: hist.gpu.values(),
-            ram: hist.ram.values()
-          }
-        }
+        discord: discordModel(now)
       };
     }
 
@@ -2189,14 +1976,12 @@
       onHello: onHello,
       onState: onState,
       onLyrics: onLyrics,
-      onStats: onStats,
       onMacroResult: onMacroResult,
       onDiscord: onDiscord,
       rosterStep: rosterStep,
       onDisconnect: onDisconnect,
       takeCommands: takeCommands,
       render: render,
-      // introspection (tests / app)
       getOffset: function () { return offset; },
       getTzOffset: function () { return tzOffsetMin; },
       getConfig: function () { return cfg; },
@@ -2207,7 +1992,6 @@
       isArmed: function () { return armed; },
       isConnected: function () { return connected; },
       recoveryDue: function (now) {
-        // Silence for several periodic states can mean a half-open USB tunnel.
         return device && (connected ? now - lastStateAt >= 30000 : now - offlineSince >= 15000);
       },
       recoveryState: function () { return { page: page, clockAuto: clockAuto, dimmed: dimmed }; },
@@ -2246,17 +2030,13 @@
     STAGE_WIDTH: STAGE_WIDTH,
     lyricsIndex: lyricsIndex,
     trackKeyOf: trackKeyOf,
-    createRing: createRing,
-    sparkPoints: sparkPoints,
     formatDuration: formatDuration,
     formatClock: formatClock,
     formatDate: formatDate,
-    formatPct: formatPct,
-    formatTemp: formatTemp,
-    formatGb: formatGb,
+    effectiveTimeOffset: effectiveTimeOffset,
+    CLOCK_SANE_MS: CLOCK_SANE_MS,
     PAGES: PAGES,
     normalizePages: normalizePages,
-    PAGE_TOPICS: PAGE_TOPICS,
     initialsOf: initialsOf,
     normalizeDiscord: normalizeDiscord,
     DISCORD_LINGER_MS: DISCORD_LINGER_MS,
@@ -2274,7 +2054,6 @@
     DEFAULT_CONFIG: DEFAULT_CONFIG,
     VOLUME_OVERLAY_MS: VOLUME_OVERLAY_MS,
     TOAST_MS: TOAST_MS,
-    SEEK_THROTTLE_MS: SEEK_THROTTLE_MS,
-    STATS_HISTORY: STATS_HISTORY
+    SEEK_THROTTLE_MS: SEEK_THROTTLE_MS
   };
 });

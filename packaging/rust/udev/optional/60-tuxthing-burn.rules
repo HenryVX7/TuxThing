@@ -1,0 +1,4 @@
+# Optional: Car Thing USB and burn modes (Amlogic bootrom and burn-mode u-boot), for reflashing.
+# Copy to /etc/udev/rules.d/ only while flashing, then remove it.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1b8e", ATTR{idProduct}=="c003", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1b8e", ATTR{idProduct}=="c004", MODE="0660", TAG+="uaccess"

@@ -1,0 +1,5 @@
+device/**/*.sh text eol=lf
+device/**/*.conf text eol=lf
+device/**/*.html text eol=lf
+device/**/*.js text eol=lf
+device/**/*.css text eol=lf

@@ -1,0 +1,13 @@
+[
+ {
+  "mode": "redesign",
+  "depth": "full",
+  "scope": "app",
+  "theme": "wayfind",
+  "shape": "app screen",
+  "nav": "wordmark top bar",
+  "signature": "now-playing plate",
+  "prompt": "TuxThing desktop status window",
+  "date": "2026-12-20"
+ }
+]

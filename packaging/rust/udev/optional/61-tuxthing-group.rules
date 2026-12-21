@@ -1,0 +1,4 @@
+# Optional: adb access for members of the tuxthing group without an active seat (lingering service, before login).
+# Create the group first: groupadd -r tuxthing && usermod -aG tuxthing USER
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="18d1", ATTR{idProduct}=="4e40", GROUP="tuxthing", MODE="0660"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1d6b", ATTR{idProduct}=="1014", GROUP="tuxthing", MODE="0660"

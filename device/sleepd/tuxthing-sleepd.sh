@@ -13,6 +13,12 @@
 #          then back to sleep.
 #   PC reachable again (from sleep or temp) -> full wake: backlight on, timer reset.
 #
+# Clock: the Car Thing has no battery-backed clock (every power-up starts at
+# 2015-01-01 UTC). Every CLOCK_SAVE_EVERY s the time goes to CLOCK_FILE on the
+# persistent /var; at start, a clock behind the saved value is set to it. The PC
+# sets the exact time over adb whenever it connects. A clock step (PC sync,
+# restore) shifts the internal timers so it never counts as elapsed time.
+#
 # Every setting can be overridden from the environment (used by host tests).
 
 TUXTHING_PORT="${TUXTHING_PORT:-8780}"
@@ -30,6 +36,11 @@ INPUT_GLOB="${INPUT_GLOB:-/dev/input/event0 /dev/input/event1 /dev/input/event2 
 EVENT_SIZE="${EVENT_SIZE:-48}"
 STATE_DIR="${STATE_DIR:-/tmp}"
 BACKLIGHT_PROGRAM="${BACKLIGHT_PROGRAM:-backlight}"   # supervisord ALS program
+CLOCK_FILE="${CLOCK_FILE:-/var/lib/tuxthing/clock}"   # persistent (ext4 /var)
+CLOCK_SAVE_EVERY="${CLOCK_SAVE_EVERY:-300}"   # s between clock saves (eMMC: keep it rare)
+CLOCK_MIN=1420070400                  # 2015-01-01: what the clock starts at after power-up
+CLOCK_MAX=4102444800                  # 2100-01-01: anything later is a corrupt file
+CLOCK_JUMP="${CLOCK_JUMP:-120}"       # s: a loop step bigger than this is a clock step
 
 INPUT_FLAG="$STATE_DIR/tuxthing-sleepd.input"
 READERS=""
@@ -59,6 +70,40 @@ bl_off() {
     : > "$DARK_FLAG"
 }
 
+# Saved clock value, or nothing if the file is missing / corrupt / out of range.
+clock_saved() {
+    v=$(head -c 32 "$CLOCK_FILE" 2>/dev/null | tr -d ' \n\r')
+    case "$v" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#v}" -le 10 ] || return 1
+    [ "$v" -ge "$CLOCK_MIN" ] && [ "$v" -lt "$CLOCK_MAX" ] || return 1
+    echo "$v"
+}
+
+# Write the current time atomically (temp file + mv). Skips a clock that was
+# never set (still near 2015) so it can't overwrite a good saved value.
+clock_save() {
+    v=$(now)
+    case "$v" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$v" -ge $((CLOCK_MIN + 31536000)) ] || return 1
+    mkdir -p "${CLOCK_FILE%/*}" 2>/dev/null
+    echo "$v" > "$CLOCK_FILE.tmp" 2>/dev/null && mv -f "$CLOCK_FILE.tmp" "$CLOCK_FILE" 2>/dev/null
+}
+
+# Boot: if the clock is behind the saved value, set it to saved + a few seconds.
+clock_restore() {
+    saved=$(clock_saved) || { log "no saved clock"; return 0; }
+    cur=$(now)
+    [ "$cur" -lt "$saved" ] || return 0
+    target=$((saved + 5))
+    if date -u -s "@$target" >/dev/null 2>&1 || date -u -D %s -s "$target" >/dev/null 2>&1; then
+        log "clock was behind the saved time; set to $target"
+    else
+        log "clock was behind the saved time, but setting it failed"
+    fi
+}
+
 pc_reachable() {
     wget -q -T "$WGET_TIMEOUT" -O /dev/null "$HEALTH_URL" >/dev/null 2>&1
 }
@@ -70,6 +115,7 @@ cleanup() {
     done
     bl_on
     rm -f "$INPUT_FLAG"
+    clock_save
     log "exit: backlight restored"
 }
 
@@ -113,14 +159,36 @@ if [ -e "$DARK_FLAG" ] || [ "$(cat "$BACKLIGHT_DIR/brightness" 2>/dev/null)" = "
     bl_on
 fi
 
+clock_restore
+
 state=awake
 last_ok=$(now)          # boot counts as "PC seen": sleep only after SLEEP_AFTER
 last_check=0
 wake_until=0
+prev_t=$last_ok
+last_save=$last_ok
 log "started (url=$HEALTH_URL check=${CHECK_EVERY}s sleep_after=${SLEEP_AFTER}s wake_for=${WAKE_FOR}s)"
 
 while :; do
     t=$(now)
+
+    # Clock stepped (PC set it, or it went backwards): shift the timers by the
+    # step so it doesn't count as time without the PC / input.
+    step=$((t - prev_t))
+    if [ "$step" -lt 0 ] || [ "$step" -gt "$CLOCK_JUMP" ]; then
+        log "clock stepped by ${step}s"
+        last_ok=$((last_ok + step))
+        [ "$last_check" -gt 0 ] && last_check=$((last_check + step))
+        wake_until=$((wake_until + step))
+        clock_save
+        last_save=$t
+    fi
+    prev_t=$t
+
+    if [ $((t - last_save)) -ge "$CLOCK_SAVE_EVERY" ]; then
+        clock_save
+        last_save=$t
+    fi
 
     got_input=0
     if [ -s "$INPUT_FLAG" ]; then

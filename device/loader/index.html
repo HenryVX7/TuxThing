@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=800, height=480, initial-scale=1, user-scalable=no">
+<meta name="tuxthing-key" content="">
 <title>tuxthing loader</title>
 <style>
   html, body {
@@ -23,7 +24,7 @@
   #ampm { font-size: 56px; font-weight: 400; margin-left: 14px; letter-spacing: 0; color: #bbb; }
   #date { margin-top: 18px; font-size: 34px; color: #999; }
   #badge {
-    position: absolute; right: 20px; bottom: 18px;
+    position: absolute; left: 20px; top: 12px;
     padding: 7px 16px; border-radius: 18px;
     background: #1c1c1c; color: #aaa; font-size: 20px;
   }
@@ -40,14 +41,15 @@
   <div><span id="time">--:--</span><span id="ampm"></span></div>
   <div id="date"></div>
 </div>
-<div id="badge"><span id="dot"></span>Waiting for PC</div>
+<div id="badge"><span id="dot"></span>Disconnected</div>
 <script>
 (function () {
   'use strict';
   var PORT = 8780;
+  var KEY = '';
   var BASE = 'http://127.0.0.1:' + PORT;
   var HEALTH_URL = BASE + '/health';
-  var TARGET_URL = BASE + '/?device=1';
+  var TARGET_URL = BASE + '/?device=1' + (KEY ? '#k=' + KEY : '');
   var POLL_MS = 1000;
   var FETCH_TIMEOUT_MS = 900;
   var OFFSET_KEY = 'ctp.timeOffset';
@@ -56,20 +58,40 @@
   var MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
                 'August', 'September', 'October', 'November', 'December'];
 
+  // BEGIN effectiveTimeOffset (same as web/controls.js; tested there)
+  /**
+   * Offset (server - device ms) to use before the server has been heard from.
+   * The Car Thing has no battery-backed clock: after a power-up it starts at
+   * 2015-01-01, so the offset saved against that clock is ~11 years. Once the
+   * device clock is right again (the PC sets it; the sleep daemon restores it at
+   * boot), that stale offset would push the time years ahead: when the device
+   * clock looks sane (2025 or later) and the saved offset is over a year, use the
+   * device clock as is. Otherwise keep the saved offset.
+   */
+  var CLOCK_SANE_MS = 1735689600000;           // 2025-01-01T00:00:00Z
+  var STALE_OFFSET_MS = 365 * 24 * 3600 * 1000;
+  function effectiveTimeOffset(stored, deviceNowMs) {
+    if (typeof stored !== 'number' || !isFinite(stored)) return 0;
+    if (typeof deviceNowMs === 'number' && deviceNowMs >= CLOCK_SANE_MS &&
+        Math.abs(stored) > STALE_OFFSET_MS) return 0;
+    return stored;
+  }
+  // END effectiveTimeOffset
+
   function readOffset() {
+    var v;
     try {
-      var v = parseFloat(window.localStorage.getItem(OFFSET_KEY));
-      return isFinite(v) ? v : 0;
+      v = parseFloat(window.localStorage.getItem(OFFSET_KEY));
     } catch (e) {
       return 0;
     }
+    return effectiveTimeOffset(v, Date.now());
   }
 
   var elTime = document.getElementById('time');
   var elAmpm = document.getElementById('ampm');
   var elDate = document.getElementById('date');
 
-  // PC's UTC offset (minutes east), saved by the main app; the device's own TZ is UTC.
   function readTz() {
     try {
       var v = parseFloat(window.localStorage.getItem('ctp.tzOffsetMinutes'));
@@ -112,9 +134,6 @@
         if (ctrl) ctrl.abort();
         reject(new Error('timeout'));
       }, ms);
-      // no-cors: the page is a file:// (origin "null") document, so a normal CORS
-      // fetch would need Access-Control-Allow-Origin from the server. An opaque
-      // response still proves the server is reachable (network errors reject).
       var opts = { cache: 'no-store', mode: 'no-cors' };
       if (ctrl) opts.signal = ctrl.signal;
       fetch(url, opts).then(function (r) {

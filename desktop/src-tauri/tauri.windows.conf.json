@@ -1,0 +1,20 @@
+{
+  "app": {
+    "windows": [
+      {
+        "create": false,
+        "title": "TuxThing",
+        "width": 360,
+        "height": 420,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "decorations": false,
+        "shadow": true,
+        "skipTaskbar": true,
+        "alwaysOnTop": true,
+        "visible": false
+      }
+    ]
+  }
+}
