@@ -1,7 +1,13 @@
 use super::{Token, log};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    time::{Duration, Instant},
+};
 
 pub const LABEL: &str = "TuxThing Discord login";
+const KEYRING_LIMIT: Duration = Duration::from_secs(60);
+const IO_POLL: Duration = Duration::from_millis(20);
+const WORKER_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreError(pub String);
@@ -12,18 +18,41 @@ impl std::fmt::Display for StoreError {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum Found {
+    Missing,
+    Locked,
+    Login(Vec<u8>),
+}
+
+impl From<Option<Vec<u8>>> for Found {
+    fn from(blob: Option<Vec<u8>>) -> Self {
+        blob.map_or(Self::Missing, Self::Login)
+    }
+}
+
 pub trait Keyring: Send + Sync + 'static {
     fn available(&self) -> bool;
     fn read(&self) -> Result<Option<Vec<u8>>, StoreError>;
     fn write(&self, blob: &[u8]) -> Result<(), StoreError>;
-    fn delete(&self) -> Result<(), StoreError>;
+    fn delete(&self, deadline: Instant) -> Result<(), StoreError>;
+    fn read_without_prompt(&self, _deadline: Instant) -> Result<Found, StoreError> {
+        self.read().map(Found::from)
+    }
 }
 
-#[derive(Default)]
+enum Login {
+    Unread { asked: bool },
+    Held(Token),
+    Gone,
+}
+
 struct Memory {
-    token: Option<Token>,
-    generation: u64,
-    failed: bool,
+    login: Login,
+    epoch: u64,
+    change: u64,
+    write_failed: bool,
+    read_failed: bool,
 }
 
 struct Inner {
@@ -39,6 +68,36 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn timed_out() -> StoreError {
+    StoreError("timeout".into())
+}
+
+fn within_limit() -> Instant {
+    Instant::now() + KEYRING_LIMIT
+}
+
+fn lock_until<T>(mutex: &Mutex<T>, deadline: Instant) -> Option<MutexGuard<'_, T>> {
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(IO_POLL),
+        }
+    }
+}
+
+fn erase(keyring: &dyn Keyring, deadline: Instant) -> Result<(), StoreError> {
+    let deleted = keyring.delete(deadline);
+    let left = match keyring.read_without_prompt(deadline) {
+        Ok(Found::Missing) => return Ok(()),
+        Ok(Found::Locked) => StoreError("the keyring is locked".into()),
+        Ok(Found::Login(_)) => StoreError("the login is still stored".into()),
+        Err(e) => e,
+    };
+    Err(deleted.err().unwrap_or(left))
+}
+
 impl Store {
     pub fn memory() -> Self {
         Self::with_keyring(None)
@@ -47,7 +106,13 @@ impl Store {
     pub fn with_keyring(keyring: Option<Box<dyn Keyring>>) -> Self {
         Self(Arc::new(Inner {
             keyring,
-            memory: Mutex::default(),
+            memory: Mutex::new(Memory {
+                login: Login::Unread { asked: false },
+                epoch: 0,
+                change: 0,
+                write_failed: false,
+                read_failed: false,
+            }),
             io: Mutex::default(),
         }))
     }
@@ -70,17 +135,7 @@ impl Store {
     }
 
     pub fn keyring(&self) -> bool {
-        self.available() && !lock(&self.0.memory).failed
-    }
-
-    fn fail(&self, action: &str, error: &StoreError) {
-        let mut memory = lock(&self.0.memory);
-        if !memory.failed {
-            memory.failed = true;
-            log(format_args!(
-                "keyring {action} failed ({error}); keeping the login in memory only"
-            ));
-        }
+        self.available() && !lock(&self.0.memory).write_failed
     }
 
     async fn blocking<T: Send + 'static>(
@@ -88,6 +143,9 @@ impl Store {
         work: impl FnOnce(&Store, &dyn Keyring) -> T + Send + 'static,
         fallback: T,
     ) -> T {
+        if !self.available() {
+            return fallback;
+        }
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             let _io = lock(&store.0.io);
@@ -100,98 +158,157 @@ impl Store {
         .expect("keyring worker panicked")
     }
 
-    pub async fn get(&self) -> Option<Token> {
-        let generation = {
-            let memory = lock(&self.0.memory);
-            if memory.token.is_some() || memory.failed || !self.available() {
-                return memory.token.clone();
-            }
-            memory.generation
+    pub fn login(&self) -> (u64, Option<Token>) {
+        let memory = lock(&self.0.memory);
+        let token = match &memory.login {
+            Login::Held(token) => Some(token.clone()),
+            _ => None,
         };
-        let loaded = self
-            .blocking(
-                |store, keyring| {
-                    if lock(&store.0.memory).failed {
-                        return None;
-                    }
-                    match keyring.read() {
-                        Ok(Some(blob)) => {
-                            let token = Token::parse(&blob);
-                            if token.is_none() {
-                                log("stored login unreadable");
-                            }
-                            token
-                        }
-                        Ok(None) => None,
-                        Err(e) => {
-                            store.fail("read", &e);
-                            None
-                        }
-                    }
-                },
-                None,
-            )
-            .await;
-        let mut memory = lock(&self.0.memory);
-        if memory.generation == generation && memory.token.is_none() {
-            memory.token = loaded;
+        (memory.epoch, token)
+    }
+
+    pub fn logged_in(&self) -> bool {
+        matches!(lock(&self.0.memory).login, Login::Held(_))
+    }
+
+    pub async fn get(&self) -> Option<Token> {
+        if matches!(lock(&self.0.memory).login, Login::Unread { .. }) {
+            self.blocking(|store, keyring| store.load(keyring), ())
+                .await;
         }
-        memory.token.clone()
+        self.login().1
+    }
+
+    fn load(&self, keyring: &dyn Keyring) {
+        let (change, may_prompt) = {
+            let mut memory = lock(&self.0.memory);
+            let change = memory.change;
+            let Login::Unread { asked } = &mut memory.login else {
+                return;
+            };
+            (change, !std::mem::replace(asked, true))
+        };
+        let found = if may_prompt {
+            keyring.read().map(Found::from)
+        } else {
+            keyring.read_without_prompt(within_limit())
+        };
+        let mut memory = lock(&self.0.memory);
+        if memory.change != change {
+            return;
+        }
+        match found {
+            Ok(Found::Login(blob)) => {
+                memory.login = match Token::parse(&blob) {
+                    Some(token) => Login::Held(token),
+                    None => {
+                        log("stored login unreadable");
+                        Login::Gone
+                    }
+                }
+            }
+            Ok(Found::Missing | Found::Locked) => {}
+            Err(e) => {
+                if !std::mem::replace(&mut memory.read_failed, true) {
+                    log(format_args!(
+                        "keyring read failed ({e}); trying again later"
+                    ));
+                }
+            }
+        }
     }
 
     pub async fn set(&self, token: &Token) {
-        let generation = {
+        let (epoch, _) = self.login();
+        self.log_in(epoch, token).await;
+    }
+
+    pub async fn log_in(&self, epoch: u64, token: &Token) -> bool {
+        self.keep(epoch, token, true).await
+    }
+
+    pub async fn renew(&self, epoch: u64, token: &Token) -> bool {
+        self.keep(epoch, token, false).await
+    }
+
+    async fn keep(&self, epoch: u64, token: &Token, new_login: bool) -> bool {
+        let change = {
             let mut memory = lock(&self.0.memory);
-            memory.token = Some(token.clone());
-            memory.generation += 1;
-            memory.generation
+            if memory.epoch != epoch {
+                return false;
+            }
+            memory.login = Login::Held(token.clone());
+            memory.epoch += u64::from(new_login);
+            memory.change += 1;
+            memory.change
         };
-        if !self.available() {
-            return;
-        }
         let blob = token.to_json();
-        self.blocking(
-            move |store, keyring| {
-                let (current, failed) = {
-                    let memory = lock(&store.0.memory);
-                    (memory.generation, memory.failed)
-                };
-                if current != generation {
-                    return;
-                }
-                if !failed {
-                    match keyring.write(&blob) {
-                        Ok(()) => return,
-                        Err(e) => store.fail("write", &e),
-                    }
-                }
-                let _ = keyring.delete();
-            },
-            (),
-        )
-        .await;
+        self.blocking(move |store, keyring| store.save(keyring, change, &blob), ())
+            .await;
+        true
+    }
+
+    fn save(&self, keyring: &dyn Keyring, change: u64, blob: &[u8]) {
+        let write_failed = {
+            let memory = lock(&self.0.memory);
+            if memory.change != change {
+                return;
+            }
+            memory.write_failed
+        };
+        if !write_failed {
+            let Err(e) = keyring.write(blob) else {
+                return;
+            };
+            lock(&self.0.memory).write_failed = true;
+            log(format_args!(
+                "keyring write failed ({e}); keeping the login in memory only"
+            ));
+        }
+        let _ = keyring.delete(within_limit());
+    }
+
+    pub async fn reject(&self, epoch: u64) -> Result<(), StoreError> {
+        self.clear(Some(epoch), within_limit()).await
     }
 
     pub async fn delete(&self) -> Result<(), StoreError> {
-        let generation = {
+        self.delete_by(within_limit()).await
+    }
+
+    pub async fn delete_by(&self, deadline: Instant) -> Result<(), StoreError> {
+        self.clear(None, deadline).await
+    }
+
+    async fn clear(&self, only: Option<u64>, deadline: Instant) -> Result<(), StoreError> {
+        let change = {
             let mut memory = lock(&self.0.memory);
-            memory.token = None;
-            memory.generation += 1;
-            memory.generation
+            if only.is_some_and(|epoch| epoch != memory.epoch) {
+                return Ok(());
+            }
+            memory.login = Login::Gone;
+            memory.epoch += u64::from(only.is_none());
+            memory.change += 1;
+            memory.change
         };
         if !self.available() {
             return Ok(());
         }
-        self.blocking(
-            move |store, keyring| {
-                if lock(&store.0.memory).generation != generation {
-                    return Ok(());
-                }
-                keyring.delete().inspect_err(|e| store.fail("delete", e))
-            },
-            Ok(()),
-        )
-        .await
+        let store = self.clone();
+        let erased = tokio::task::spawn_blocking(move || {
+            let _io = lock_until(&store.0.io, deadline).ok_or_else(timed_out)?;
+            if lock(&store.0.memory).change != change {
+                return Ok(());
+            }
+            match store.0.keyring.as_deref() {
+                Some(keyring) => erase(keyring, deadline),
+                None => Ok(()),
+            }
+        });
+        match tokio::time::timeout_at((deadline + WORKER_GRACE).into(), erased).await {
+            Ok(result) => result.expect("keyring worker panicked"),
+            Err(_) => Err(timed_out()),
+        }
     }
 }
 
@@ -241,13 +358,29 @@ impl SecretTool {
             })
     }
 
-    fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<(i32, Vec<u8>), StoreError> {
+    fn run(
+        &self,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        deadline: Instant,
+    ) -> Result<(i32, Vec<u8>), StoreError> {
         use std::io::{Read, Write};
         use std::process::{Command, Stdio};
+        let limit = self
+            .timeout
+            .min(deadline.saturating_duration_since(Instant::now()));
+        if limit.is_zero() {
+            return Err(timed_out());
+        }
         let program = self
             .resolve()
             .ok_or_else(|| StoreError("secret-tool missing".into()))?;
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        #[cfg(target_os = "linux")]
+        if matches!(args.first(), Some(&("lookup" | "search"))) {
+            end_with_service(&mut command);
+        }
+        let mut child = command
             .args(args)
             .args(&self.attributes)
             .stdin(if stdin.is_some() {
@@ -270,17 +403,29 @@ impl SecretTool {
             }
             out
         });
-        let status = match wait(&mut child, self.timeout) {
+        let status = match wait(&mut child, limit) {
             Some(status) => status,
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
-                return Err(StoreError("timeout".into()));
+                return Err(timed_out());
             }
         };
         let out = reader.join().unwrap_or_default();
         Ok((status.code().unwrap_or(-1), out))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn end_with_service(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 }
 
@@ -317,7 +462,7 @@ impl Keyring for SecretTool {
     }
 
     fn read(&self) -> Result<Option<Vec<u8>>, StoreError> {
-        let (code, out) = self.run(&["lookup"], None)?;
+        let (code, out) = self.run(&["lookup"], None, within_limit())?;
         if code != 0 || out.iter().all(u8::is_ascii_whitespace) {
             return Ok(None);
         }
@@ -326,20 +471,32 @@ impl Keyring for SecretTool {
 
     fn write(&self, blob: &[u8]) -> Result<(), StoreError> {
         let label = format!("--label={LABEL}");
-        match self.run(&["store", &label], Some(blob))? {
+        match self.run(&["store", &label], Some(blob), within_limit())? {
             (0, _) => Ok(()),
             (code, _) => Err(StoreError(format!("exit status {code}"))),
         }
     }
 
-    fn delete(&self) -> Result<(), StoreError> {
-        if !self.available() {
-            return Ok(());
-        }
-        match self.run(&["clear"], None)? {
+    fn delete(&self, deadline: Instant) -> Result<(), StoreError> {
+        match self.run(&["clear"], None, deadline)? {
             (0, _) => Ok(()),
             (code, _) => Err(StoreError(format!("exit status {code}"))),
         }
+    }
+
+    fn read_without_prompt(&self, deadline: Instant) -> Result<Found, StoreError> {
+        let (code, out) = self.run(&["search"], None, deadline)?;
+        if code != 0 {
+            return Err(StoreError(format!("exit status {code}")));
+        }
+        if out.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Found::Missing);
+        }
+        Ok(out
+            .split(|byte| *byte == b'\n')
+            .find_map(|line| line.strip_prefix(b"secret = "))
+            .filter(|secret| !secret.iter().all(u8::is_ascii_whitespace))
+            .map_or(Found::Locked, |secret| Found::Login(secret.to_vec())))
     }
 }
 
@@ -417,7 +574,7 @@ impl Keyring for CredentialManager {
         Ok(())
     }
 
-    fn delete(&self) -> Result<(), StoreError> {
+    fn delete(&self, _: Instant) -> Result<(), StoreError> {
         use windows_sys::Win32::{
             Foundation::ERROR_NOT_FOUND,
             Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW},
@@ -465,7 +622,7 @@ mod tests {
             *lock(&self.0.blob) = Some(blob.to_vec());
             Ok(())
         }
-        fn delete(&self) -> Result<(), StoreError> {
+        fn delete(&self, _: Instant) -> Result<(), StoreError> {
             self.0.deletes.fetch_add(1, Ordering::SeqCst);
             if self.0.fail_delete.load(Ordering::SeqCst) {
                 return Err(StoreError("error 5".into()));
@@ -522,13 +679,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_failure_falls_back_to_memory() {
+    async fn a_failed_read_is_tried_again() {
         let fake = Arc::new(Fake::default());
         fake.fail_read.store(true, Ordering::SeqCst);
+        *lock(&fake.blob) = Some(token("acc").to_json());
         let s = store(&fake);
         assert_eq!(s.get().await, None);
-        assert!(!s.keyring());
-        s.set(&token("acc")).await;
+        assert!(s.keyring());
+        fake.fail_read.store(false, Ordering::SeqCst);
         assert_eq!(s.get().await, Some(token("acc")));
     }
 
@@ -543,6 +701,26 @@ mod tests {
         fake.fail_delete.store(false, Ordering::SeqCst);
         assert_eq!(s.delete().await, Ok(()));
         assert_eq!(fake.deletes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_login_changed_meanwhile_is_neither_renewed_nor_rejected() {
+        let fake = Arc::new(Fake::default());
+        let s = store(&fake);
+        s.set(&token("old")).await;
+        let (seen, _) = s.login();
+        assert!(s.renew(seen, &token("renewed")).await);
+        assert!(s.log_in(seen, &token("new")).await);
+        assert!(!s.renew(seen, &token("late")).await);
+        assert_eq!(s.reject(seen).await, Ok(()));
+        assert_eq!(s.get().await, Some(token("new")));
+        assert_eq!(store(&fake).get().await, Some(token("new")));
+        let (seen, _) = s.login();
+        assert_eq!(s.delete().await, Ok(()));
+        assert!(!s.renew(seen, &token("late")).await);
+        assert!(!s.log_in(seen, &token("late")).await);
+        assert_eq!(s.get().await, None);
+        assert_eq!(*lock(&fake.blob), None);
     }
 
     #[tokio::test]
@@ -565,6 +743,62 @@ mod tests {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
+        }
+
+        fn tool_script(script: &str) -> (Dir, std::path::PathBuf) {
+            let dir = std::env::temp_dir()
+                .join(format!("tt-secret-{}", super::super::super::ipc::nonce()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let tool = dir.join("secret-tool");
+            std::fs::write(&tool, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (Dir(dir), tool)
+        }
+
+        const LOCKED: &str =
+            "printf '[/12]\\nlabel = TuxThing Discord login\\ncreated = 2026-12-21 10:00:00\\n'";
+        const UNLOCKED: &str = r#"printf '[/12]\nlabel = TuxThing Discord login\nsecret = {"access_token":"acc-1","refresh_token":"ref","expires_at":10000000000.0}\ncreated = 2026-12-21 10:00:00\n'"#;
+
+        #[tokio::test]
+        async fn delete_checks_that_the_entry_is_gone() {
+            for (clear, search, removed) in [
+                ("exit 0", LOCKED, false),
+                ("exit 1", LOCKED, false),
+                ("exit 0", UNLOCKED, false),
+                ("exit 0", "exit 1", false),
+                ("exit 1", "exit 0", true),
+                ("exit 0", "exit 0", true),
+            ] {
+                let script = format!("case \"$1\" in clear) {clear} ;; search) {search} ;; esac");
+                let (_dir, tool) = tool_script(&script);
+                let s = Store::with_keyring(Some(Box::new(SecretTool::with_tool(&tool, "123"))));
+                let result = s.delete().await;
+                assert_eq!(result.is_ok(), removed, "{clear} / {search}: {result:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn only_the_first_read_may_prompt() {
+            let (dir, tool) = tool_script("");
+            let state = dir.0.join("state");
+            let argv = dir.0.join("argv.log");
+            let script = format!(
+                "#!/bin/sh\necho \"$1\" >> {}\ncase \"$1\" in lookup) exit 1 ;; search) . {} ;; esac\n",
+                argv.display(),
+                state.display()
+            );
+            std::fs::write(&tool, script).unwrap();
+            std::fs::write(&state, LOCKED).unwrap();
+            let s = Store::with_keyring(Some(Box::new(SecretTool::with_tool(&tool, "123"))));
+            for _ in 0..3 {
+                assert_eq!(s.get().await, None);
+            }
+            std::fs::write(&state, UNLOCKED).unwrap();
+            assert_eq!(s.get().await, Some(token("acc-1")));
+            assert_eq!(
+                std::fs::read_to_string(&argv).unwrap(),
+                "lookup\nsearch\nsearch\nsearch\n"
+            );
         }
 
         fn fake_tool(fail_store: bool) -> (Dir, std::path::PathBuf) {

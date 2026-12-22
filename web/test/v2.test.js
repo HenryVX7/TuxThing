@@ -264,6 +264,15 @@ test('mic badge + toast on change only (not first state)', () => {
   assert.strictEqual(ctl.render(T0 + 5100).micMuted, false);
 });
 
+test('a mic that is away for one state brings no toast back', () => {
+  const ctl = setup({ state: { mic: { present: true, muted: true } } });
+  ctl.onMessage(mkState({ mic: { present: false, muted: false } }), T0 + 5000);
+  ctl.onMessage(mkState({ mic: { present: true, muted: true } }), T0 + 5100);
+  const r = ctl.render(T0 + 5100);
+  assert.strictEqual(r.toast, null);
+  assert.strictEqual(r.micMuted, true);
+});
+
 test('server toast and macro_result toasts', () => {
   const ctl = setup();
   ctl.onMessage({ type: 'toast', text: 'Mic not connected' }, T0);

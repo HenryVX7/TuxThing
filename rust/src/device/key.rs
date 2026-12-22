@@ -34,6 +34,10 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+pub fn fingerprint(bytes: &[u8]) -> String {
+    hex(&digest::digest(&digest::SHA256, bytes).as_ref()[..ID_BYTES])
+}
+
 impl Secret {
     pub fn generate() -> Result<Self> {
         let mut bytes = [0; KEY_BYTES];
@@ -52,7 +56,7 @@ impl Secret {
     }
 
     pub fn id(&self) -> String {
-        hex(&digest::digest(&digest::SHA256, &self.0).as_ref()[..ID_BYTES])
+        fingerprint(&self.0)
     }
 }
 

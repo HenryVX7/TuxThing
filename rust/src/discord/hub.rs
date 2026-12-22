@@ -1,20 +1,23 @@
 use super::{
     Avatar, Client, Error, HttpEndpoint, Kind, Link, MAX_CHANNEL_NAME, MAX_CHANNELS, MAX_ID_LEN,
-    Message, Mock, NOT_CONFIGURED, Options, Status, Store, TOKEN_URL, Voice, log, user_agent,
+    Message, Mock, NOT_CONFIGURED, Options, Status, Store, StoreError, TOKEN_URL, Voice,
+    keyring_kept_login, log, user_agent,
 };
 use crate::config;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
+    time::timeout_at,
 };
 
 pub const BATCH: Duration = Duration::from_millis(50);
+pub const FORGET_LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Want {
@@ -35,7 +38,28 @@ impl Want {
     }
 }
 
-pub type Factory = Arc<dyn Fn(&Want, Avatar) -> Option<Voice> + Send + Sync>;
+pub type Factory = Arc<dyn Fn(&Want, &Stores, Avatar) -> Option<Voice> + Send + Sync>;
+
+pub struct Stores {
+    make: Box<dyn Fn(&str) -> Store + Send + Sync>,
+    open: Mutex<HashMap<String, Store>>,
+}
+
+impl Stores {
+    pub fn new(make: impl Fn(&str) -> Store + Send + Sync + 'static) -> Self {
+        Self {
+            make: Box::new(make),
+            open: Mutex::default(),
+        }
+    }
+
+    pub fn open(&self, client_id: &str) -> Store {
+        lock(&self.open)
+            .entry(client_id.to_owned())
+            .or_insert_with(|| (self.make)(client_id))
+            .clone()
+    }
+}
 
 #[derive(Clone)]
 pub struct Reply {
@@ -64,6 +88,19 @@ struct Running {
 struct Current {
     running: Option<Running>,
     generation: u64,
+    client_id: Option<String>,
+    abandoned: BTreeSet<String>,
+}
+
+impl Current {
+    fn use_client_id(&mut self, id: &str) -> bool {
+        if id.is_empty() || self.client_id.as_deref() == Some(id) {
+            return false;
+        }
+        self.abandoned.remove(id);
+        let previous = self.client_id.replace(id.to_owned());
+        previous.is_some_and(|old| self.abandoned.insert(old))
+    }
 }
 
 type Change = (Option<u8>, Option<bool>, Vec<Reply>);
@@ -76,11 +113,13 @@ struct Users {
 
 struct Inner {
     factory: Factory,
+    stores: Stores,
     avatar: Avatar,
     forced_demo: bool,
     current: Mutex<Current>,
     published: watch::Sender<Value>,
     auth: tokio::sync::Mutex<()>,
+    forgets: watch::Sender<u64>,
     actions: tokio::sync::Mutex<()>,
     users: Mutex<Users>,
 }
@@ -97,14 +136,14 @@ fn off() -> Value {
 }
 
 pub fn default_factory() -> Factory {
-    Arc::new(|want, avatar| match want {
+    Arc::new(|want, stores, avatar| match want {
         Want::Off => None,
         Want::Demo => Some(Voice::Mock(Mock::default())),
         Want::Client(id) => {
             let endpoint = HttpEndpoint::new(TOKEN_URL, user_agent(env!("CARGO_PKG_VERSION")));
             Some(Voice::Real(Client::new(
                 Options::new(id.clone()),
-                Store::platform(id),
+                stores.open(id),
                 Arc::new(endpoint),
                 avatar,
             )))
@@ -113,21 +152,28 @@ pub fn default_factory() -> Factory {
 }
 
 impl Hub {
-    pub fn new(factory: Factory, avatar: Avatar, forced_demo: bool) -> Self {
+    pub fn new(factory: Factory, stores: Stores, avatar: Avatar, forced_demo: bool) -> Self {
         Self(Arc::new(Inner {
             factory,
+            stores,
             avatar,
             forced_demo,
             current: Mutex::default(),
             published: watch::Sender::new(off()),
             auth: tokio::sync::Mutex::new(()),
+            forgets: watch::Sender::new(0),
             actions: tokio::sync::Mutex::new(()),
             users: Mutex::default(),
         }))
     }
 
     pub fn with_default_factory(avatar: Avatar, forced_demo: bool) -> Self {
-        Self::new(default_factory(), avatar, forced_demo)
+        Self::new(
+            default_factory(),
+            Stores::new(Store::platform),
+            avatar,
+            forced_demo,
+        )
     }
 
     pub fn subscribe(&self) -> watch::Receiver<Value> {
@@ -162,6 +208,22 @@ impl Hub {
             Want::from_settings(settings)
         };
         let mut current = lock(&self.0.current);
+        if !self.0.forced_demo && current.use_client_id(&settings.client_id) {
+            let hub = self.clone();
+            tokio::spawn(async move {
+                let disconnected = hub.disconnected();
+                let _serial = hub.0.auth.lock().await;
+                tokio::select! {
+                    biased;
+                    () = disconnected => {}
+                    result = hub.forget_abandoned(Instant::now() + FORGET_LIMIT) => {
+                        if let Err(e) = result {
+                            log(format_args!("removing the previous login failed ({e})"));
+                        }
+                    }
+                }
+            });
+        }
         let running = current.running.as_ref().map(|r| &r.want);
         if running == Some(&want) || (running.is_none() && want == Want::Off) {
             return;
@@ -174,7 +236,7 @@ impl Hub {
         lock(&self.0.users).pending.clear();
         current.generation += 1;
         if want != Want::Off {
-            match (self.0.factory)(&want, self.0.avatar.clone()) {
+            match (self.0.factory)(&want, &self.0.stores, self.0.avatar.clone()) {
                 Some(voice) => {
                     let voice = Arc::new(voice);
                     voice.start();
@@ -237,20 +299,62 @@ impl Hub {
         }
     }
 
+    fn disconnected(&self) -> impl Future<Output = ()> + Send + use<> {
+        let mut forgets = self.0.forgets.subscribe();
+        async move {
+            let _ = forgets.changed().await;
+        }
+    }
+
     pub async fn authorize(&self) -> Result<Value, Error> {
+        let disconnected = self.disconnected();
         let _serial = self.0.auth.lock().await;
         let voice = self.voice().ok_or_else(|| Error::new(NOT_CONFIGURED))?;
         log("connect requested");
-        voice.authorize().await?;
+        voice.authorize_unless(disconnected).await?;
         Ok(self.status())
     }
 
     pub async fn forget(&self) -> Result<Value, Error> {
-        let _serial = self.0.auth.lock().await;
-        let voice = self.voice().ok_or_else(|| Error::new(NOT_CONFIGURED))?;
-        log("disconnect requested");
-        voice.forget().await?;
+        self.forget_within(FORGET_LIMIT).await
+    }
+
+    pub async fn forget_within(&self, limit: Duration) -> Result<Value, Error> {
+        let deadline = Instant::now() + limit;
+        self.0.forgets.send_modify(|count| *count += 1);
+        let _serial = timeout_at(deadline.into(), self.0.auth.lock()).await;
+        let voice = self.voice();
+        let client_id = lock(&self.0.current).client_id.clone();
+        let current = match (voice, client_id) {
+            (Some(voice), _) => {
+                log("disconnect requested");
+                voice.forget(deadline).await
+            }
+            (None, Some(id)) => {
+                log("disconnect requested while off");
+                let store = self.0.stores.open(&id);
+                store.delete_by(deadline).await.map_err(keyring_kept_login)
+            }
+            (None, None) => return Err(Error::new(NOT_CONFIGURED)),
+        };
+        let abandoned = self.forget_abandoned(deadline).await;
+        current?;
+        abandoned.map_err(keyring_kept_login)?;
         Ok(self.status())
+    }
+
+    async fn forget_abandoned(&self, deadline: Instant) -> Result<(), StoreError> {
+        let ids = lock(&self.0.current).abandoned.clone();
+        let mut result = Ok(());
+        for id in ids {
+            match self.0.stores.open(&id).delete_by(deadline).await {
+                Ok(()) => {
+                    lock(&self.0.current).abandoned.remove(&id);
+                }
+                Err(e) => result = Err(e),
+            }
+        }
+        result
     }
 
     fn call_for(&self, cap: fn(&super::Caps) -> bool) -> Option<(Arc<Voice>, Kind)> {

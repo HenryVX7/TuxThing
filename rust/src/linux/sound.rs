@@ -280,7 +280,29 @@ impl Sound {
         prefs: &AudioPrefs,
     ) -> Result<Audio> {
         let toggle = action == Some(AudioAction::ToggleMic);
-        let player = prefs.knob_player(player);
+        let mic = microphone(prefs, toggle).or_else(|e| {
+            if toggle {
+                microphone(prefs, false)
+            } else {
+                Err(e)
+            }
+        });
+        let mut audio = match self.adjusted(prefs.knob_player(player), action) {
+            Err(_) if mic.is_ok() && (toggle || action.is_none()) => Audio::default(),
+            result => result?,
+        };
+        match mic {
+            Ok((label, muted)) => {
+                audio.mic_present = true;
+                audio.mic_name = label;
+                audio.mic_muted = muted;
+            }
+            Err(_) => audio.mic_name = prefs.mic_match.trim().to_owned(),
+        }
+        Ok(audio)
+    }
+
+    fn adjusted(&mut self, player: Option<&Player>, action: Option<AudioAction>) -> Result<Audio> {
         let (target, mut audio) = self.output(player)?;
         match action {
             Some(AudioAction::Step(delta)) if delta != 0 => {
@@ -296,20 +318,6 @@ impl Sound {
                 audio = self.output(player)?.1;
             }
             _ => {}
-        }
-        match microphone(prefs, toggle).or_else(|e| {
-            if toggle {
-                microphone(prefs, false)
-            } else {
-                Err(e)
-            }
-        }) {
-            Ok((label, muted)) => {
-                audio.mic_present = true;
-                audio.mic_name = label;
-                audio.mic_muted = muted;
-            }
-            Err(_) => audio.mic_name = prefs.mic_match.trim().to_owned(),
         }
         Ok(audio)
     }

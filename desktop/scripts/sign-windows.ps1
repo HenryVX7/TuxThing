@@ -40,8 +40,13 @@ $TimestampServers = @(
 )
 
 function Get-SigningCertificate {
-    Get-ChildItem -Path Cert:\CurrentUser\My -CodeSigningCert |
-        Where-Object { $_.Subject -eq $Subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) } |
+    # Not -CodeSigningCert: in Windows PowerShell 5.1 it skips certificates whose key is in a CNG
+    # provider, which New-SelfSignedCertificate uses. Check the Code Signing EKU directly instead.
+    Get-ChildItem -Path Cert:\CurrentUser\My |
+        Where-Object {
+            $_.Subject -eq $Subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) -and
+            (@($_.EnhancedKeyUsageList | ForEach-Object { $_.ObjectId }) -contains '1.3.6.1.5.5.7.3.3')
+        } |
         Sort-Object -Property NotBefore -Descending |
         Select-Object -First 1
 }

@@ -8,15 +8,15 @@ mod scenarios;
 mod store;
 
 pub use client::{Client, Options};
-pub use hub::{Factory, Hub, Reply, Want, default_factory};
-pub use ipc::{Conn, IpcError, default_paths};
+pub use hub::{Factory, Hub, Reply, Stores, Want, default_factory};
+pub use ipc::{Conn, IpcError, Owner, default_paths};
 pub use mock::Mock;
 pub use oauth::{HttpEndpoint, TOKEN_URL, Token, TokenEndpoint, pkce_pair, user_agent};
-pub use store::{Keyring, Store, StoreError};
+pub use store::{Found, Keyring, Store, StoreError};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{fmt, sync::Arc};
+use std::{fmt, sync::Arc, time::Instant};
 use tokio::sync::watch;
 
 pub const SCOPES: [&str; 2] = ["rpc", "identify"];
@@ -217,6 +217,13 @@ fn log(message: impl fmt::Display) {
     eprintln!("Discord: {message}");
 }
 
+fn keyring_kept_login(error: StoreError) -> Error {
+    log(format_args!("removing the stored login failed ({error})"));
+    Error::new(
+        "Disconnected, but the saved Discord login could not be removed from the keyring. Unlock the keyring and disconnect again.",
+    )
+}
+
 pub enum Voice {
     Real(Client),
     Mock(Mock),
@@ -269,9 +276,12 @@ impl Voice {
         }
     }
 
-    pub async fn authorize(&self) -> Result<(), Error> {
+    pub async fn authorize_unless(&self, cancelled: impl Future<Output = ()>) -> Result<(), Error> {
         match self {
-            Self::Real(c) => c.authorize(client::AUTHORIZE_TIMEOUT).await,
+            Self::Real(c) => {
+                c.authorize_unless(client::AUTHORIZE_TIMEOUT, cancelled)
+                    .await
+            }
             Self::Mock(m) => {
                 m.authorize();
                 Ok(())
@@ -279,9 +289,9 @@ impl Voice {
         }
     }
 
-    pub async fn forget(&self) -> Result<(), Error> {
+    pub async fn forget(&self, deadline: Instant) -> Result<(), Error> {
         match self {
-            Self::Real(c) => c.forget().await,
+            Self::Real(c) => c.forget(deadline).await,
             Self::Mock(m) => {
                 m.forget();
                 Ok(())

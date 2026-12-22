@@ -69,9 +69,27 @@ pub fn command(args: &[&str]) -> Command {
     command.args(args).stdin(Stdio::null()).kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
+    #[cfg(target_os = "linux")]
+    end_with_parent(&mut command);
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     command
+}
+
+#[cfg(target_os = "linux")]
+fn end_with_parent(command: &mut Command) {
+    let parent = std::process::id();
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != parent {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+    }
 }
 
 const STATUS_MARK: &str = "__tuxthing_status=";
@@ -125,7 +143,15 @@ impl Runner for PlatformTools {
                 args[3] = with_status(&args[3]);
             }
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let output = timeout(limit, command(&args).output())
+            let child = command(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            #[cfg(windows)]
+            let _job = child
+                .raw_handle()
+                .and_then(|process| end_with_service(process).ok());
+            let output = timeout(limit, child.wait_with_output())
                 .await
                 .map_err(|_| {
                     io::Error::new(
@@ -264,6 +290,10 @@ impl Adb {
         if self.server.started.load(Ordering::Acquire) {
             return;
         }
+        self.launch().await;
+    }
+
+    async fn launch(&self) {
         match self
             .runner
             .run(vec!["start-server".into()], START_TIMEOUT)
@@ -276,6 +306,21 @@ impl Adb {
             Err(error) => log::warn!("Car Thing: adb start-server: {error}"),
         }
         self.server.started.store(true, Ordering::Release);
+    }
+
+    pub async fn restart_server(&self) -> Result<()> {
+        let _starting = self.server.starting.lock().await;
+        self.server_lost();
+        let killed = self
+            .runner
+            .run(vec!["kill-server".into()], COMMAND_TIMEOUT)
+            .await;
+        self.launch().await;
+        let output = killed.context("adb kill-server")?;
+        if !output.success {
+            return Err(anyhow!("adb kill-server: {}", output.message()));
+        }
+        Ok(())
     }
 
     pub fn server_lost(&self) {
@@ -305,6 +350,9 @@ impl Adb {
             .await?;
         let mut listing = Listing::parse(&output.stdout);
         listing.restarted = output.server_started();
+        for entry in &listing.entries {
+            tuxthing::logs::hide_serial(&entry.serial);
+        }
         Ok(listing)
     }
 

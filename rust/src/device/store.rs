@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs::{self, File, TryLockError},
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -9,10 +9,11 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tuxthing::config;
 
-use super::key::Secret;
+use super::key::{Secret, fingerprint};
 
 const ENROLLED_FILE: &str = "enrolled-devices.json";
 const PENDING_FILE: &str = "pending-installs.json";
+const STATE_LOCK: &str = "state.lock";
 const VERSION: u32 = 1;
 const ENROLLED_VERSION: u32 = 2;
 const ENROLLED_MAX: usize = 50;
@@ -75,6 +76,49 @@ pub struct Store {
     dir: PathBuf,
 }
 
+#[derive(Debug)]
+struct Locked(File);
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+#[derive(Debug)]
+pub struct InstallLock {
+    serial: String,
+    _file: Locked,
+}
+
+impl InstallLock {
+    pub fn serial(&self) -> &str {
+        &self.serial
+    }
+}
+
+#[cfg(unix)]
+fn create_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -109,6 +153,35 @@ impl Store {
 
     fn pending_path(&self) -> PathBuf {
         self.dir.join(PENDING_FILE)
+    }
+
+    fn lock_file(&self, name: &str) -> Result<(File, PathBuf)> {
+        create_dir(&self.dir).with_context(|| format!("cannot create {}", self.dir.display()))?;
+        let path = self.dir.join(name);
+        let file = open_lock(&path).with_context(|| format!("cannot open {}", path.display()))?;
+        Ok((file, path))
+    }
+
+    pub fn try_lock_install(&self, serial: &str) -> Result<Option<InstallLock>> {
+        let name = format!("install-{}.lock", fingerprint(serial.as_bytes()));
+        let (file, path) = self.lock_file(&name)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(InstallLock {
+                serial: serial.to_owned(),
+                _file: Locked(file),
+            })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => {
+                Err(error).with_context(|| format!("cannot lock {}", path.display()))
+            }
+        }
+    }
+
+    fn changing(&self) -> Result<Locked> {
+        let (file, path) = self.lock_file(STATE_LOCK)?;
+        file.lock()
+            .with_context(|| format!("cannot lock {}", path.display()))?;
+        Ok(Locked(file))
     }
 
     pub fn devices(&self) -> Result<BTreeMap<String, Credential>> {
@@ -164,6 +237,7 @@ impl Store {
     }
 
     pub fn enroll(&self, serial: &str) -> Result<bool> {
+        let _changing = self.changing()?;
         let mut devices = self.devices()?;
         Self::admit(&devices, serial)?;
         if devices.contains_key(serial) {
@@ -175,13 +249,26 @@ impl Store {
     }
 
     pub fn enroll_with_key(&self, serial: &str, secret: &Secret) -> Result<()> {
+        let _changing = self.changing()?;
         let mut devices = self.devices()?;
         Self::admit(&devices, serial)?;
         devices.insert(serial.to_owned(), Credential::Key(secret.clone()));
         self.save_devices(&devices)
     }
 
+    pub fn renew_key(&self, serial: &str, secret: &Secret) -> Result<bool> {
+        let _changing = self.changing()?;
+        let mut devices = self.devices()?;
+        let Some(credential) = devices.get_mut(serial) else {
+            return Ok(false);
+        };
+        *credential = Credential::Key(secret.clone());
+        self.save_devices(&devices)?;
+        Ok(true)
+    }
+
     pub fn forget(&self, serial: &str) -> Result<bool> {
+        let _changing = self.changing()?;
         let mut devices = self.devices()?;
         if devices.remove(serial).is_none() {
             return Ok(false);
@@ -200,6 +287,7 @@ impl Store {
     }
 
     pub fn set_pending(&self, serial: &str, pending: Pending) -> Result<()> {
+        let _changing = self.changing()?;
         let mut journal: Journal = read(&self.pending_path()).unwrap_or_default();
         journal.version = VERSION;
         journal.devices.insert(serial.to_owned(), pending);
@@ -207,6 +295,7 @@ impl Store {
     }
 
     pub fn clear_pending(&self, serial: &str) -> Result<()> {
+        let _changing = self.changing()?;
         let mut journal: Journal = read(&self.pending_path()).unwrap_or_default();
         if journal.devices.remove(serial).is_none() {
             return Ok(());
@@ -350,6 +439,46 @@ pub mod tests {
         )
         .unwrap();
         assert_eq!(store.devices().unwrap()["SB1"], Credential::Pending);
+    }
+
+    #[test]
+    fn concurrent_changes_from_several_stores_are_all_kept() {
+        let scratch = Scratch::new("concurrent");
+        let pending = Pending {
+            transport: Some(1),
+            mount: Mount::Ro,
+            phase: Phase::Installing,
+            slot: None,
+        };
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let store = Store::new(&scratch.0);
+                let pending = pending.clone();
+                scope.spawn(move || {
+                    for n in 0..5 {
+                        let serial = format!("SB{worker}{n}");
+                        assert!(store.enroll(&serial).unwrap());
+                        store.set_pending(&serial, pending.clone()).unwrap();
+                    }
+                });
+            }
+        });
+        let store = Store::new(&scratch.0);
+        assert_eq!(store.enrolled().unwrap().len(), 40);
+        assert_eq!(store.pending_all().unwrap().len(), 40);
+    }
+
+    #[test]
+    fn an_install_lock_covers_one_serial_until_it_is_dropped() {
+        let scratch = Scratch::new("lock");
+        let one = Store::new(scratch.0.join("state"));
+        let two = one.clone();
+        let held = one.try_lock_install("SB/1").unwrap().unwrap();
+        assert_eq!(held.serial(), "SB/1");
+        assert!(two.try_lock_install("SB/1").unwrap().is_none());
+        assert!(two.try_lock_install("SB2").unwrap().is_some());
+        drop(held);
+        assert!(two.try_lock_install("SB/1").unwrap().is_some());
     }
 
     #[test]

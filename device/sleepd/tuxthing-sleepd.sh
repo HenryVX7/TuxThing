@@ -19,6 +19,10 @@
 # sets the exact time over adb whenever it connects. A clock step (PC sync,
 # restore) shifts the internal timers so it never counts as elapsed time.
 #
+# Boot result: the bootloader takes one of 7 tries on every boot and switches to
+# the other system slot when none are left, unless a boot is marked as good. The
+# stock app did that; with it off, this marks each boot once Chromium is up.
+#
 # Every setting can be overridden from the environment (used by host tests).
 
 TUXTHING_PORT="${TUXTHING_PORT:-8780}"
@@ -37,10 +41,19 @@ EVENT_SIZE="${EVENT_SIZE:-48}"
 STATE_DIR="${STATE_DIR:-/tmp}"
 BACKLIGHT_PROGRAM="${BACKLIGHT_PROGRAM:-backlight}"   # supervisord ALS program
 CLOCK_FILE="${CLOCK_FILE:-/var/lib/tuxthing/clock}"   # persistent (ext4 /var)
+BRIGHTNESS_FILE="${BRIGHTNESS_FILE:-/var/lib/tuxthing/brightness}"   # level the user chose
 CLOCK_SAVE_EVERY="${CLOCK_SAVE_EVERY:-300}"   # s between clock saves (eMMC: keep it rare)
 CLOCK_MIN=1420070400                  # 2015-01-01: what the clock starts at after power-up
 CLOCK_MAX=4102444800                  # 2100-01-01: anything later is a corrupt file
 CLOCK_JUMP="${CLOCK_JUMP:-120}"       # s: a loop step bigger than this is a clock step
+
+# The panel is driven inverted: a higher level is darker, and 0 cuts its power.
+BACKLIGHT_DIM=243
+SLEEPD_BUILD=''
+
+BOOT_GOOD_AFTER="${BOOT_GOOD_AFTER:-60}"      # s of uptime before a boot counts as good
+MISC_DEVICE="${MISC_DEVICE:-/dev/misc}"       # partition with the A/B slot data
+UPTIME_FILE="${UPTIME_FILE:-/proc/uptime}"
 
 INPUT_FLAG="$STATE_DIR/tuxthing-sleepd.input"
 READERS=""
@@ -58,9 +71,31 @@ now() {
 # the level again when restarted.
 DARK_FLAG="$STATE_DIR/tuxthing-sleepd.dark"
 
+chosen_level() {
+    v=$(head -c 8 "$BRIGHTNESS_FILE" 2>/dev/null | tr -d ' \n\r')
+    case "$v" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#v}" -le 3 ] && [ "$v" -ge 1 ] || return 1
+    echo "$v"
+}
+
+dimmed() {
+    v=$(head -c 8 "$BACKLIGHT_DIR/brightness" 2>/dev/null | tr -d ' \n\r')
+    case "$v" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    { [ "$v" -ge "$BACKLIGHT_DIM" ] || [ "$v" -eq 0 ]; } && [ "$v" != "$(chosen_level)" ]
+}
+
 bl_on() {
     echo 0 > "$BACKLIGHT_DIR/bl_power" 2>/dev/null
-    supervisorctl start "$BACKLIGHT_PROGRAM" >/dev/null 2>&1
+    if level=$(chosen_level); then
+        supervisorctl stop "$BACKLIGHT_PROGRAM" >/dev/null 2>&1
+        echo "$level" > "$BACKLIGHT_DIR/brightness" 2>/dev/null
+    else
+        supervisorctl start "$BACKLIGHT_PROGRAM" >/dev/null 2>&1
+    fi
     rm -f "$DARK_FLAG"
 }
 
@@ -101,6 +136,23 @@ clock_restore() {
         log "clock was behind the saved time; set to $target"
     else
         log "clock was behind the saved time, but setting it failed"
+    fi
+}
+
+BOOT_FLAG="$STATE_DIR/tuxthing-sleepd.boot-good"   # /tmp is a tmpfs: gone after a reboot
+
+mark_boot_good() {
+    up=$(cut -d. -f1 "$UPTIME_FILE" 2>/dev/null)
+    case "$up" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$up" -ge "$boot_try_at" ] || return 0
+    boot_try_at=$((up + 60))
+    supervisorctl status chromium 2>/dev/null | grep -q RUNNING || return 0
+    boot_done=1
+    if phb -r 1 "$MISC_DEVICE" >/dev/null 2>&1; then
+        : > "$BOOT_FLAG"
+        log "boot marked as good"
+    else
+        log "marking the boot as good failed"
     fi
 }
 
@@ -161,19 +213,8 @@ fi
 
 clock_restore
 
-state=awake
-last_ok=$(now)          # boot counts as "PC seen": sleep only after SLEEP_AFTER
-last_check=0
-wake_until=0
-prev_t=$last_ok
-last_save=$last_ok
-log "started (url=$HEALTH_URL check=${CHECK_EVERY}s sleep_after=${SLEEP_AFTER}s wake_for=${WAKE_FOR}s)"
-
-while :; do
+follow_clock() {
     t=$(now)
-
-    # Clock stepped (PC set it, or it went backwards): shift the timers by the
-    # step so it doesn't count as time without the PC / input.
     step=$((t - prev_t))
     if [ "$step" -lt 0 ] || [ "$step" -gt "$CLOCK_JUMP" ]; then
         log "clock stepped by ${step}s"
@@ -184,11 +225,31 @@ while :; do
         last_save=$t
     fi
     prev_t=$t
+}
+
+state=awake
+relit=0
+boot_done=0
+boot_try_at=$BOOT_GOOD_AFTER
+if [ -e "$BOOT_FLAG" ] || ! command -v phb >/dev/null 2>&1; then
+    boot_done=1
+fi
+last_ok=$(now)          # boot counts as "PC seen": sleep only after SLEEP_AFTER
+last_check=0
+wake_until=0
+prev_t=$last_ok
+last_save=$last_ok
+log "started (url=$HEALTH_URL check=${CHECK_EVERY}s sleep_after=${SLEEP_AFTER}s wake_for=${WAKE_FOR}s)"
+
+while :; do
+    follow_clock
 
     if [ $((t - last_save)) -ge "$CLOCK_SAVE_EVERY" ]; then
         clock_save
         last_save=$t
     fi
+
+    [ "$boot_done" = 1 ] || mark_boot_good
 
     got_input=0
     if [ -s "$INPUT_FLAG" ]; then
@@ -196,15 +257,21 @@ while :; do
         got_input=1
     fi
 
+    touched_dim=0
+    if [ "$got_input" = 1 ] && [ "$state" = awake ] && [ "$relit" = 0 ] && dimmed; then
+        touched_dim=1
+    fi
+
     pc_up=""
-    if [ $((t - last_check)) -ge "$CHECK_EVERY" ]; then
+    if [ $((t - last_check)) -ge "$CHECK_EVERY" ] || [ "$touched_dim" = 1 ]; then
         last_check=$t
         if pc_reachable; then pc_up=1; else pc_up=0; fi
-        t=$(now)
+        follow_clock
     fi
 
     if [ "$pc_up" = 1 ]; then
         last_ok=$t
+        relit=0
         if [ "$state" != awake ]; then
             log "PC reachable: full wake"
             bl_on
@@ -215,6 +282,10 @@ while :; do
             log "PC unreachable for $((t - last_ok))s: sleeping"
             bl_off
             state=sleep
+        elif [ "$touched_dim" = 1 ]; then
+            log "input: screen on, PC unreachable"
+            bl_on
+            relit=1
         fi
     elif [ "$state" = sleep ]; then
         if [ "$got_input" = 1 ]; then
@@ -223,7 +294,7 @@ while :; do
             state=temp
             wake_until=$((t + WAKE_FOR))
         fi
-    else  # temp
+    else
         if [ "$got_input" = 1 ]; then
             wake_until=$((t + WAKE_FOR))
         elif [ "$t" -ge "$wake_until" ]; then

@@ -28,7 +28,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const REFUSE_TIMEOUT: Duration = Duration::from_secs(1);
-const MAX_CONNECTIONS: usize = 8;
+const MAX_CONNECTIONS: usize = 24;
 
 pub type AdminFuture<'a> = Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send + 'a>>;
 

@@ -7,5 +7,6 @@ node_modules/
 /ci-out/
 /dist/
 /packages/
+/windows/
 /release.env
 /response.json

@@ -1,36 +1,55 @@
 :root {
   color-scheme: light dark;
-  --space-3xs: 2px; --space-2xs: 4px; --space-xs: 8px; --space-sm: 12px; --space-md: 16px; --space-lg: 24px; --space-xl: 40px; --space-2xl: 64px; --space-3xl: 96px; --space-4xl: 144px;
-  --text-xs: 0.75rem; --text-sm: 0.875rem; --text-md: 1rem; --text-lg: 1.2rem; --text-xl: 1.44rem; --text-2xl: 1.728rem; --text-3xl: 2.074rem;
-  --text-display-s: 1.44rem; --text-display: 1.728rem; --text-section: 1.2rem; --text-title: 1rem; --text-lead: 1rem;
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1); --ease-in: cubic-bezier(0.7, 0, 0.84, 0); --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
-  --dur-micro: 120ms; --dur-short: 220ms; --dur-long: 420ms;
-  --color-error: oklch(52% 0.19 27); --color-success: oklch(50% 0.12 150);
-  --container: 1440px; --gutter: 64px; --gap-columns: 32px; --section-gap-s: 120px; --section-gap: 144px; --section-gap-l: 176px;
-  --z-base: 1; --z-raised: 10; --z-dropdown: 100; --z-sticky: 200; --z-sticky-nav: 300; --z-modal: 400; --z-toast: 500; --z-tooltip: 600;
-  --color-paper: oklch(95.5% 0.006 250); --color-paper-2: oklch(91% 0.009 250); --color-paper-3: oklch(99.5% 0.005 250);
-  --color-ink: oklch(16% 0.014 262); --color-ink-2: oklch(29% 0.014 262); --color-muted: oklch(47% 0.016 260);
-  --color-rule: oklch(80% 0.011 250); --color-ink-rule: oklch(34% 0.014 262);
-  --color-accent: oklch(51% 0.22 264); --color-accent-2: oklch(81% 0.16 82); --color-accent-ink: oklch(99.5% 0.003 250); --color-focus: oklch(51% 0.22 264);
-  --font-display: "Chivo Mono", ui-monospace, monospace; --font-body: var(--font-display); --font-outlier: var(--font-body);
-  --radius-card: 0; --radius-pill: 999px; --rule-hair: 1px; --rule-bar: 2px;
-  --shadow-card: 0 24px 40px -24px oklch(8% 0.01 260 / 0.6);
-  --tracking-display: -0.03em; --display-weight: 800;
+
+  --primary: #415f91;
+  --on-primary: #ffffff;
+  --primary-container: #d6e3ff;
+  --on-primary-container: #284777;
+  --secondary-container: #dae2f9;
+  --surface: #f9f9ff;
+  --surface-container: #ededf4;
+  --surface-container-highest: #dcdde5;
+  --on-surface: #191c20;
+  --on-surface-variant: #44474e;
+  --outline: #74777f;
+  --outline-variant: #c4c6d0;
+  --warning-container: #ffdea6;
+  --on-warning-container: #5d4200;
+
+  --font: "Roboto Variable", system-ui, sans-serif;
+  --title-large: 400 1.375rem/1.75rem var(--font);
+  --title-small: 500 0.875rem/1.25rem var(--font);
+  --body-large: 400 1rem/1.5rem var(--font);
+  --body-medium: 400 0.875rem/1.25rem var(--font);
+  --body-small: 400 0.75rem/1rem var(--font);
+  --label-large: 500 0.875rem/1.25rem var(--font);
+
+  --shape-small: 8px;
+  --shape-medium: 12px;
+  --shape-large: 16px;
+  --shape-full: 999px;
+
+  --elevation: 0 1px 2px rgb(0 0 0 / 0.3), 0 2px 6px 2px rgb(0 0 0 / 0.15);
+
+  --motion: 200ms cubic-bezier(0.2, 0, 0, 1);
+  --motion-page: 400ms cubic-bezier(0.05, 0.7, 0.1, 1);
 }
-:root {
-  --color-plate: var(--color-ink); --color-plate-ink: var(--color-paper); --color-plate-muted: var(--color-paper-2); --color-plate-rule: var(--color-ink-rule);
-  --color-signal-ink: oklch(16% 0.014 262);
-  --color-warn: oklch(93% 0.045 80); --color-warn-ink: oklch(36% 0.09 55);
-  --color-field: var(--color-paper-2); --color-field-hover: var(--color-paper-3);
-}
+
 @media (prefers-color-scheme: dark) {
   :root {
-    --color-paper: oklch(15% 0.012 262); --color-paper-2: oklch(19% 0.012 262); --color-paper-3: oklch(22% 0.012 262);
-    --color-ink: oklch(95% 0.006 250); --color-ink-2: oklch(84% 0.01 252); --color-muted: oklch(72% 0.014 255);
-    --color-rule: oklch(31% 0.014 262); --color-ink-rule: oklch(36% 0.014 262);
-    --color-accent: oklch(56% 0.18 264); --color-focus: oklch(62% 0.18 264);
-    --color-plate: var(--color-paper-3); --color-plate-ink: var(--color-ink); --color-plate-muted: var(--color-muted); --color-plate-rule: var(--color-ink-rule);
-    --color-field: oklch(24% 0.012 262); --color-field-hover: oklch(28% 0.012 262);
-    --color-warn: oklch(30% 0.055 70); --color-warn-ink: oklch(90% 0.09 85);
+    --primary: #aac7ff;
+    --on-primary: #0a305f;
+    --primary-container: #284777;
+    --on-primary-container: #d6e3ff;
+    --secondary-container: #3e4759;
+    --surface: #111318;
+    --surface-container: #1d2024;
+    --surface-container-highest: #33353a;
+    --on-surface: #e2e2e9;
+    --on-surface-variant: #c4c6d0;
+    --outline: #8e9099;
+    --outline-variant: #44474e;
+    --warning-container: #5d4200;
+    --on-warning-container: #ffdea6;
   }
 }

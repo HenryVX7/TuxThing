@@ -21,20 +21,27 @@ mapfile -t service_build < <(source packaging/rust/arch/PKGBUILD; printf '%s\n' 
 mapfile -t desktop_build < <(makedeps packaging/rust/arch-desktop/PKGBUILD)
 pacman -S --noconfirm --needed "${service_build[@]}" "${desktop_build[@]}"
 
-build=$root/.cache/arch-build
+ci/as-builder.sh true
+build=/home/builder/arch-build
 rm -rf "$build" "$out"
 mkdir -p "$build/arch" "$build/arch-desktop" "$out"
 cp packaging/rust/arch/PKGBUILD packaging/rust/arch/tuxthing.install "$source_tarball" "$build/arch/"
 cp packaging/rust/arch-desktop/PKGBUILD "$source_tarball" "$build/arch-desktop/"
+chown -R builder:builder "$build"
+build_env=(CARGO_HOME=/home/builder/.cargo PKGDEST="$root/$out")
 
-(cd "$build/arch" && "$root/ci/as-builder.sh" env PKGDEST="$root/$out" makepkg --nodeps --noconfirm)
+(cd "$build/arch" && "$root/ci/as-builder.sh" env "${build_env[@]}" makepkg --nodeps --noconfirm)
 pacman -U --noconfirm "$out"/tuxthing-[0-9]*.pkg.tar.zst
-(cd "$build/arch-desktop" && "$root/ci/as-builder.sh" env PKGDEST="$root/$out" makepkg --noconfirm)
+(cd "$build/arch-desktop" && "$root/ci/as-builder.sh" env "${build_env[@]}" makepkg --noconfirm)
 pacman -U --noconfirm "$out"/tuxthing-desktop-[0-9]*.pkg.tar.zst
 
 tuxthing --version
 pacman -Qi tuxthing tuxthing-desktop | grep -E '^(Name|Version|Depends On)'
 for pkg in "$out"/*.pkg.tar.zst; do
+  if tar --zstd -xOf "$pkg" | grep -aF "$root" >/dev/null; then
+    echo "arch-packages: ${pkg##*/} contains the CI path $root" >&2
+    exit 1
+  fi
   namcap "$pkg" || true
 done
 ci/verify-units.sh

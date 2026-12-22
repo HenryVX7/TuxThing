@@ -1,7 +1,9 @@
 use super::autostart;
-use crate::resident::start_hidden;
+use crate::{admin::SOCKET_ENV, resident::start_hidden};
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     io::{self, IsTerminal, Write},
     net::Shutdown,
     os::{
@@ -29,6 +31,10 @@ fn detaches(foreground: bool, on_terminal: bool, already_running: impl FnOnce() 
     !foreground && on_terminal && !already_running()
 }
 
+fn shares_the_unit_socket(socket: Option<OsString>) -> bool {
+    socket.is_none_or(|socket| socket.is_empty())
+}
+
 fn in_foreground(mut args: impl Iterator<Item = String>) -> bool {
     args.any(|arg| arg == FOREGROUND)
 }
@@ -46,7 +52,7 @@ pub fn leave_terminal(identifier: &str) {
     if !detaches(foreground, on_terminal, || running(identifier)) {
         return;
     }
-    if autostart::unit_in_session() {
+    if shares_the_unit_socket(env::var_os(SOCKET_ENV)) && autostart::unit_in_session() {
         match autostart::start_unit() {
             Ok(()) => {
                 let hidden = start_hidden(env::args());
@@ -165,6 +171,15 @@ mod tests {
         assert!(!detaches(true, true, || false));
         assert!(!detaches(false, false, || false));
         assert!(!detaches(true, false, || false));
+    }
+
+    #[test]
+    fn a_launch_with_its_own_socket_does_not_start_the_unit() {
+        assert!(shares_the_unit_socket(None));
+        assert!(shares_the_unit_socket(Some("".into())));
+        assert!(!shares_the_unit_socket(Some(
+            "/run/user/1000/other.sock".into()
+        )));
     }
 
     #[test]

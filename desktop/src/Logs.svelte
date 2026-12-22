@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import { mdiArrowLeft } from "@mdi/js";
+  import Icon from "./Icon.svelte";
   import { admin, redact, type Logs, type Reply } from "./status";
 
   let { onback, serials }: { onback: () => void; serials: string[] } = $props();
@@ -84,9 +86,9 @@
   });
 </script>
 
-<main class="logs">
+<main class="logs forward">
   <header class="top">
-    <button type="button" class="quiet" bind:this={back} onclick={onback}>Back</button>
+    <button type="button" class="quiet icon" aria-label="Back" bind:this={back} onclick={onback}><Icon path={mdiArrowLeft} /></button>
     <h1>Logs</h1>
   </header>
 

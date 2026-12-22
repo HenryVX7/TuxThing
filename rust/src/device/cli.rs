@@ -280,7 +280,22 @@ async fn install(
     out: &Out,
 ) -> Result<()> {
     wait_for_service(serial, cancel, out).await?;
-    let done = installer.run(serial, kind, cancel).await?;
+    let held = match installer.store.try_lock_install(serial)? {
+        Some(held) => held,
+        None => {
+            out.info("Another TuxThing process is installing on this Car Thing; waiting");
+            installer.lock(serial, cancel).await?
+        }
+    };
+    let done = installer
+        .run_locked(
+            &held,
+            kind,
+            installer.store.enrolled()?.contains(serial),
+            cancel,
+        )
+        .await?;
+    drop(held);
     report(out, &done);
     match kind {
         Kind::Loader(timings) => {

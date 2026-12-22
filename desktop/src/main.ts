@@ -1,9 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { mount } from "svelte";
 import App from "./App.svelte";
-import "@fontsource/chivo-mono/latin-400.css";
-import "@fontsource/chivo-mono/latin-500.css";
-import "@fontsource/chivo-mono/latin-800.css";
+import "@fontsource-variable/roboto";
 import "./style.css";
 
 window.addEventListener("keydown", (event) => {

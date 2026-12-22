@@ -4,8 +4,8 @@
       {
         "create": false,
         "title": "TuxThing",
-        "width": 360,
-        "height": 420,
+        "width": 400,
+        "height": 560,
         "resizable": false,
         "maximizable": false,
         "minimizable": false,

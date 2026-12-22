@@ -2,10 +2,12 @@
   'use strict';
 
   var CTP = window.CTP;
+  var nowMs = CTP.steadyClock(Date.now, function () { return performance.now(); });
   var OFFSET_KEY = 'ctp.timeOffset';
   var TZ_KEY = 'ctp.tzOffsetMinutes';
   var HELP_KEY = 'ctp.helpHidden';
   var TICK_MS = 100;
+  var QUIET_TICK_MS = 1000;
   var LY_CENTER_Y = 185;
   var PAGE_W = 800;
   var SLIDE_MS = 320;
@@ -43,7 +45,7 @@
     resume: resume,
     timeOffset: CTP.effectiveTimeOffset(storedOffset, Date.now()),
     tzOffsetMinutes: isFinite(storedTz) ? storedTz : undefined,
-    now: Date.now()
+    now: nowMs()
   });
 
   document.body.className = isDevice ? 'device' : 'preview';
@@ -52,7 +54,7 @@
 
   var el = {
     stage: $('stage'), np: $('np'), track: $('track'),
-    pages: { nowplaying: $('pg-nowplaying'), lyrics: $('pg-lyrics'), discord: $('pg-discord') },
+    pages: { nowplaying: $('pg-nowplaying'), lyrics: $('pg-lyrics'), sports: $('pg-sports'), discord: $('pg-discord') },
     dcView: $('discord-view'), dcTitle: $('dc-title'), dcCount: $('dc-count'), dcGrid: $('dc-grid'),
     dcPrev: $('dc-prev'), dcNext: $('dc-next'), dcStrip: $('dc-strip'), dcStripText: $('dc-strip-text'),
     dcMsg: $('dc-msg'), dcPanel: $('dc-panel'), dcPName: $('dc-p-name'), dcPFill: $('dc-p-fill'),
@@ -63,6 +65,10 @@
     dcSheetPrev: $('dc-sheet-prev'), dcSheetNext: $('dc-sheet-next'),
     dcSheetCancel: $('dc-sheet-cancel'), dcSheetOk: $('dc-sheet-ok'),
     dcRows: $('dc-sheet-rows').getElementsByTagName('div'),
+    spView: $('sports-view'), spGame: $('sp-game'), spBody: $('sp-body'), spTop: $('sp-top'), spMain: $('sp-main'),
+    spSub: $('sp-sub'), spLine: $('sp-line'), spText: $('sp-text'), spMarks: $('sp-marks'), spLines: $('sp-lines'),
+    spBases: $('sp-bases').querySelectorAll('.sp-base'), spOuts: $('sp-outs').getElementsByTagName('i'),
+    clockGame: $('clock-game'), cgText: $('cg-text'),
     bg: $('bg'), bgImg: $('bg-img'),
     art: $('art'), artImg: $('art-img'), artIcon: $('art-icon'), artName: $('art-name'),
     title: $('title'), artist: $('artist'), album: $('album'),
@@ -104,7 +110,7 @@
 
   // ------------------------------------------------------------------ art
 
-  var failed = {};
+  var failed = CTP.createFailedImages();
 
   function srcOf(img) { return img.getAttribute('src'); }
   function setSrc(img, url) {
@@ -117,7 +123,7 @@
 
   function onImgError(ev) {
     var url = srcOf(ev.target);
-    if (url) failed[url] = true;
+    if (url) failed.add(url, nowMs());
     last.artKey = null;
     last.volSrc = null;
     last.lyArtKey = null;
@@ -139,7 +145,21 @@
     el.volName.textContent = v.name;
   }
 
-  function goodUrl(u) { return u && !failed[u] ? u : null; }
+  function probeImage(url) {
+    var probe = new Image();
+    probe.onload = function () {
+      failed.remove(url);
+      renderNow();
+    };
+    probe.src = url;
+  }
+
+  function goodUrl(u) {
+    if (!u) return null;
+    if (!failed.has(u)) return u;
+    if (failed.retry(u, nowMs())) probeImage(u);
+    return null;
+  }
 
   function renderArt(p) {
     var art = p ? goodUrl(p.artUrl) : null;
@@ -271,7 +291,7 @@
 
   var momentumRaf = false;
   function momentumFrame() {
-    var r = ctl.scrollFrame(Date.now());
+    var r = ctl.scrollFrame(nowMs());
     if (r.y !== null && pg.shown === 'lyrics' && !pg.anim && !pg.dragging) setColumnY(r.y);
     if (r.mode === 'momentum') {
       window.requestAnimationFrame(momentumFrame);
@@ -329,7 +349,7 @@
     if (ly.dirty) {
       if (!measureLyrics()) return;
       instant = true;
-      L = ctl.render(Date.now()).lyrics;
+      L = ctl.render(nowMs()).lyrics;
     }
 
     var sc = L.scroll;
@@ -518,6 +538,229 @@
     }
   }
 
+  // ---- sports
+
+  var SP_SLIDE_PX = 70;
+  var SP_OUT_MS = 130;
+  var SP_IN_MS = 230;
+  var spSwitch = { shown: null, anim: null };
+
+  function logoSlot(key, img, fallback) {
+    img.addEventListener('error', onImgError);
+    img.addEventListener('load', function () { setClass(key + 'Img', img, ''); });
+    return { key: key, img: img, fallback: fallback };
+  }
+
+  function teamNodes(id) {
+    var node = $(id);
+    return {
+      node: node,
+      logo: logoSlot(id, node.querySelector('img')),
+      abbr: node.querySelector('.sp-abbr'),
+      record: node.querySelector('.sp-record'),
+      score: node.querySelector('.sp-score')
+    };
+  }
+
+  var spTeams = { away: teamNodes('sp-away'), home: teamNodes('sp-home') };
+  var cgTeams = {
+    away: { logo: logoSlot('cg-away', $('cg-away-logo'), $('cg-away-abbr')), score: $('cg-away') },
+    home: { logo: logoSlot('cg-home', $('cg-home-logo'), $('cg-home-abbr')), score: $('cg-home') }
+  };
+
+  function renderLogo(slot, t) {
+    var url = goodUrl(t.logoUrl);
+    setSrc(slot.img, url);
+    var ready = !!url && slot.img.complete && slot.img.naturalWidth > 0;
+    setClass(slot.key + 'Img', slot.img, ready ? '' : 'wait');
+    if (slot.fallback) setText(slot.key + 'Abbr', slot.fallback, url ? '' : t.abbr);
+    return !!url;
+  }
+
+  function addSpan(parent, cls, text) {
+    var node = document.createElement('span');
+    node.className = cls;
+    if (text) node.textContent = text;
+    parent.appendChild(node);
+    return node;
+  }
+
+  function runOnce(node, ms, delay) {
+    node.style.animationDuration = ms + 'ms';
+    node.style.animationDelay = delay + 'ms';
+  }
+
+  function buildRoll(node, r) {
+    var row = document.createElement('span');
+    row.className = 'sp-row';
+    if (r.shift) {
+      row.className += ' shift-' + r.shift.short + '-' + r.digits.length + (r.shift.back ? ' back' : '');
+      runOnce(row, r.shift.ms, r.shift.delay - r.elapsed);
+    }
+    r.digits.forEach(function (d) {
+      if (d.delay === null) {
+        var still = addSpan(row, 'sp-digit', d.to);
+        if (!d.to) addSpan(still, 'sp-room', '0');
+        return;
+      }
+      var slot = addSpan(row, 'sp-digit');
+      addSpan(slot, 'sp-room', d.to || d.from);
+      var reel = addSpan(addSpan(slot, 'sp-window'), r.up ? 'sp-reel up' : 'sp-reel down');
+      addSpan(reel, 'sp-face', r.up ? d.from : d.to);
+      addSpan(reel, 'sp-face', r.up ? d.to : d.from);
+      runOnce(reel, r.rollMs, d.delay - r.elapsed);
+    });
+    node.textContent = '';
+    node.appendChild(row);
+  }
+
+  function renderScore(key, node, t) {
+    var r = t.roll;
+    var digits = r ? r.digits.length : Math.max(t.score.length, t.slots);
+    setClass(key + 'ScoreCls', node, digits > 2 ? 'sp-score wide' : 'sp-score');
+    var shown = r ? 'roll ' + r.turn : t.slots + ' ' + t.score;
+    if (last[key + 'Score'] === shown) return;
+    last[key + 'Score'] = shown;
+    if (!r) {
+      node.textContent = '';
+      if (t.score && t.slots > t.score.length) addSpan(node, 'sp-room', '000'.slice(t.score.length));
+      node.appendChild(document.createTextNode(t.score));
+      return;
+    }
+    buildRoll(node, r);
+    setTimeout(renderNow, r.ms - r.elapsed + 20);
+  }
+
+  function renderSportsTeam(side, t) {
+    var n = spTeams[side];
+    var key = 'sp-' + side;
+    var hasLogo = renderLogo(n.logo, t);
+    setClass(key + 'Node', n.node, 'sp-team' + (hasLogo ? '' : ' no-logo') + (t.lost ? ' lost' : '') + (t.ball ? ' ball' : ''));
+    setText(key + 'Name', n.abbr, t.abbr);
+    setText(key + 'Record', n.record, t.record);
+    renderScore(key, n.score, t);
+    if (last[key + 'Tint'] !== t.tint) {
+      last[key + 'Tint'] = t.tint;
+      el.spGame.style.setProperty('--' + side, t.tint);
+    }
+  }
+
+  function setGame(y, opacity, ms, ease) {
+    el.spBody.style.transition = ms ? 'transform ' + ms + 'ms ' + ease : 'none';
+    el.spBody.style.transform = y ? 'translate3d(0,' + y + 'px,0)' : '';
+    el.spGame.style.transition = ms ? 'opacity ' + ms + 'ms ' + ease : 'none';
+    el.spGame.style.opacity = opacity === 1 ? '' : String(opacity);
+  }
+
+  function startGameSwitch(dir) {
+    var a = { phase: 'out' };
+    spSwitch.anim = a;
+    setGame(-dir * SP_SLIDE_PX, 0, SP_OUT_MS, 'ease-in');
+    setTimeout(function () {
+      if (spSwitch.anim !== a) return;
+      a.phase = 'in';
+      setGame(dir * SP_SLIDE_PX, 0, 0);
+      renderNow();
+      window.requestAnimationFrame(function () {
+        window.requestAnimationFrame(function () {
+          if (spSwitch.anim !== a) return;
+          setGame(0, 1, SP_IN_MS, SLIDE_EASE);
+          setTimeout(function () {
+            if (spSwitch.anim === a) { spSwitch.anim = null; setGame(0, 1, 0); }
+          }, SP_IN_MS + 20);
+        });
+      });
+    }, SP_OUT_MS);
+  }
+
+  function renderSportsMarks(count, index) {
+    var key = count + '|' + index;
+    if (last.spMarks === key) return;
+    last.spMarks = key;
+    var html = '';
+    for (var i = 0; count > 1 && i < count; i++) html += i === index ? '<i class="on"></i>' : '<i></i>';
+    el.spMarks.innerHTML = html;
+  }
+
+  function lengthClass(text) {
+    return 'len-' + Math.min(text.length, 10);
+  }
+
+  function lineRow(cls, name, columns, field) {
+    var row = document.createElement('tr');
+    row.className = cls;
+    function cell(text, kind) {
+      var td = document.createElement('td');
+      td.className = kind;
+      td.textContent = text;
+      row.appendChild(td);
+      return td;
+    }
+    cell(name, 'ls-team');
+    columns.forEach(function (c, i) {
+      if (c.total && i > 0 && !columns[i - 1].total) cell('', 'ls-gap');
+      cell(c[field], c.total ? 'ls-total' : 'ls-part');
+    });
+    return row;
+  }
+
+  function renderLineScore(g) {
+    var l = g.lineScore;
+    var key = l ? g.away.abbr + ' ' + g.home.abbr + ' ' + JSON.stringify(l) : '';
+    if (last.spLines === key) return;
+    last.spLines = key;
+    el.spLines.textContent = '';
+    el.spLines.className = l ? 'show' : '';
+    if (!l) return;
+    var head = lineRow('ls-head', '', l.columns, 'label');
+    var widths = { 'ls-team': l.teamPx, 'ls-gap': l.gapPx };
+    for (var i = 0; i < head.childNodes.length; i++) {
+      head.childNodes[i].style.width = (widths[head.childNodes[i].className] || l.columnPx) + 'px';
+    }
+    el.spLines.style.width = l.widthPx + 'px';
+    el.spLines.appendChild(head);
+    el.spLines.appendChild(lineRow('ls-row', g.away.abbr, l.columns, 'away'));
+    el.spLines.appendChild(lineRow('ls-row', g.home.abbr, l.columns, 'home'));
+  }
+
+  function renderSports(m, fresh) {
+    var g = m.sports.game;
+    if (!g) return;
+    if (fresh && spSwitch.anim) { spSwitch.anim = null; setGame(0, 1, 0); }
+    if (g.id !== spSwitch.shown) {
+      if (!fresh && spSwitch.shown !== null) startGameSwitch(m.sports.dir);
+      spSwitch.shown = g.id;
+    }
+    renderSportsMarks(m.sports.count, m.sports.index);
+    if (spSwitch.anim && spSwitch.anim.phase === 'out') return;
+    setClass('spView', el.spView, 'view is-' + g.state + ' k-' + g.kind + (g.stale ? ' stale' : ''));
+    renderSportsTeam('away', g.away);
+    renderSportsTeam('home', g.home);
+    setText('spTop', el.spTop, g.top);
+    setText('spMain', el.spMain, g.main);
+    setClass('spTopCls', el.spTop, lengthClass(g.top));
+    setClass('spMainCls', el.spMain, lengthClass(g.main));
+    setText('spSub', el.spSub, g.sub);
+    setText('spText', el.spText, g.text);
+    renderLineScore(g);
+    setClass('spLine', el.spLine, (g.bases ? 'has-bases' : '') + (g.outs === null ? '' : ' has-outs'));
+    for (var i = 0; i < 3; i++) {
+      setAttr('spBase' + i, el.spBases[i], 'class', g.bases && g.bases[i] ? 'sp-base on' : 'sp-base');
+      setClass('spOut' + i, el.spOuts[i], g.outs !== null && i < g.outs ? 'on' : '');
+    }
+  }
+
+  function renderClockGame(g) {
+    setClass('clockGame', el.clockGame, !g ? '' : (g.stale ? 'show stale' : 'show'));
+    if (!g) return;
+    ['away', 'home'].forEach(function (side) {
+      var n = cgTeams[side];
+      renderLogo(n.logo, g[side]);
+      setText('cg-' + side, n.score, g[side].score);
+    });
+    setText('cgText', el.cgText, g.text);
+  }
+
   // ------------------------------------------------------------------ pages
 
   var pg = { shown: 'nowplaying', incoming: null, incomingDir: 0, x: 0, anim: null, dragging: false };
@@ -618,11 +861,14 @@
       if (clock) {
         renderBigTime(m.time);
         setText('bigDate', el.bigDate, m.date);
+        renderClockGame(m.sports.idle);
       } else {
         renderNowPlaying(m);
       }
     } else if (name === 'lyrics') {
       renderLyrics(m, fresh);
+    } else if (name === 'sports') {
+      renderSports(m, fresh);
     } else if (name === 'discord') {
       renderDiscord(m);
     }
@@ -631,6 +877,7 @@
   // ------------------------------------------------------------------ render
 
   var model = null;
+  var tickedAt = 0;
 
   var TOAST_CLASS = {
     'mic-muted': 'mic mic-muted', 'mic-live': 'mic mic-live', error: 'error', macro: '', info: '',
@@ -700,7 +947,7 @@
   var lastSavedOffset = null;
 
   function saveOffset() {
-    var off = ctl.getOffset();
+    var off = ctl.getOffset() + nowMs() - Date.now();
     if (lastSavedOffset === null || Math.abs(off - lastSavedOffset) > 250) {
       lastSavedOffset = off;
       lsSet(OFFSET_KEY, String(Math.round(off)));
@@ -716,6 +963,18 @@
     for (var i = 0; i < cmds.length; i++) {
       try { ws.send(JSON.stringify(cmds[i])); } catch (e) {   }
     }
+  }
+
+  function receive(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'hello') {
+      backoff = 1000;
+      failed.clear();
+    }
+    if (!ctl.onMessage(msg, nowMs())) return;
+    if (msg.type === 'hello' || msg.type === 'state') saveOffset();
+    flush();
+    renderNow();
   }
 
   function scheduleReconnect() {
@@ -745,17 +1004,12 @@
     sock.onmessage = function (ev) {
       var msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
-      if (!msg || typeof msg !== 'object') return;
-      if (msg.type === 'hello') backoff = 1000;
-      if (!ctl.onMessage(msg, Date.now())) return;
-      if (msg.type === 'hello' || msg.type === 'state') saveOffset();
-      flush();
-      renderNow();
+      receive(msg);
     };
     sock.onclose = function () {
       if (ws !== sock) return;
       ws = null;
-      ctl.onDisconnect(Date.now());
+      ctl.onDisconnect(nowMs());
       renderNow();
       scheduleReconnect();
     };
@@ -764,28 +1018,31 @@
     };
   }
 
-  if (isDevice) {
-    setInterval(function () {
-      if (!ctl.recoveryDue(Date.now())) return;
-      var probe = new XMLHttpRequest();
-      probe.open('GET', '/health');
-      probe.timeout = 3000;
-      probe.onload = function () {
-        if (probe.status === 200 && probe.responseText === 'ok' && ctl.recoveryDue(Date.now())) {
-          try {
-            sessionStorage.setItem('ctp.recovery', JSON.stringify(ctl.recoveryState()));
-          } catch (e) {   }
-          location.reload();
-        }
-      };
-      probe.send();
-    }, 5000);
+  // Probes the page itself, not /health: a forgotten Car Thing gets 403 for it, and
+  // reloading would replace the offline page with Chromium's error page.
+  function recover() {
+    if (!ctl.recoveryDue(nowMs())) return;
+    var probe = new XMLHttpRequest();
+    probe.open('HEAD', location.pathname + location.search);
+    probe.timeout = 3000;
+    probe.onload = function () {
+      if (probe.status === 200 && ctl.recoveryDue(nowMs())) {
+        try {
+          sessionStorage.setItem('ctp.recovery', JSON.stringify(ctl.recoveryState()));
+        } catch (e) {   }
+        location.reload();
+      }
+    };
+    probe.send();
   }
+
+  if (isDevice) setInterval(recover, 5000);
 
   // ------------------------------------------------------------------ keys / knob
 
   var PREVIEW_KNOB = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1 };
   var PREVIEW_PAGE = { PageDown: 1, BracketRight: 1, PageUp: -1, BracketLeft: -1 };
+  var PREVIEW_GAME = { KeyJ: 1, KeyK: -1 };
   var previewHeld = Object.create(null);
 
   function after() {
@@ -799,7 +1056,7 @@
       if (el.previewNav.contains(e.target) && (e.key === 'Enter' || e.key === ' ' ||
           e.code === 'Enter' || e.code === 'Space')) return;
     }
-    var now = Date.now();
+    var now = nowMs();
     if (!isDevice && PREVIEW_KNOB[e.code]) {
       e.preventDefault();
       ctl.knob(PREVIEW_KNOB[e.code], now);
@@ -812,11 +1069,17 @@
       after();
       return;
     }
+    if (!isDevice && PREVIEW_GAME[e.code]) {
+      e.preventDefault();
+      if (!e.repeat) ctl.gameStep(PREVIEW_GAME[e.code], now);
+      after();
+      return;
+    }
     if (ctl.keyDown(e.code, !!e.repeat, now)) {
       if (!isDevice) previewHeld[e.code] = true;
       e.preventDefault();
       after();
-      setTimeout(function () { ctl.tick(Date.now()); after(); }, ctl.getConfig().longPressMs + 5);
+      setTimeout(function () { ctl.tick(nowMs()); after(); }, ctl.getConfig().longPressMs + 5);
     }
   }, true);
 
@@ -825,7 +1088,7 @@
       if (!previewHeld[e.code]) return;
       delete previewHeld[e.code];
     }
-    if (ctl.keyUp(e.code, Date.now())) {
+    if (ctl.keyUp(e.code, nowMs())) {
       e.preventDefault();
       after();
     }
@@ -834,7 +1097,7 @@
   document.addEventListener('wheel', function (e) {
     if (!isDevice && (e.ctrlKey || !el.stage.contains(e.target))) return;
     e.preventDefault();
-    if (ctl.wheel(e.deltaX, e.deltaY, Date.now())) after();
+    if (ctl.wheel(e.deltaX, e.deltaY, nowMs())) after();
   }, { passive: false, capture: true });
 
   document.addEventListener('contextmenu', function (e) {
@@ -921,20 +1184,20 @@
     var pt = stagePoint(clientX, clientY);
     var hit = hitTest(pt);
     pointerActive = true;
-    ctl.pointerDown(pt.x, pt.y, hit.zone, hit.bar, Date.now());
+    ctl.pointerDown(pt.x, pt.y, hit.zone, hit.bar, nowMs());
     after();
   }
   function move(clientX, clientY) {
     if (!pointerActive) return;
     var pt = stagePoint(clientX, clientY);
-    ctl.pointerMove(pt.x, pt.y, Date.now());
+    ctl.pointerMove(pt.x, pt.y, nowMs());
     after();
   }
   function up(clientX, clientY) {
     if (!pointerActive) return;
     pointerActive = false;
     var pt = stagePoint(clientX, clientY);
-    ctl.pointerUp(pt.x, pt.y, Date.now());
+    ctl.pointerUp(pt.x, pt.y, nowMs());
     after();
   }
 
@@ -945,7 +1208,7 @@
 
   el.stage.addEventListener('touchstart', function (e) {
     e.preventDefault();
-    lastTouchAt = Date.now();
+    lastTouchAt = nowMs();
     if (touchId !== null) return;
     var t = e.changedTouches[0];
     touchId = t.identifier;
@@ -954,20 +1217,20 @@
 
   el.stage.addEventListener('touchmove', function (e) {
     e.preventDefault();
-    lastTouchAt = Date.now();
+    lastTouchAt = nowMs();
     var t = findTouch(e.changedTouches, touchId);
     if (t) move(t.clientX, t.clientY);
   }, { passive: false });
 
   function touchEnd(e) {
     e.preventDefault();
-    lastTouchAt = Date.now();
+    lastTouchAt = nowMs();
     var t = findTouch(e.changedTouches, touchId);
     if (!t) return;
     touchId = null;
     if (e.type === 'touchcancel') {
       pointerActive = false;
-      ctl.pointerCancel(Date.now());
+      ctl.pointerCancel(nowMs());
       after();
     } else {
       up(t.clientX, t.clientY);
@@ -976,7 +1239,7 @@
   el.stage.addEventListener('touchend', touchEnd, { passive: false });
   el.stage.addEventListener('touchcancel', touchEnd, { passive: false });
 
-  function mouseOk(e) { return e.button === 0 && Date.now() - lastTouchAt > 800; }
+  function mouseOk(e) { return e.button === 0 && nowMs() - lastTouchAt > 800; }
   el.stage.addEventListener('mousedown', function (e) {
     if (!mouseOk(e)) return;
     e.preventDefault();
@@ -1011,24 +1274,27 @@
     renderQueued = true;
     window.requestAnimationFrame(function () {
       renderQueued = false;
-      render(Date.now());
+      render(nowMs());
     });
   }
 
   setInterval(function () {
-    var now = Date.now();
+    var now = nowMs();
+    if (model && model.quiet && now - tickedAt < QUIET_TICK_MS) return;
+    tickedAt = now;
     ctl.tick(now);
     flush();
     render(now);
   }, TICK_MS);
 
   placePage('nowplaying', 0);
-  render(Date.now());
+  render(nowMs());
   connect();
 
   window.CTP.app = {
     controls: ctl,
     render: renderNow,
+    receive: receive,
     state: function () {
       return { shown: pg.shown, incoming: pg.incoming, x: pg.x, sliding: !!pg.anim, dragging: pg.dragging, lyIdx: ly.idx,
         lySel: ly.sel, lyY: ly.y, lyCls: ly.colCls, scroll: ctl.getScroll(), armed: ctl.isArmed(), scrubbing: ctl.isScrubbing() };

@@ -56,6 +56,7 @@
   <div id="clock-view" class="view">
     <div id="big-time"></div>
     <div id="big-date"></div>
+    <div id="clock-game"><img id="cg-away-logo" alt=""><span id="cg-away-abbr" class="cg-abbr"></span><span id="cg-away" class="cg-score"></span><img id="cg-home-logo" alt=""><span id="cg-home-abbr" class="cg-abbr"></span><span id="cg-home" class="cg-score"></span><span id="cg-text"></span></div>
   </div>
   </div>
   <div id="pg-lyrics" class="page">
@@ -71,6 +72,34 @@
     </div>
   </div>
 
+  </div>
+  <div id="pg-sports" class="page">
+  <div id="sports-view" class="view">
+    <div id="sp-game">
+      <div id="sp-body">
+        <div id="sp-away" class="sp-team">
+          <div class="sp-logo"><img alt=""></div>
+          <div class="sp-under"><span class="sp-abbr"></span><svg class="sp-ball" viewBox="0 0 24 24" aria-hidden="true"><g transform="rotate(-35 12 12)"><path d="M1 12c3.2-4.6 7-6.6 11-6.6s7.8 2 11 6.6c-3.2 4.6-7 6.6-11 6.6s-7.8-2-11-6.6z"/><path class="sp-lace" d="M7.5 12h9M9.5 10v4M12 10v4M14.5 10v4"/></g></svg></div>
+          <div class="sp-record"></div>
+          <div class="sp-score"></div>
+        </div>
+        <div id="sp-mid"><div id="sp-top"></div><div id="sp-main"></div><div id="sp-sub"></div></div>
+        <div id="sp-home" class="sp-team">
+          <div class="sp-logo"><img alt=""></div>
+          <div class="sp-under"><span class="sp-abbr"></span><svg class="sp-ball" viewBox="0 0 24 24" aria-hidden="true"><g transform="rotate(-35 12 12)"><path d="M1 12c3.2-4.6 7-6.6 11-6.6s7.8 2 11 6.6c-3.2 4.6-7 6.6-11 6.6s-7.8-2-11-6.6z"/><path class="sp-lace" d="M7.5 12h9M9.5 10v4M12 10v4M14.5 10v4"/></g></svg></div>
+          <div class="sp-record"></div>
+          <div class="sp-score"></div>
+        </div>
+        <div id="sp-line">
+          <svg id="sp-bases" viewBox="0 0 46 32" aria-hidden="true"><path class="sp-base" d="M34 13l8 8-8 8-8-8z"/><path class="sp-base" d="M23 2l8 8-8 8-8-8z"/><path class="sp-base" d="M12 13l8 8-8 8-8-8z"/></svg>
+          <span id="sp-outs"><i></i><i></i><i></i></span>
+          <span id="sp-text"></span>
+        </div>
+        <table id="sp-lines"></table>
+      </div>
+    </div>
+    <div id="sp-marks"></div>
+  </div>
   </div>
   <div id="pg-discord" class="page">
   <div id="discord-view" class="view">
@@ -118,7 +147,7 @@
   </div>
   </div>
 
-  <div id="dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
+  <div id="dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
   <div id="corner">
     <div id="mic-badge" role="img" aria-label="Microphone muted">
       <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
@@ -165,6 +194,7 @@
   <div>
     <h2>Navigation</h2>
     <div><kbd>PgUp</kbd> <kbd>PgDn</kbd> or <kbd>[</kbd> <kbd>]</kbd> Switch pages</div>
+    <div><kbd>J</kbd> <kbd>K</kbd> Next / previous game on the sports page</div>
     <div><kbd>&larr;</kbd> <kbd>&darr;</kbd> <kbd>&uarr;</kbd> <kbd>&rarr;</kbd> or scroll to turn the knob</div>
     <div><kbd>Enter</kbd> Play / pause &middot; hold to seek</div>
     <div><kbd>Esc</kbd> Back / cancel seek</div>

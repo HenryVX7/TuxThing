@@ -3,6 +3,7 @@ stages:
   - test
   - package
   - release
+  - publish
 
 workflow:
   auto_cancel:
@@ -67,6 +68,11 @@ default:
     - rust/Cargo.toml
     - rust/Cargo.lock
     - .gitlab-ci.yml
+  installer: &installer_changes
+    - ci/windows-*.sh
+    - desktop/scripts/**/*
+    - desktop/src-tauri/installer.nsh
+    - desktop/src-tauri/tauri*.json
   packages: &packages_changes
     - packaging/**/*
     - ci/arch-packages.sh
@@ -162,6 +168,38 @@ desktop-web:
       - desktop/dist
     expire_in: 1 day
 
+release-script:
+  stage: check
+  image: $NODE_IMAGE
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *release_changes
+    - if: $CI_PIPELINE_SOURCE != "merge_request_event"
+  variables:
+    KUBERNETES_CPU_REQUEST: "1"
+    KUBERNETES_MEMORY_REQUEST: 1Gi
+  script:
+    - ci/release-test.sh
+
+desktop-ui:
+  stage: test
+  image: $NODE_IMAGE
+  needs:
+    - desktop-web
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *cross_changes
+    - if: $CI_PIPELINE_SOURCE != "merge_request_event"
+  variables:
+    KUBERNETES_CPU_REQUEST: "1"
+    KUBERNETES_MEMORY_REQUEST: 1Gi
+    TUXTHING_BROWSER_ARGS: --no-sandbox
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends chromium >/dev/null
+    - cd desktop
+    - npm test
+
 desktop-tauri:
   extends: .compile
   stage: test
@@ -226,6 +264,59 @@ release-artefacts:
       dotenv: release.env
     expire_in: 1 week
 
+windows-build:
+  extends: .compile
+  stage: test
+  interruptible: false
+  timeout: 60m
+  needs: []
+  rules:
+    - !reference [.release_rules, rules]
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *installer_changes
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *cross_changes
+      when: manual
+      allow_failure: true
+  variables:
+    XWIN_CACHE_DIR: $CI_PROJECT_DIR/.cache/xwin
+  cache:
+    key: windows-build
+    when: always
+    paths:
+      - .cache/cargo
+      - .cache/xwin
+      - .cache/npm
+  script:
+    - ci/windows-build.sh
+  artifacts:
+    paths:
+      - ci-out/windows/
+    expire_in: 1 week
+
+windows-installer:
+  stage: package
+  image: $RUST_IMAGE
+  interruptible: false
+  needs:
+    - windows-build
+  rules:
+    - !reference [.release_rules, rules]
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *installer_changes
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *cross_changes
+      allow_failure: true
+  environment:
+    name: windows-signing
+    action: access
+  script:
+    - ci/windows-installer.sh windows
+  artifacts:
+    paths:
+      - windows/
+    expire_in: 1 week
+
 .package:
   stage: package
   interruptible: false
@@ -271,10 +362,13 @@ gitlab-release:
     - release-artefacts
     - arch-packages
     - fedora-packages
+    - windows-installer
     - web
     - rust
     - rust-e2e
     - desktop-web
+    - release-script
+    - desktop-ui
     - desktop-tauri
     - windows-cross
   rules:
@@ -285,3 +379,41 @@ gitlab-release:
   script:
     - apk add --no-cache bash curl jq
     - ci/gitlab-release.sh
+
+github-release:
+  stage: publish
+  image: $NODE_IMAGE
+  interruptible: false
+  needs:
+    - gitlab-release
+    - release-artefacts
+    - windows-installer
+    - arch-packages
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: manual
+      allow_failure: false
+  environment:
+    name: github
+    url: https://github.com/HenryVX7/TuxThing/releases/tag/$CI_COMMIT_TAG
+  resource_group: github
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - ci/github-release.sh
+
+copr:
+  stage: publish
+  image: fedora:latest
+  interruptible: false
+  timeout: 3h
+  needs:
+    - github-release
+  rules:
+    - if: $CI_COMMIT_TAG
+  environment:
+    name: copr
+    url: https://copr.fedorainfracloud.org/coprs/henryvx/TuxThing/
+  script:
+    - dnf install -y -q copr-cli
+    - ci/copr.sh

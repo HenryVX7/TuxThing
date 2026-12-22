@@ -105,6 +105,7 @@ fn timings_follow_the_settings() {
         sleep_after_min: 10,
         wake_for_s: 0,
         auto_repair: true,
+        brightness: 0,
     };
     assert_eq!(
         Timings::from_settings(&device),
@@ -145,6 +146,8 @@ fn reads_probes_and_mount_states() {
             loader: true,
             sleepd: false,
             key: false,
+            timings: None,
+            current: None,
         })
     );
     assert!(parse_probe("loader=1\nsleepd=1\nkey=1\n").unwrap().key);
@@ -290,6 +293,9 @@ async fn installs_the_loader_through_a_staged_swap() {
         ]
     );
     let secret = stored_key(&b.installer.store).expect("a device key is stored");
+    let probe = b.installer.probe(SERIAL, Some(&secret)).await.unwrap();
+    assert_eq!(probe.timings, Some(TIMINGS));
+    assert_eq!(probe.current, Some(true));
     assert!(carries(fake, &secret));
     assert!(
         !b.fake
@@ -749,4 +755,477 @@ async fn a_failure_after_any_sleep_daemon_step_is_recoverable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failure_after_any_uninstall_step_is_recoverable() {
     interrupted(Kind::Uninstall, Some(Kind::Loader(TIMINGS))).await;
+}
+
+fn sleepd_wake(level_file: Option<&str>) -> (String, String) {
+    use std::process::Command;
+    let scratch = Scratch::new("sleepd-wake");
+    let dir = &scratch.0;
+    std::fs::create_dir_all(dir.join("bl")).unwrap();
+    std::fs::write(dir.join("bl/brightness"), "0\n").unwrap();
+    std::fs::write(dir.join("bl/bl_power"), "4\n").unwrap();
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::write(
+        dir.join("bin/supervisorctl"),
+        format!("#!/bin/sh\necho \"$*\" >> {}/calls\n", dir.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        dir.join("bin/supervisorctl"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    if let Some(text) = level_file {
+        std::fs::write(dir.join("level"), text).unwrap();
+    }
+    let script = include_str!("../../../../device/sleepd/tuxthing-sleepd.sh");
+    let start = script.find("chosen_level() {").unwrap();
+    let end = script.find("# Saved clock value").unwrap();
+    let functions = &script[start..end];
+    let program = format!(
+        "BRIGHTNESS_FILE={d}/level\nBACKLIGHT_DIR={d}/bl\nBACKLIGHT_PROGRAM=backlight\n\
+         DARK_FLAG={d}/dark\nPATH={d}/bin:$PATH\n{functions}\nbl_on\n",
+        d = dir.display()
+    );
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    (
+        std::fs::read_to_string(dir.join("bl/brightness")).unwrap(),
+        std::fs::read_to_string(dir.join("calls")).unwrap_or_default(),
+    )
+}
+
+#[test]
+fn waking_the_screen_restores_the_chosen_level_and_leaves_the_light_sensor_stopped() {
+    let (brightness, calls) = sleepd_wake(Some("128\n"));
+    assert_eq!(brightness, "128\n");
+    assert_eq!(calls, "stop backlight\n");
+}
+
+#[test]
+fn waking_the_screen_without_a_chosen_level_starts_the_light_sensor() {
+    for text in [None, Some(""), Some("abc\n"), Some("0\n"), Some("9999\n")] {
+        let (brightness, calls) = sleepd_wake(text);
+        assert_eq!(brightness, "0\n", "{text:?}");
+        assert_eq!(calls, "start backlight\n", "{text:?}");
+    }
+}
+
+const HOLDER_DIR: &str = "TUXTHING_TEST_LOCK_HOLDER";
+
+#[tokio::test]
+async fn lock_holder_process() {
+    let Some(dir) = std::env::var_os(HOLDER_DIR) else {
+        return;
+    };
+    let _held = Store::new(dir).try_lock_install(SERIAL).unwrap().unwrap();
+    let child = crate::device::adb::command(&["push"]).spawn().unwrap();
+    println!("\nholding {}", child.id().unwrap());
+    tokio::time::sleep(Duration::from_secs(60)).await;
+}
+
+fn alive(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").starts_with(" Z"))
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_killed_installer_frees_its_lock_and_takes_its_adb_command_with_it() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    let b = bench("killed-holder");
+    let bin = b._state.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("adb"), "#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(bin.join("adb"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "device::install::tests::lock_holder_process",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(HOLDER_DIR, &b._state.0)
+        .env("PATH", path)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let adb = BufReader::new(holder.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| line.strip_prefix("holding ").map(str::to_owned))
+        .expect("the holder reports its adb command");
+    assert!(alive(&adb));
+    b.installer
+        .store
+        .set_pending(
+            SERIAL,
+            Pending {
+                transport: Some(1),
+                mount: Mount::Ro,
+                phase: Phase::Installing,
+                slot: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(b.installer.recover(SERIAL).await.unwrap(), Recovery::Busy);
+    assert!(b.fake.shells().is_empty());
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    let mut recovery = Recovery::Busy;
+    for _ in 0..100 {
+        if !alive(&adb) {
+            recovery = b.installer.recover(SERIAL).await.unwrap();
+            if recovery != Recovery::Busy {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!alive(&adb), "the orphaned adb command is gone");
+    assert_eq!(recovery, Recovery::Recovered);
+}
+
+async fn killed_at<T>(fake: &Fake, step: usize, mode: Fail, work: impl Future<Output = T>) -> bool {
+    {
+        let mut state = fake.state();
+        state.hung = false;
+        state.hang = Some((state.count + step, mode));
+    }
+    let hung = async {
+        while !fake.state().hung {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let killed = tokio::select! {
+        biased;
+        () = hung => true,
+        _ = work => false,
+    };
+    fake.state().hang = None;
+    killed
+}
+
+fn assert_whole(b: &Bench, original: &[(String, Vec<u8>)], enrolled: bool, case: &str) {
+    assert!(b.fake.mounted_ro(), "{case}");
+    assert!(clean(&b.fake), "{case}");
+    assert_eq!(b.installer.store.pending(SERIAL).unwrap(), None, "{case}");
+    assert_eq!(
+        b.fake.sleepd_running(),
+        b.fake.sleepd_installed(),
+        "{case}: the sleep daemon runs whenever it is installed"
+    );
+    let devices = b.installer.store.devices().unwrap();
+    if b.fake.snapshot() == original {
+        assert_eq!(devices.contains_key(SERIAL), enrolled, "{case}");
+    } else {
+        assert_eq!(
+            devices.contains_key(SERIAL),
+            b.fake.sleepd_installed(),
+            "{case}"
+        );
+    }
+    if let Some(secret) = stored_key(&b.installer.store) {
+        assert!(
+            carries(&b.fake, &secret),
+            "{case}: stored key not on the device"
+        );
+    }
+}
+
+async fn killed(kind: Kind, prepare: Option<Kind>) {
+    for (mode, reboot) in [(Fail::Before, false), (Fail::After, true)] {
+        for at in 0.. {
+            let b = bench("killed");
+            if let Some(first) = prepare {
+                b.installer.run(SERIAL, first, &never()).await.unwrap();
+            }
+            let original = b.fake.snapshot();
+            let cancel = never();
+            let run = b.installer.run(SERIAL, kind, &cancel);
+            if !killed_at(&b.fake, at, mode, run).await {
+                assert!(at > 5);
+                break;
+            }
+            if reboot {
+                b.fake.reboot();
+            }
+            let case = format!("{kind:?} step {at} {mode:?} reboot={reboot}");
+            b.installer.recover(SERIAL).await.unwrap();
+            assert_whole(&b, &original, prepare.is_some(), &case);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn being_killed_at_any_loader_step_is_recoverable() {
+    killed(Kind::Loader(TIMINGS), None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn being_killed_at_any_upgrade_step_is_recoverable() {
+    killed(
+        Kind::Loader(TIMINGS),
+        Some(Kind::Loader(Timings::default())),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn being_killed_at_any_sleep_daemon_step_is_recoverable() {
+    killed(
+        Kind::Sleepd(TIMINGS),
+        Some(Kind::Loader(Timings::default())),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn being_killed_at_any_uninstall_step_is_recoverable() {
+    killed(Kind::Uninstall, Some(Kind::Loader(TIMINGS))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn being_killed_during_the_recovery_or_the_next_install_is_recoverable() {
+    let steps = {
+        let b = bench("killed-steps");
+        let before = b.fake.state().count;
+        b.installer
+            .run(SERIAL, Kind::Loader(TIMINGS), &never())
+            .await
+            .unwrap();
+        b.fake.state().count - before
+    };
+    for first in [8, steps - 5, steps - 2] {
+        for install in [false, true] {
+            for at in 0..12 {
+                let b = bench("killed-twice");
+                b.installer
+                    .run(SERIAL, Kind::Loader(Timings::default()), &never())
+                    .await
+                    .unwrap();
+                let original = b.fake.snapshot();
+                let cancel = never();
+                let run = b.installer.run(SERIAL, Kind::Loader(TIMINGS), &cancel);
+                assert!(killed_at(&b.fake, first, Fail::After, run).await);
+                let case = format!("step {first}, then install={install} step {at}");
+                if install {
+                    let again = b.installer.run(SERIAL, Kind::Sleepd(TIMINGS), &cancel);
+                    killed_at(&b.fake, at, Fail::After, again).await;
+                } else {
+                    killed_at(&b.fake, at, Fail::After, b.installer.recover(SERIAL)).await;
+                }
+                b.installer.recover(SERIAL).await.unwrap();
+                assert_whole(&b, &original, true, &case);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn retrying_a_recovery_that_only_lacks_the_remount_leaves_the_screen_alone() {
+    let b = bench("retry-remount");
+    b.installer
+        .run(SERIAL, Kind::Loader(Timings::default()), &never())
+        .await
+        .unwrap();
+    let cancel = never();
+    let run = b.installer.run(SERIAL, Kind::Loader(TIMINGS), &cancel);
+    assert!(killed_at(&b.fake, 8, Fail::After, run).await);
+    std::fs::write(b.fake.path("/mount-busy"), "7").unwrap();
+    std::fs::write(b.fake.path("/supervisorctl.log"), "").unwrap();
+    assert!(b.installer.recover(SERIAL).await.is_err());
+    assert_eq!(
+        b.installer.recover(SERIAL).await.unwrap(),
+        Recovery::Recovered
+    );
+    assert!(b.fake.mounted_ro() && b.fake.sleepd_running());
+    let log = b.fake.read("/supervisorctl.log").unwrap();
+    assert_eq!(log.matches("restart chromium").count(), 1, "{log}");
+}
+
+struct Daemon {
+    scratch: Scratch,
+    child: std::process::Child,
+}
+
+impl Daemon {
+    fn start(name: &str, reachable: bool, sleep_after: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new(name);
+        let dir = &scratch.0;
+        for folder in ["bl", "bin", "state"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        for (file, text) in [
+            ("bl/brightness", "128\n"),
+            ("bl/bl_power", "0\n"),
+            ("level", "128\n"),
+            ("skew", "0\n"),
+            ("checks", ""),
+            ("chromium", "chromium STOPPED\n"),
+            ("uptime", "10.00 5.00\n"),
+        ] {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        for (stub, text) in [
+            (
+                "date",
+                "#!/bin/sh\n[ \"$1\" = +%s ] || exit 1\n\
+                 echo $(( $(/bin/date +%s) + $(cat \"$TEST_DIR/skew\") ))\n",
+            ),
+            (
+                "wget",
+                "#!/bin/sh\necho x >> \"$TEST_DIR/checks\"\n\
+                 if [ -f \"$TEST_DIR/step\" ]; then mv \"$TEST_DIR/step\" \"$TEST_DIR/skew\"; fi\n\
+                 [ -f \"$TEST_DIR/reachable\" ]\n",
+            ),
+            (
+                "supervisorctl",
+                "#!/bin/sh\n[ \"$1\" != status ] || cat \"$TEST_DIR/chromium\"\nexit 0\n",
+            ),
+            ("phb", "#!/bin/sh\necho \"$*\" >> \"$TEST_DIR/phb\"\n"),
+        ] {
+            let path = dir.join("bin").join(stub);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        if reachable {
+            std::fs::write(dir.join("reachable"), "").unwrap();
+        }
+        let script = dir.join("sleepd.sh");
+        std::fs::write(&script, render_sleepd(TIMINGS).unwrap()).unwrap();
+        let shell = ["/usr/bin/dash", "/bin/sh"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+            .unwrap();
+        let child = std::process::Command::new(shell)
+            .arg(&script)
+            .env(
+                "PATH",
+                format!("{}/bin:{}", dir.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("TEST_DIR", dir)
+            .env("BACKLIGHT_DIR", dir.join("bl"))
+            .env("BRIGHTNESS_FILE", dir.join("level"))
+            .env("CLOCK_FILE", dir.join("clock"))
+            .env("STATE_DIR", dir.join("state"))
+            .env("MISC_DEVICE", "misc")
+            .env("UPTIME_FILE", dir.join("uptime"))
+            .env("INPUT_GLOB", dir.join("no-input"))
+            .env("TICK", "0.02")
+            .env("CHECK_EVERY", "1")
+            .env("SLEEP_AFTER", sleep_after.to_string())
+            .stdout(std::fs::File::create(dir.join("log")).unwrap())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let daemon = Self { scratch, child };
+        daemon.until("the first check", |d| d.checks() >= 1);
+        daemon
+    }
+
+    fn read(&self, file: &str) -> String {
+        std::fs::read_to_string(self.scratch.0.join(file)).unwrap_or_default()
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        std::fs::write(self.scratch.0.join(file), text).unwrap();
+    }
+
+    fn checks(&self) -> usize {
+        self.read("checks").lines().count()
+    }
+
+    fn until(&self, what: &str, check: impl Fn(&Self) -> bool) {
+        for _ in 0..500 {
+            if check(self) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for {what}: {}", self.read("log"));
+    }
+
+    fn more_checks(&self, count: usize) {
+        let seen = self.checks();
+        self.until("more checks", |d| d.checks() >= seen + count);
+    }
+
+    fn touch(&self) {
+        self.write("state/tuxthing-sleepd.input", "x\n");
+        self.until("the input", |d| {
+            d.read("state/tuxthing-sleepd.input").is_empty()
+        });
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn the_sleep_daemon_names_its_build_and_the_dim_level_of_the_service() {
+    let script = render_sleepd(TIMINGS).unwrap();
+    assert_eq!(script.matches(&sleepd_build()).count(), 1);
+    assert!(!script.contains(SLEEPD_BUILD));
+    assert!(script.contains(&format!("\nBACKLIGHT_DIM={BACKLIGHT_DIM}\n")));
+}
+
+#[test]
+fn a_clock_step_during_the_health_check_does_not_put_the_screen_to_sleep() {
+    let daemon = Daemon::start("sleepd-step", false, 600);
+    daemon.write("step", "3600\n");
+    daemon.until("the step", |d| d.read("log").contains("clock stepped by"));
+    daemon.more_checks(2);
+    let log = daemon.read("log");
+    assert!(!log.contains("sleeping"), "{log}");
+    assert_eq!(daemon.read("bl/brightness"), "128\n");
+}
+
+#[test]
+fn a_touch_lights_a_dimmed_screen_only_while_the_pc_is_unreachable() {
+    let daemon = Daemon::start("sleepd-dimmed", true, 0);
+    daemon.write("bl/brightness", "243\n");
+    daemon.touch();
+    daemon.more_checks(2);
+    assert_eq!(daemon.read("bl/brightness"), "243\n", "the page wakes it");
+    std::fs::remove_file(daemon.scratch.0.join("reachable")).unwrap();
+    daemon.more_checks(2);
+    assert_eq!(daemon.read("bl/brightness"), "243\n", "no touch, no light");
+    daemon.touch();
+    daemon.until("light", |d| d.read("bl/brightness") == "128\n");
+    daemon.write("reachable", "");
+    daemon.more_checks(2);
+    daemon.write("bl/brightness", "243\n");
+    std::fs::remove_file(daemon.scratch.0.join("reachable")).unwrap();
+    daemon.touch();
+    daemon.until("light again", |d| d.read("bl/brightness") == "128\n");
+    assert!(!daemon.read("log").contains("sleeping"));
+}
+
+#[test]
+fn a_boot_is_marked_as_good_once_and_only_when_chromium_runs() {
+    let daemon = Daemon::start("sleepd-boot", true, 0);
+    daemon.more_checks(1);
+    assert_eq!(daemon.read("phb"), "", "too early");
+    daemon.write("uptime", "61.00 5.00\n");
+    daemon.more_checks(1);
+    assert_eq!(daemon.read("phb"), "", "no Chromium");
+    daemon.write("chromium", "chromium RUNNING pid 1\n");
+    daemon.write("uptime", "125.00 5.00\n");
+    daemon.until("the mark", |d| {
+        d.read("log").contains("boot marked as good")
+    });
+    daemon.write("uptime", "500.00 5.00\n");
+    daemon.more_checks(2);
+    assert_eq!(daemon.read("phb"), "-r 1 misc\n");
 }

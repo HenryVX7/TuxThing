@@ -14,11 +14,11 @@ dry=${DRY_RUN:-0}
 
 files=()
 for f in dist/tuxthing-"$version".tar.gz dist/tuxthing-"$version"-vendor.tar.xz dist/tuxthing-"$version"-*-linux.tar.gz dist/SHA256SUMS \
-         packages/arch/*.pkg.tar.zst packages/fedora/*.rpm; do
+         windows/*.exe packages/arch/*.pkg.tar.zst packages/fedora/*.rpm; do
   [[ -f "$f" ]] || fail "missing $f"
   files+=("$f")
 done
-(cd packages && sha256sum arch/*.pkg.tar.zst fedora/*.rpm | sed 's| [a-z]*/| |') >packages/PACKAGES.SHA256SUMS
+sha256sum packages/arch/*.pkg.tar.zst packages/fedora/*.rpm windows/*.exe | sed -E 's|  .*/|  |' >packages/PACKAGES.SHA256SUMS
 files+=(packages/PACKAGES.SHA256SUMS)
 
 package_url="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/tuxthing/$version"
@@ -26,17 +26,19 @@ links='[]'
 for f in "${files[@]}"; do
   name=${f##*/}
   case "$name" in
-    *.pkg.tar.zst|*.rpm) type=package ;;
+    *.pkg.tar.zst|*.rpm|*.exe) type=package ;;
     *) type=other ;;
   esac
   if [[ "$dry" == 1 ]]; then
     echo "would upload $f to $package_url/$name"
   else
-    curl -fsS --retry 3 --header "JOB-TOKEN: $CI_JOB_TOKEN" --upload-file "$f" "$package_url/$name" >/dev/null
+    curl -fsS --retry 3 --header @<(printf 'JOB-TOKEN: %s\n' "$CI_JOB_TOKEN") --upload-file "$f" "$package_url/$name" >/dev/null
     echo "uploaded $name"
   fi
-  links=$(jq -c --arg name "$name" --arg url "$package_url/$name" --arg type "$type" \
-    '. + [{name: $name, url: $url, direct_asset_path: ("/" + $name), link_type: $type}]' <<<"$links")
+  path="/${name//[^A-Za-z0-9._-]/-}"
+  [[ "$path" =~ ^/[^/][-._A-Za-z0-9/]+[0-9A-Za-z]$ && "$path" != *//* ]] || fail "no valid GitLab link path for $name"
+  links=$(jq -c --arg name "$name" --arg url "$package_url/$name" --arg type "$type" --arg path "$path" \
+    '. + [{name: $name, url: $url, direct_asset_path: $path, link_type: $type}]' <<<"$links")
 done
 
 title="TuxThing $tag"
@@ -61,9 +63,9 @@ Built and tested by pipeline ${CI_PIPELINE_URL:-(local)} from ${CI_COMMIT_SHA:-H
 - \`SHA256SUMS\`: checksums of the three files above, the set \`scripts/release.sh --publish --from-ci\` downloads
 - \`*.pkg.tar.zst\`: Arch packages, built with makepkg and installed in archlinux:latest
 - \`*.rpm\`: Fedora packages and source RPMs, built with rpmbuild and installed in fedora:latest
-- \`PACKAGES.SHA256SUMS\`: checksums of the packages
+- \`TuxThing_*_x64-setup.exe\`: the Windows installer
+- \`PACKAGES.SHA256SUMS\`: checksums of the packages and the installer
 
-No Windows installer: that is built and signed on the release PC.
 NOTES
 )
 
@@ -74,7 +76,7 @@ if [[ "$dry" == 1 ]]; then
   jq . <<<"$payload"
   exit 0
 fi
-status=$(curl -sS -o response.json -w '%{http_code}' --request POST --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+status=$(curl -sS -o response.json -w '%{http_code}' --request POST --header @<(printf 'JOB-TOKEN: %s\n' "$CI_JOB_TOKEN") \
   --header 'Content-Type: application/json' --data "$payload" "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases")
 case "$status" in
   201) jq -r '"released \(.name): \(._links.self)"' response.json ;;

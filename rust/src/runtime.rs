@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 #[cfg(target_os = "linux")]
 use tuxthing::linux as platform;
-use tuxthing::model::{Audio, AudioAction, AudioPrefs, Input, MediaAction};
+use tuxthing::model::{Audio, AudioAction, AudioPrefs, Input, MediaAction, Misses, Player};
 #[cfg(windows)]
 use tuxthing::windows as platform;
 
@@ -19,7 +19,35 @@ const INPUTS_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Snapshot {
     pub selection: Selection,
     pub audio: Option<Audio>,
+    pub held_audio: Option<Audio>,
     pub media_ok: bool,
+}
+
+impl Snapshot {
+    fn read_media(&mut self, players: anyhow::Result<Vec<Player>>, misses: &mut Misses) {
+        self.media_ok = players.is_ok();
+        match players {
+            Ok(players) => {
+                misses.clear();
+                self.selection.update(players);
+            }
+            Err(_) if misses.tolerate() => {}
+            Err(_) => self.selection.update(Vec::new()),
+        }
+    }
+
+    fn player_changed(&mut self) {
+        if let Some(audio) = self.audio.take() {
+            self.held_audio = Some(audio);
+        }
+    }
+
+    fn read_audio(&mut self, audio: Option<Audio>) -> bool {
+        let held = self.held_audio.take().is_some();
+        let changed = held || self.audio != audio;
+        self.audio = audio;
+        changed
+    }
 }
 
 enum MediaRequest {
@@ -70,6 +98,7 @@ impl Runtime {
             .spawn(move || {
                 let mut backend = (!demo_mode).then(platform::Media::default);
                 let mut failed = false;
+                let mut misses = Misses::default();
                 while let Some(request) = media_rx.blocking_recv() {
                     let previous = snapshots.borrow().selection.current().map(|p| p.id.clone());
                     let cycle = matches!(request, MediaRequest::Cycle);
@@ -98,14 +127,13 @@ impl Runtime {
                     failed = result.is_err();
                     let mut changed = false;
                     snapshots.send_modify(|s| {
-                        s.media_ok = !failed;
-                        s.selection.update(result.unwrap_or_default());
+                        s.read_media(result, &mut misses);
                         if cycle {
                             s.selection.cycle();
                         }
                         changed = s.selection.current().map(|p| &p.id) != previous.as_ref();
                         if changed {
-                            s.audio = None;
+                            s.player_changed();
                         }
                     });
                     if changed {
@@ -148,9 +176,7 @@ impl Runtime {
                         if player.as_ref().map(|p| &p.id) != s.selection.current().map(|p| &p.id) {
                             return false;
                         }
-                        let audio = result.ok();
-                        let changed = s.audio != audio;
-                        s.audio = audio;
+                        let changed = s.read_audio(result.ok());
                         if let Some((ack, id)) = ack
                             && !failed
                         {
@@ -225,5 +251,58 @@ impl Runtime {
             .await
             .map_err(|_| anyhow::anyhow!("Listing inputs timed out."))?
             .map_err(|_| anyhow::anyhow!("The audio worker stopped."))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn player(id: &str, status: &str) -> Player {
+        Player {
+            id: id.into(),
+            title: id.into(),
+            status: status.into(),
+            ..Player::default()
+        }
+    }
+
+    #[test]
+    fn failed_media_reads_keep_the_pin_until_they_persist() {
+        let mut s = Snapshot::default();
+        let mut misses = Misses::default();
+        let players = || vec![player("a", "Paused"), player("b", "Playing")];
+        s.read_media(Ok(players()), &mut misses);
+        s.selection.cycle();
+        for _ in 0..2 {
+            for _ in 0..3 {
+                s.read_media(Err(anyhow::anyhow!("no bus")), &mut misses);
+                assert!(!s.media_ok);
+                assert_eq!(s.selection.current().unwrap().id, "a");
+            }
+            s.read_media(Ok(players()), &mut misses);
+            assert_eq!(s.selection.pinned.as_deref(), Some("a"));
+        }
+        for _ in 0..4 {
+            s.read_media(Err(anyhow::anyhow!("no bus")), &mut misses);
+        }
+        assert!(s.selection.current().is_none() && s.selection.pinned.is_none());
+    }
+
+    #[test]
+    fn a_player_change_holds_the_audio_until_the_next_read() {
+        let mic = Audio {
+            mic_present: true,
+            mic_muted: true,
+            ..Audio::default()
+        };
+        let mut s = Snapshot::default();
+        assert!(s.read_audio(Some(mic.clone())));
+        assert!(!s.read_audio(Some(mic.clone())));
+        s.player_changed();
+        s.player_changed();
+        assert!(s.audio.is_none() && s.held_audio.as_ref() == Some(&mic));
+        assert!(s.read_audio(None));
+        assert!(s.held_audio.is_none());
     }
 }

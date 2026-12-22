@@ -2,14 +2,14 @@ use crate::{
     admin,
     flyout::{self, Area, Edge},
     resident::{
-        allows_control, describe, restart_due, service_args, start_hidden, stored_control, HIDDEN,
+        allows_control, describe, fitted_height, fresh_log, old_log, restart_due, service_args,
+        start_hidden, starts_with_windows, stored_control, HIDDEN,
     },
-    Controls, Status,
+    Controls, Help, Status,
 };
 use serde_json::Value;
 use std::{
-    fs::{self, File},
-    io,
+    fs, io,
     os::windows::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
@@ -52,12 +52,17 @@ use windows_sys::Win32::{
         },
     },
 };
-use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+use winreg::{
+    enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
+    RegKey,
+};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const APPROVED_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const THEME_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
-const PAPER_LIGHT: Color = Color(237, 240, 244, 255);
-const PAPER_DARK: Color = Color(8, 11, 16, 255);
+const PAPER_LIGHT: Color = Color(249, 249, 255, 255);
+const PAPER_DARK: Color = Color(17, 19, 24, 255);
 const APP_KEY: &str = r"Software\TuxThing";
 const NAME: &str = "TuxThing";
 const ASKED: &str = "StartAtSignInSet";
@@ -295,7 +300,6 @@ fn position(app: &AppHandle, flyout: &Flyout, window: &WebviewWindow) -> tauri::
     let scale = monitor.scale_factor();
     let config = &app.config().app.windows[0];
     let physical = |value: f64| (value * scale).round() as i32;
-    let size = (physical(config.width), physical(config.height));
     let gap = physical(GAP);
     let work = monitor.work_area();
     let work = Area {
@@ -313,6 +317,10 @@ fn position(app: &AppHandle, flyout: &Flyout, window: &WebviewWindow) -> tauri::
     let work = taskbar().map_or(work, |(bar, edge)| {
         flyout::beside_taskbar(work, whole, bar, edge)
     });
+    let size = (
+        physical(config.width),
+        fitted_height(physical(config.height), work.height, gap),
+    );
     let (x, y) = match icon {
         Some(icon) => flyout::place(icon, overflow_panel(), whole, work, size, gap),
         None => flyout::corner(work, size, gap),
@@ -333,22 +341,50 @@ fn service_path() -> Option<PathBuf> {
 }
 
 fn starts_at_sign_in() -> bool {
-    RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey(RUN_KEY)
+    starts_from(RUN_KEY, APPROVED_KEY)
+}
+
+fn starts_from(run_key: &str, approved_key: &str) -> bool {
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    let run = user
+        .open_subkey(run_key)
         .and_then(|key| key.get_value::<String, _>(NAME))
-        .is_ok()
+        .is_ok();
+    let approved = user
+        .open_subkey(approved_key)
+        .and_then(|key| key.get_raw_value(NAME))
+        .ok();
+    starts_with_windows(run, approved.as_ref().map(|value| &value.bytes[..]))
+}
+
+fn delete_value(key: &str) -> io::Result<()> {
+    let deleted = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(key, KEY_SET_VALUE)
+        .and_then(|key| key.delete_value(NAME));
+    match deleted {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 fn set_start_at_sign_in(enabled: bool) -> io::Result<()> {
-    let user = RegKey::predef(HKEY_CURRENT_USER);
-    let (run, _) = user.create_subkey(RUN_KEY)?;
-    if enabled {
-        let exe = std::env::current_exe()?;
-        run.set_value(NAME, &format!("\"{}\" {HIDDEN}", exe.display()))?;
-    } else if starts_at_sign_in() {
-        run.delete_value(NAME)?;
+    switch_start(RUN_KEY, APPROVED_KEY, enabled)?;
+    RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(APP_KEY)?
+        .0
+        .set_value(ASKED, &1u32)
+}
+
+fn switch_start(run_key: &str, approved_key: &str, enabled: bool) -> io::Result<()> {
+    if !enabled {
+        return delete_value(run_key);
     }
-    user.create_subkey(APP_KEY)?.0.set_value(ASKED, &1u32)
+    let exe = std::env::current_exe()?;
+    RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(run_key)?
+        .0
+        .set_value(NAME, &format!("\"{}\" {HIDDEN}", exe.display()))?;
+    delete_value(approved_key)
 }
 
 fn stored_allow_control(key: &str) -> bool {
@@ -472,7 +508,7 @@ impl Service {
             .args(service_args(self.allow_control))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(File::create(&self.log)?)
+            .stderr(fresh_log(&self.log)?)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
         if unsafe { AssignProcessToJobObject(self.job.as_raw_handle(), child.as_raw_handle()) } == 0
@@ -524,6 +560,20 @@ pub fn controls(app: &AppHandle) -> Controls {
     }
 }
 
+pub fn help(app: &AppHandle) -> Help {
+    let log = with_service(app, |service| service.log.clone());
+    Help {
+        start: None,
+        restarts: log.is_some(),
+        logs: log
+            .iter()
+            .flat_map(|log| [log.clone(), old_log(log)])
+            .filter(|log| log.is_file())
+            .map(|log| log.display().to_string())
+            .collect(),
+    }
+}
+
 pub async fn set_controls(app: &AppHandle, allow_control: bool) -> Result<(), String> {
     let sidecar = app.state::<Sidecar>();
     if sidecar.switching.swap(true, Ordering::AcqRel) {
@@ -563,9 +613,11 @@ async fn switch_controls(app: &AppHandle, allow_control: bool) -> Result<(), Str
             _ => {}
         }
         if Instant::now() >= deadline {
+            let log = with_service(app, |service| service.log.display().to_string());
             return Err(format!(
-                "Service not back after {} seconds; see service.log in Logs",
-                SWITCH_WAIT.as_secs()
+                "Service not back after {} seconds. Log: {}",
+                SWITCH_WAIT.as_secs(),
+                log.unwrap_or_default()
             ));
         }
         tokio::time::sleep(SWITCH_POLL).await;
@@ -615,9 +667,36 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
         starts_at_sign_in(),
         None::<&str>,
     )?;
+    let reboot = MenuItem::with_id(
+        app,
+        "device-reboot",
+        "Restart Car Thing…",
+        true,
+        None::<&str>,
+    )?;
+    let poweroff = MenuItem::with_id(
+        app,
+        "device-poweroff",
+        "Power off Car Thing…",
+        true,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, "quit", "Quit TuxThing", true, None::<&str>)?;
     let line = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open, &sign_in, &line, &quit])?;
+    let device_line = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open,
+            &sign_in,
+            &device_line,
+            &reboot,
+            &poweroff,
+            &line,
+            &quit,
+        ],
+    )?;
+    let sign_in_shown = sign_in.clone();
     app.manage(Flyout::default());
     if let Err(error) = quit_on_request(app) {
         eprintln!("The installer cannot ask TuxThing to quit: {error}");
@@ -635,7 +714,11 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
                 }
                 let _ = sign_in.set_checked(starts_at_sign_in());
             }
-            _ => {}
+            item => {
+                if crate::ask_device(app, item) {
+                    show(app);
+                }
+            }
         })
         .on_tray_icon_event(|tray, event| {
             let app = tray.app_handle();
@@ -671,6 +754,7 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut shown = String::new();
+        let mut starts = starts_at_sign_in();
         tokio::time::sleep(Duration::from_secs(1)).await;
         loop {
             let text = check(&app).await;
@@ -681,6 +765,10 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
             {
                 shown = text;
             }
+            let starts_now = starts_at_sign_in();
+            if starts_now != starts && sign_in_shown.set_checked(starts_now).is_ok() {
+                starts = starts_now;
+            }
             tokio::time::sleep(POLL).await;
         }
     });
@@ -690,6 +778,35 @@ pub fn start(app: &AppHandle) -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use winreg::{enums::REG_BINARY, RegValue};
+
+    #[test]
+    fn switching_on_undoes_task_managers_switch() {
+        let key = format!(r"{APP_KEY}\Test-sign-in-{}", std::process::id());
+        let (run, approved) = (format!(r"{key}\Run"), format!(r"{key}\Approved"));
+        let user = RegKey::predef(HKEY_CURRENT_USER);
+        assert!(!starts_from(&run, &approved));
+        switch_start(&run, &approved, true).unwrap();
+        assert!(starts_from(&run, &approved));
+        user.create_subkey(&approved)
+            .unwrap()
+            .0
+            .set_raw_value(
+                NAME,
+                &RegValue {
+                    bytes: vec![3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8].into(),
+                    vtype: REG_BINARY,
+                },
+            )
+            .unwrap();
+        assert!(!starts_from(&run, &approved));
+        switch_start(&run, &approved, true).unwrap();
+        assert!(starts_from(&run, &approved));
+        switch_start(&run, &approved, false).unwrap();
+        switch_start(&run, &approved, false).unwrap();
+        assert!(!starts_from(&run, &approved));
+        user.delete_subkey_all(&key).unwrap();
+    }
 
     #[test]
     fn the_controls_setting_survives_a_round_trip_through_the_registry() {

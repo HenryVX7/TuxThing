@@ -1,4 +1,4 @@
-use crate::{admin, config};
+use crate::{admin, config, model::now_ms};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -105,6 +105,30 @@ pub struct Link {
     pub installing: Vec<String>,
     pub state_dir: Option<PathBuf>,
     pub screen: bool,
+    pub scores: Option<Scores>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scores {
+    NotNeeded,
+    Answering,
+    Failing { seconds: u64 },
+}
+
+impl Scores {
+    fn from_status(sports: &Value, now: u64) -> Option<Self> {
+        if sports["enabled"] != json!(true) {
+            return None;
+        }
+        let since = sports["since"].as_u64();
+        Some(match (sports["source"].as_str(), since) {
+            (Some("failing"), since) => Self::Failing {
+                seconds: now.saturating_sub(since.unwrap_or(now)) / 1000,
+            },
+            (_, None) => Self::NotNeeded,
+            _ => Self::Answering,
+        })
+    }
 }
 
 impl Link {
@@ -126,6 +150,7 @@ impl Link {
             installing: serials("installing"),
             state_dir: status["stateDir"].as_str().map(PathBuf::from),
             screen: status["device"].as_bool().unwrap_or(false),
+            scores: Scores::from_status(&status["sports"], now_ms()),
         }
     }
 }
@@ -906,12 +931,34 @@ fn clock_check(installed: &Installed) -> Check {
     }
 }
 
+fn time_ago(seconds: u64) -> String {
+    match seconds {
+        0..60 => "less than a minute ago".into(),
+        60..7200 => format!("{} min ago", seconds / 60),
+        _ => format!("{} hours ago", seconds / 3600),
+    }
+}
+
+fn sports_check(facts: &Facts) -> Option<Check> {
+    const NAME: &str = "sports_source";
+    Some(match link(facts)?.scores? {
+        Scores::NotNeeded => Check::pass(NAME, "ESPN's scores not needed right now"),
+        Scores::Answering => Check::pass(NAME, "ESPN's scores answering"),
+        Scores::Failing { seconds } => Check::warn(
+            NAME,
+            format!("ESPN's scores stopped answering {}", time_ago(seconds)),
+            "Nothing to fix on this PC. The Sports page hides itself until ESPN answers again",
+        ),
+    })
+}
+
 pub fn evaluate(facts: &Facts) -> Vec<Check> {
     let mut checks = Vec::new();
     dependency_checks(facts, &mut checks);
     service_checks(facts, &mut checks);
     server_checks(facts, &mut checks);
     device_checks(facts, &mut checks);
+    checks.extend(sports_check(facts));
     checks
 }
 
@@ -1345,6 +1392,7 @@ mod tests {
                 installing: Vec::new(),
                 state_dir: None,
                 screen: true,
+                scores: None,
             }),
             config_path: "/home/u/.config/tuxthing/config.toml".into(),
             settings: Settings::Valid(Vec::new()),
@@ -2221,5 +2269,42 @@ mod tests {
         let check = find(&checks, "state_dir");
         assert!(check.ok && check.fix.as_deref().unwrap().contains("sudo"));
         assert!(check.detail.contains("/root/.local/state/tuxthing"));
+    }
+
+    #[test]
+    fn the_scores_source_is_checked_only_while_sports_is_on() {
+        let now = 10_000_000;
+        let read = |sports: Value| Scores::from_status(&sports, now);
+        assert_eq!(read(Value::Null), None);
+        assert_eq!(read(json!({"enabled": false, "source": "off"})), None);
+        let on = |source: &str, since: Value| {
+            read(json!({"enabled": true, "source": source, "since": since}))
+        };
+        assert_eq!(on("ok", Value::Null), Some(Scores::NotNeeded));
+        assert_eq!(on("ok", json!(9_000_000)), Some(Scores::Answering));
+        let failing = on("failing", json!(9_280_000));
+        assert_eq!(failing, Some(Scores::Failing { seconds: 720 }));
+
+        let check = |scores| {
+            let mut facts = healthy(Os::Linux);
+            facts.channel = Channel::Answering(Link {
+                scores,
+                ..Link::default()
+            });
+            let checks = evaluate(&facts);
+            checks.into_iter().find(|c| c.name == "sports_source")
+        };
+        assert_eq!(check(None), None);
+        for fine in [Scores::NotNeeded, Scores::Answering] {
+            let check = check(Some(fine)).unwrap();
+            assert!(check.ok && check.fix.is_none(), "{check:?}");
+        }
+        let warned = check(failing).unwrap();
+        assert!(warned.ok, "a warning, not a problem");
+        assert_eq!(warned.detail, "ESPN's scores stopped answering 12 min ago");
+        let fix = warned.fix.unwrap();
+        assert!(fix.starts_with("Nothing to fix on this PC") && fix.contains("hides itself"));
+        assert_eq!(time_ago(59), "less than a minute ago");
+        assert_eq!(time_ago(7200), "2 hours ago");
     }
 }

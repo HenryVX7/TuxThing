@@ -67,6 +67,7 @@ struct FakeState {
     received: Vec<(String, Option<String>, Value)>,
     channel: Value,
     valid: Vec<String>,
+    refuse_logins: Option<i64>,
     authorize_error: bool,
     pongs: Vec<Value>,
     handshakes: Vec<Value>,
@@ -75,6 +76,16 @@ struct FakeState {
     action_error: Option<i64>,
     guild_channels: Value,
     deaf_reader: bool,
+    faults: Vec<Fault>,
+    subscribed: Vec<(String, Value)>,
+    joins_behind_snapshot: Vec<Value>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Fault {
+    cmd: &'static str,
+    evt: Option<&'static str>,
+    silent: bool,
 }
 
 struct Fake {
@@ -101,6 +112,7 @@ impl Fake {
         std::fs::create_dir_all(&dir).unwrap();
         let state = FakeState {
             valid: vec!["acc-1".into(), "acc-2".into()],
+            refuse_logins: None,
             guild_channels: json!([]),
             ..Default::default()
         };
@@ -266,8 +278,34 @@ async fn handle(
         {
             let mut s = lk(&state);
             s.received.push((cmd.clone(), evt.clone(), args.clone()));
+            let fault = s
+                .faults
+                .iter()
+                .position(|f| f.cmd == cmd && f.evt == evt.as_deref())
+                .map(|i| s.faults.remove(i));
+            if fault.as_ref().is_none_or(|f| f.silent)
+                && let Some(evt) = &evt
+            {
+                let subscription = (evt.clone(), args.clone());
+                match cmd.as_str() {
+                    "SUBSCRIBE" => s.subscribed.push(subscription),
+                    "UNSUBSCRIBE" => {
+                        if let Some(i) = s.subscribed.iter().position(|x| *x == subscription) {
+                            s.subscribed.remove(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if fault.as_ref().is_some_and(|f| f.silent) {
+                continue;
+            }
             let error = |code: i64| json!({"code": code, "message": "nope"});
             match cmd.as_str() {
+                _ if fault.is_some() => {
+                    reply["evt"] = json!("ERROR");
+                    reply["data"] = error(1000);
+                }
                 "AUTHORIZE" if s.authorize_error => {
                     reply["evt"] = json!("ERROR");
                     reply["data"] = error(5000);
@@ -275,14 +313,27 @@ async fn handle(
                 "AUTHORIZE" => reply["data"] = json!({"code": "code-xyz"}),
                 "AUTHENTICATE" => {
                     let token = args["access_token"].as_str().unwrap_or_default();
-                    if s.valid.iter().any(|v| v == token) {
+                    let refusal = s.refuse_logins;
+                    if refusal.is_none() && s.valid.iter().any(|v| v == token) {
                         reply["data"] = json!({"user": {"id": SELF_ID, "username": "selfiename"}});
                     } else {
                         reply["evt"] = json!("ERROR");
-                        reply["data"] = error(4009);
+                        reply["data"] = error(refusal.unwrap_or(4009));
                     }
                 }
-                "GET_SELECTED_VOICE_CHANNEL" => reply["data"] = s.channel.clone(),
+                "GET_SELECTED_VOICE_CHANNEL" => {
+                    reply["data"] = s.channel.clone();
+                    if s.subscribed.len() > EVENTS && !s.joins_behind_snapshot.is_empty() {
+                        let joined = s.joins_behind_snapshot.remove(0);
+                        s.channel["voice_states"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(joined.clone());
+                        after = Some(
+                            json!({"cmd": "DISPATCH", "evt": "VOICE_STATE_CREATE", "data": joined}),
+                        );
+                    }
+                }
                 "SUBSCRIBE" | "UNSUBSCRIBE" => {
                     reply["evt"] = json!(evt);
                     reply["data"] = json!({"evt": evt});
@@ -336,10 +387,11 @@ async fn handle(
                 _ => {}
             }
         }
-        send(&writer, OP_FRAME, &reply).await;
+        let mut frames = encode(OP_FRAME, reply.to_string().as_bytes());
         if let Some(after) = after {
-            send(&writer, OP_FRAME, &after).await;
+            frames.extend(encode(OP_FRAME, after.to_string().as_bytes()));
         }
+        let _ = writer.lock().await.write_all(&frames).await;
     }
 }
 
@@ -349,6 +401,8 @@ type Responses = HashMap<String, (u16, Value)>;
 struct FakeHttp {
     calls: Mutex<Vec<HashMap<String, String>>>,
     responses: Mutex<Responses>,
+    offline: std::sync::atomic::AtomicBool,
+    held: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
 }
 
 impl FakeHttp {
@@ -370,14 +424,40 @@ impl FakeHttp {
         );
         Arc::new(http)
     }
+
+    fn answer(&self, grant: &str, status: u16, body: Value) {
+        lk(&self.responses).insert(grant.into(), (status, body));
+    }
+
+    fn hold(&self, grant: &str) -> Arc<tokio::sync::Notify> {
+        let release = Arc::new(tokio::sync::Notify::new());
+        lk(&self.held).insert(grant.into(), release.clone());
+        release
+    }
+
+    fn asked(&self, grant: &str) -> usize {
+        lk(&self.calls)
+            .iter()
+            .filter(|form| form["grant_type"] == grant)
+            .count()
+    }
 }
 
 impl TokenEndpoint for FakeHttp {
     fn post(&self, form: oauth::Form) -> BoxFuture<'_, Result<(u16, Value), &'static str>> {
         let form: HashMap<String, String> = form.into_iter().map(|(k, v)| (k.into(), v)).collect();
-        let answer = lk(&self.responses)[&form["grant_type"]].clone();
+        let grant = form["grant_type"].clone();
         lk(&self.calls).push(form);
-        Box::pin(async move { Ok(answer) })
+        let held = lk(&self.held).get(&grant).cloned();
+        Box::pin(async move {
+            if let Some(held) = held {
+                held.notified().await;
+            }
+            if self.offline.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("request failed");
+            }
+            Ok(lk(&self.responses)[&grant].clone())
+        })
     }
 }
 
@@ -412,6 +492,8 @@ impl Harness {
         let http = FakeHttp::new();
         let options = Options {
             ipc_paths: Some(vec![path]),
+            reread: Duration::from_millis(50),
+            sync_timeout: Duration::from_millis(300),
             grace,
             backoff: (Duration::from_millis(50), Duration::from_millis(200)),
             ..Options::new(CLIENT_ID)
@@ -462,6 +544,10 @@ async fn until(what: &str, mut condition: impl FnMut() -> bool) {
 }
 
 const GRACE: Duration = Duration::from_millis(300);
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
 
 #[tokio::test]
 async fn authorize_uses_pkce_without_redirect_and_reuses_the_connection() {
@@ -580,6 +666,44 @@ async fn refresh_near_expiry() {
         fake.cmds("AUTHENTICATE").last().unwrap().1,
         json!({"access_token": "acc-2"})
     );
+}
+
+#[tokio::test]
+async fn a_login_discord_keeps_refusing_is_renewed_once() {
+    for expires_in in [86400.0, -5.0] {
+        let fake = Fake::new().await;
+        fake.set(|s| s.refuse_logins = Some(4006));
+        let h = Harness::new(&fake, Some(good_token(expires_in)), GRACE)
+            .await
+            .started();
+        until("several attempts", || fake.cmds("AUTHENTICATE").len() >= 5).await;
+        assert_eq!(h.http.asked("refresh_token"), 1, "{expires_in}");
+        let status = h.client.status();
+        assert_eq!(status.state, State::Error);
+        let error = status.error.unwrap();
+        assert!(
+            error.contains("Discord refused the login") && error.contains("4006"),
+            "{error}"
+        );
+        assert_eq!(h.store.get().await.unwrap().access_token, "acc-2");
+        fake.set(|s| s.refuse_logins = None);
+        until("connected", || h.state() == State::Connected).await;
+        assert_eq!(h.http.asked("refresh_token"), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_renewed_login_discord_calls_invalid_is_dropped() {
+    let fake = Fake::new().await;
+    fake.set(|s| s.refuse_logins = Some(4006));
+    let h = Harness::new(&fake, Some(good_token(86400.0)), GRACE)
+        .await
+        .started();
+    until("a refusal", || h.state() == State::Error).await;
+    fake.set(|s| s.refuse_logins = Some(4009));
+    until("needs auth", || h.state() == State::NeedsAuth).await;
+    assert_eq!(h.http.asked("refresh_token"), 1);
+    assert!(h.store.get().await.is_none());
 }
 
 #[tokio::test]
@@ -768,7 +892,7 @@ async fn channel_switch_unsubscribes_the_old_channel_first() {
     let mut expected = vec!["UNSUBSCRIBE".to_owned(); 5];
     expected.extend(vec!["SUBSCRIBE".to_owned(); 5]);
     assert_eq!(kinds, expected);
-    assert!(fake.cmds("GET_SELECTED_VOICE_CHANNEL").len() <= 3);
+    assert!(fake.cmds("GET_SELECTED_VOICE_CHANNEL").len() <= 5);
 }
 
 #[tokio::test]
@@ -867,12 +991,348 @@ async fn forget_drops_the_login_and_never_prompts() {
         .await
         .started();
     until("call", || h.call().is_some()).await;
-    h.client.forget().await.unwrap();
+    h.client.forget(soon()).await.unwrap();
     assert_eq!(h.state(), State::NeedsAuth);
     assert!(h.call().is_none() && h.store.get().await.is_none());
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(h.state(), State::NeedsAuth);
     assert!(fake.cmds("AUTHORIZE").is_empty());
+}
+
+#[derive(Default)]
+struct Keys {
+    blob: Mutex<Option<Vec<u8>>>,
+    locked: std::sync::atomic::AtomicBool,
+    prompts: std::sync::atomic::AtomicUsize,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl Keys {
+    fn holding(token: &Token, locked: bool) -> Arc<Self> {
+        Arc::new(Self {
+            blob: Mutex::new(Some(token.to_json())),
+            locked: locked.into(),
+            ..Self::default()
+        })
+    }
+
+    fn store(self: &Arc<Self>) -> Store {
+        Store::with_keyring(Some(Box::new(FakeKeyring(self.clone()))))
+    }
+
+    fn lock(&self, locked: bool) {
+        self.locked.store(locked, SeqCst);
+    }
+
+    fn stored(&self) -> Option<Token> {
+        lk(&self.blob).as_deref().and_then(Token::parse)
+    }
+
+    fn refuses(&self) -> bool {
+        let locked = self.locked.load(SeqCst);
+        if locked {
+            self.prompts.fetch_add(1, SeqCst);
+        }
+        locked
+    }
+}
+
+use std::sync::atomic::Ordering::SeqCst;
+
+struct FakeKeyring(Arc<Keys>);
+
+impl Keyring for FakeKeyring {
+    fn available(&self) -> bool {
+        true
+    }
+    fn read(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        self.0.reads.fetch_add(1, SeqCst);
+        if self.0.refuses() {
+            return Ok(None);
+        }
+        Ok(lk(&self.0.blob).clone())
+    }
+    fn read_without_prompt(&self, _: Instant) -> Result<Found, StoreError> {
+        self.0.reads.fetch_add(1, SeqCst);
+        let blob = lk(&self.0.blob).clone();
+        if blob.is_some() && self.0.locked.load(SeqCst) {
+            return Ok(Found::Locked);
+        }
+        Ok(blob.into())
+    }
+    fn write(&self, blob: &[u8]) -> Result<(), StoreError> {
+        if self.0.refuses() {
+            return Err(StoreError("exit status 1".into()));
+        }
+        *lk(&self.0.blob) = Some(blob.to_vec());
+        Ok(())
+    }
+    fn delete(&self, _: Instant) -> Result<(), StoreError> {
+        if !self.0.locked.load(SeqCst) {
+            *lk(&self.0.blob) = None;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_socket_of_another_account_gets_no_bytes_and_the_next_path_is_tried() {
+    use tokio::io::AsyncReadExt;
+    let fake = Fake::new().await;
+    let paths = [fake.absent(), fake.dir.join("second")];
+    let mut servers = Vec::new();
+    for path in &paths {
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        servers.push(tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut sent = Vec::new();
+            stream.read_to_end(&mut sent).await.unwrap();
+            sent
+        }));
+    }
+    let Owner(uid) = Owner::current();
+    let options = Options {
+        ipc_paths: Some(paths.to_vec()),
+        ipc_owner: Owner(uid + 1),
+        ..Options::new(CLIENT_ID)
+    };
+    let store = Store::memory();
+    store.set(&good_token(86400.0)).await;
+    let client = Client::new(options, store, FakeHttp::new(), Arc::new(|_: &str| None));
+    client.start();
+    for server in servers {
+        let sent = tokio::time::timeout(Duration::from_secs(3), server).await;
+        assert_eq!(sent.expect("path not tried").unwrap(), b"");
+    }
+    until("no_client", || client.status().state == State::NoClient).await;
+    client.stop();
+}
+
+#[tokio::test]
+async fn disconnect_beats_a_refresh_in_flight() {
+    let fake = Fake::new().await;
+    let keys = Keys::holding(&good_token(-5.0), false);
+    let h = Harness::with_store(fake.path.clone(), None, GRACE, keys.store()).await;
+    let release = h.http.hold("refresh_token");
+    let h = h.started();
+    until("refresh", || h.http.asked("refresh_token") == 1).await;
+    h.client.forget(soon()).await.unwrap();
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(h.state(), State::NeedsAuth);
+    assert!(h.store.get().await.is_none() && keys.stored().is_none());
+    assert!(fake.cmds("AUTHENTICATE").is_empty());
+
+    let restarted = Harness::with_store(fake.path.clone(), None, GRACE, keys.store())
+        .await
+        .started();
+    until("needs_auth", || restarted.state() == State::NeedsAuth).await;
+    assert!(restarted.store.get().await.is_none());
+}
+
+#[tokio::test]
+async fn disconnect_beats_an_authorization_in_flight() {
+    let fake = Fake::new().await;
+    let keys = Arc::new(Keys::default());
+    for started in [false, true] {
+        let h = Harness::with_store(fake.path.clone(), None, GRACE, keys.store()).await;
+        let release = h.http.hold("authorization_code");
+        let h = if started { h.started() } else { h };
+        if started {
+            until("needs_auth", || h.state() == State::NeedsAuth).await;
+        }
+        let client = h.client.clone();
+        let authorize = tokio::spawn(async move { client.authorize(Duration::from_secs(5)).await });
+        until("exchange", || h.http.asked("authorization_code") == 1).await;
+        h.client.forget(soon()).await.unwrap();
+        release.notify_one();
+        assert!(authorize.await.unwrap().is_err());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(h.store.get().await.is_none() && keys.stored().is_none());
+        assert_ne!(h.state(), State::Connected);
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_refresh_does_not_drop_a_newer_login() {
+    let fake = Fake::new().await;
+    fake.set(|s| s.valid = vec!["acc-new".into()]);
+    let keys = Keys::holding(&good_token(-5.0), false);
+    let h = Harness::with_store(fake.path.clone(), None, GRACE, keys.store()).await;
+    let release = h.http.hold("refresh_token");
+    h.http
+        .answer("refresh_token", 400, json!({"error": "invalid_grant"}));
+    h.http.answer(
+        "authorization_code",
+        200,
+        json!({"access_token": "acc-new", "refresh_token": "ref-new", "expires_in": 604800}),
+    );
+    let h = h.started();
+    until("refresh", || h.http.asked("refresh_token") == 1).await;
+    h.client.authorize(Duration::from_secs(5)).await.unwrap();
+    release.notify_one();
+    until("connected", || h.state() == State::Connected).await;
+    assert_eq!(h.store.get().await.unwrap().access_token, "acc-new");
+    assert_eq!(keys.stored().unwrap().access_token, "acc-new");
+}
+
+#[tokio::test]
+async fn an_outage_keeps_the_login_and_recovers() {
+    let outages = [
+        Some((
+            429,
+            json!({"message": "You are being rate limited.", "retry_after": 1.0}),
+        )),
+        Some((500, Value::Null)),
+        Some((503, Value::Null)),
+        Some((403, Value::Null)),
+        Some((401, Value::Null)),
+        Some((400, json!({"message": "Invalid Form Body", "code": 50035}))),
+        None,
+    ];
+    for outage in outages {
+        let fake = Fake::new().await;
+        let keys = Keys::holding(&good_token(-5.0), false);
+        let h = Harness::with_store(fake.path.clone(), None, GRACE, keys.store()).await;
+        match &outage {
+            Some((status, body)) => h.http.answer("refresh_token", *status, body.clone()),
+            None => h.http.offline.store(true, SeqCst),
+        }
+        let h = h.started();
+        until("two attempts", || h.http.asked("refresh_token") >= 2).await;
+        assert_eq!(keys.stored().unwrap().access_token, "acc-1", "{outage:?}");
+        assert_ne!(h.state(), State::NeedsAuth, "{outage:?}");
+        h.http.offline.store(false, SeqCst);
+        h.http.answer(
+            "refresh_token",
+            200,
+            json!({"access_token": "acc-2", "refresh_token": "ref-2", "expires_in": 604800}),
+        );
+        until("connected", || h.state() == State::Connected).await;
+        assert_eq!(keys.stored().unwrap().access_token, "acc-2");
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_grant_drops_the_login() {
+    for (status, error) in [
+        (400, "invalid_grant"),
+        (400, "invalid_client"),
+        (401, "invalid_client"),
+    ] {
+        let fake = Fake::new().await;
+        let keys = Keys::holding(&good_token(-5.0), false);
+        let h = Harness::with_store(fake.path.clone(), None, GRACE, keys.store()).await;
+        h.http
+            .answer("refresh_token", status, json!({"error": error}));
+        let h = h.started();
+        until("needs_auth", || h.state() == State::NeedsAuth).await;
+        assert!(keys.stored().is_none(), "{status} {error}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(h.http.asked("refresh_token"), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_keyring_locked_at_start_is_read_once_unlocked_with_one_prompt() {
+    let fake = Fake::new().await;
+    let keys = Keys::holding(&good_token(86400.0), true);
+    let h = Harness::with_store(fake.path.clone(), None, GRACE, keys.store())
+        .await
+        .started();
+    until("needs_auth", || h.state() == State::NeedsAuth).await;
+    until("several reads", || keys.reads.load(SeqCst) >= 4).await;
+    assert_eq!(keys.prompts.load(SeqCst), 1);
+    keys.lock(false);
+    until("connected", || h.state() == State::Connected).await;
+    assert_eq!(lk(&fake.state).handshakes.len(), 1);
+    let reads = keys.reads.load(SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(keys.reads.load(SeqCst), reads);
+}
+
+#[tokio::test]
+async fn an_unlocked_keyring_is_not_read_again_after_disconnect() {
+    let fake = Fake::new().await;
+    let keys = Keys::holding(&good_token(86400.0), true);
+    let h = Harness::with_store(fake.path.clone(), None, GRACE, keys.store())
+        .await
+        .started();
+    until("needs_auth", || h.state() == State::NeedsAuth).await;
+    let error = h.client.forget(soon()).await.unwrap_err();
+    assert!(error.0.contains("could not be removed"), "{error}");
+    keys.lock(false);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(h.state(), State::NeedsAuth);
+    assert!(fake.cmds("AUTHENTICATE").is_empty());
+    h.client.forget(soon()).await.unwrap();
+    assert!(keys.stored().is_none());
+    h.client.authorize(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(keys.stored().unwrap().access_token, "acc-1");
+}
+
+fn assert_one_subscription_each(fake: &Fake) {
+    let subscribed = lk(&fake.state).subscribed.clone();
+    for (i, one) in subscribed.iter().enumerate() {
+        assert!(!subscribed[i + 1..].contains(one), "{one:?} twice");
+    }
+    assert_eq!(subscribed.len(), 1 + EVENTS);
+}
+
+#[tokio::test]
+async fn a_failed_channel_sync_or_subscription_is_retried_without_duplicates() {
+    let get = "GET_SELECTED_VOICE_CHANNEL";
+    let sub = "SUBSCRIBE";
+    let third = Some("VOICE_STATE_DELETE");
+    for (cmd, evt, silent) in [
+        (get, None, false),
+        (get, None, true),
+        (sub, third, false),
+        (sub, third, true),
+    ] {
+        let fake = Fake::new().await;
+        let fault = Fault { cmd, evt, silent };
+        fake.set(|s| {
+            s.channel = default_channel();
+            s.faults = vec![fault.clone(), fault];
+        });
+        let h = Harness::new(&fake, Some(good_token(86400.0)), GRACE)
+            .await
+            .started();
+        until("fully subscribed", || {
+            h.call().is_some()
+                && lk(&fake.state)
+                    .subscribed
+                    .iter()
+                    .any(|(evt, _)| evt == "SPEAKING_STOP")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(lk(&fake.state).faults.is_empty());
+        assert_one_subscription_each(&fake);
+        assert_eq!(lk(&fake.state).handshakes.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn people_who_join_during_the_first_sync_are_shown() {
+    let fake = Fake::new().await;
+    fake.set(|s| {
+        s.channel = default_channel();
+        s.joins_behind_snapshot = vec![vstate(THIRD_ID, "Third Wheel")];
+    });
+    let h = Harness::new(&fake, Some(good_token(86400.0)), GRACE)
+        .await
+        .started();
+    until("join sent", || {
+        let s = lk(&fake.state);
+        s.subscribed.len() > EVENTS && s.joins_behind_snapshot.is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(h.people().len(), 3);
+    assert_one_subscription_each(&fake);
 }
 
 struct Broken;
@@ -887,7 +1347,7 @@ impl Keyring for Broken {
     fn write(&self, _: &[u8]) -> Result<(), StoreError> {
         Ok(())
     }
-    fn delete(&self) -> Result<(), StoreError> {
+    fn delete(&self, _: Instant) -> Result<(), StoreError> {
         Err(StoreError("error 5".into()))
     }
 }
@@ -900,7 +1360,7 @@ async fn forget_reports_a_keyring_that_kept_the_login() {
         .await
         .started();
     until("connected", || h.state() == State::Connected).await;
-    let error = h.client.forget().await.unwrap_err();
+    let error = h.client.forget(soon()).await.unwrap_err();
     assert!(error.0.contains("could not be removed"), "{error}");
     assert_eq!(h.state(), State::NeedsAuth);
 }
@@ -1331,10 +1791,309 @@ mod hub {
             .flatten()
     }
 
+    fn no_stores() -> Stores {
+        Stores::new(|_| Store::memory())
+    }
+
+    type Keyrings = Arc<HashMap<&'static str, Arc<Keys>>>;
+
+    fn keyrings() -> Keyrings {
+        Arc::new(
+            ["111", "222"]
+                .map(|id| (id, Keys::holding(&good_token(86400.0), false)))
+                .into(),
+        )
+    }
+
+    fn keyring_hub(fake: &Fake, keyrings: &Keyrings, forced_demo: bool) -> Hub {
+        let path = fake.path.clone();
+        let factory: Factory = Arc::new(move |want, stores, avatar| match want {
+            Want::Client(id) => Some(Voice::Real(Client::new(
+                Options {
+                    ipc_paths: Some(vec![path.clone()]),
+                    reread: Duration::from_millis(50),
+                    ..Options::new(id.clone())
+                },
+                stores.open(id),
+                FakeHttp::new(),
+                avatar,
+            ))),
+            _ => Some(Voice::Mock(Mock::default())),
+        });
+        let keyrings = keyrings.clone();
+        let stores = Stores::new(move |id| keyrings[id].store());
+        Hub::new(factory, stores, Arc::new(|_| None), forced_demo)
+    }
+
+    #[tokio::test]
+    async fn disconnect_works_while_off() {
+        let fake = Fake::new().await;
+        let keys = keyrings();
+        let hub = keyring_hub(&fake, &keys, false);
+        hub.apply(&settings(false, "111", false));
+        assert_eq!(
+            hub.forget().await.unwrap(),
+            json!({"state": "off", "inCall": false, "error": null})
+        );
+        assert!(keys["111"].stored().is_none() && keys["222"].stored().is_some());
+        assert_eq!(hub.authorize().await.unwrap_err().0, NOT_CONFIGURED);
+    }
+
+    #[tokio::test]
+    async fn a_login_kept_by_the_keyring_stays_unused_after_off_and_on() {
+        let fake = Fake::new().await;
+        let keys = keyrings();
+        keys["111"].lock(true);
+        let hub = keyring_hub(&fake, &keys, false);
+        hub.apply(&settings(false, "111", false));
+        let error = hub.forget().await.unwrap_err();
+        assert!(error.0.contains("could not be removed"), "{error}");
+        keys["111"].lock(false);
+        hub.apply(&settings(true, "111", false));
+        until("needs_auth", || hub.status()["state"] == "needs_auth").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(hub.status()["state"], "needs_auth");
+        hub.stop();
+    }
+
+    #[tokio::test]
+    async fn changing_the_client_id_deletes_the_previous_login() {
+        let fake = Fake::new().await;
+        for enabled in [true, false] {
+            let keys = keyrings();
+            let hub = keyring_hub(&fake, &keys, false);
+            hub.apply(&settings(enabled, "111", false));
+            hub.apply(&settings(enabled, "", false));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(keys["111"].stored().is_some());
+            hub.apply(&settings(enabled, "222", false));
+            until("old login gone", || keys["111"].stored().is_none()).await;
+            assert!(keys["222"].stored().is_some());
+            hub.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_retries_a_previous_login_the_keyring_kept() {
+        let fake = Fake::new().await;
+        let keys = keyrings();
+        keys["111"].lock(true);
+        let hub = keyring_hub(&fake, &keys, false);
+        hub.apply(&settings(false, "111", false));
+        hub.apply(&settings(false, "222", false));
+        assert!(hub.forget().await.is_err());
+        assert!(keys["222"].stored().is_none());
+        keys["111"].lock(false);
+        hub.forget().await.unwrap();
+        assert!(keys["111"].stored().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    struct Tool {
+        dir: PathBuf,
+        stores: Arc<Mutex<HashMap<String, Store>>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Tool {
+        fn new(script: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("tt-tool-{}", ipc::nonce()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let tool = Self {
+                dir,
+                stores: Arc::default(),
+            };
+            tool.behave(script);
+            let path = tool.dir.join("secret-tool");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            tool
+        }
+
+        fn behave(&self, script: &str) {
+            let log = self.dir.join("calls");
+            let text = format!(
+                "#!/bin/sh\necho \"$$ $*\" >> {}\ncase \"$1\" in\n{script}\nesac\n",
+                log.display()
+            );
+            std::fs::write(self.dir.join("secret-tool"), text).unwrap();
+        }
+
+        fn hub(&self, fake: &Fake) -> Hub {
+            let path = fake.path.clone();
+            let factory: Factory = Arc::new(move |want, stores, avatar| {
+                let Want::Client(id) = want else { return None };
+                Some(Voice::Real(Client::new(
+                    Options {
+                        ipc_paths: Some(vec![path.clone()]),
+                        ..Options::new(id.clone())
+                    },
+                    stores.open(id),
+                    FakeHttp::new(),
+                    avatar,
+                )))
+            });
+            let program = self.dir.join("secret-tool");
+            let made = self.stores.clone();
+            let stores = Stores::new(move |id| {
+                let tool = store::SecretTool::with_tool(&program, id);
+                let store = Store::with_keyring(Some(Box::new(tool)));
+                lk(&made).insert(id.to_owned(), store.clone());
+                store
+            });
+            Hub::new(factory, stores, Arc::new(|_| None), false)
+        }
+
+        fn calls(&self, what: &str) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains(what))
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn running(&self) -> bool {
+            self.calls("").iter().any(|line| {
+                let pid = line.split(' ').next().unwrap();
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .is_ok_and(|stat| !stat.contains(") Z "))
+            })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Tool {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disconnect_answers_in_time_when_the_keyring_hangs() {
+        let fake = Fake::new().await;
+        let tool = Tool::new("*) exit 1 ;;");
+        let hub = tool.hub(&fake);
+        for id in ["111", "222", "333"] {
+            hub.apply(&settings(false, id, false));
+        }
+        hub.apply(&settings(true, "333", false));
+        until("needs_auth", || hub.status()["state"] == "needs_auth").await;
+        let store = lk(&tool.stores)["333"].clone();
+        store.set(&good_token(86400.0)).await;
+        assert!(store.logged_in());
+        let mut calls = 0;
+        while calls != tool.calls("").len() {
+            calls = tool.calls("").len();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        tool.behave("*) exec sleep 20 ;;");
+        let began = Instant::now();
+        let error = hub
+            .forget_within(Duration::from_millis(700))
+            .await
+            .unwrap_err();
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+        assert!(error.0.contains("could not be removed"), "{error}");
+        assert!(!store.logged_in());
+        assert_eq!(hub.status()["state"], "needs_auth");
+        until("no tool left", || !tool.running()).await;
+
+        tool.behave("lookup) exit 1 ;;\nclear|search) exit 0 ;;");
+        std::fs::remove_file(tool.dir.join("calls")).unwrap();
+        hub.forget().await.unwrap();
+        for id in ["111", "222", "333"] {
+            assert_eq!(
+                tool.calls("clear service")
+                    .iter()
+                    .filter(|c| c.ends_with(id))
+                    .count(),
+                1,
+                "{id}"
+            );
+        }
+        hub.stop();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disconnect_does_not_wait_for_an_open_unlock_prompt() {
+        let fake = Fake::new().await;
+        let login = String::from_utf8(good_token(86400.0).to_json()).unwrap();
+        let tool = Tool::new(&format!(
+            "lookup) sleep 2; echo '{login}' ;;\nclear|search) exit 0 ;;"
+        ));
+        let hub = tool.hub(&fake);
+        hub.apply(&settings(true, "111", false));
+        until("prompt", || !tool.calls("lookup").is_empty()).await;
+        let began = Instant::now();
+        assert!(hub.forget_within(Duration::from_millis(500)).await.is_err());
+        assert!(began.elapsed() < Duration::from_millis(1700));
+        until("prompt answered", || !tool.running()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!lk(&tool.stores)["111"].logged_in());
+        hub.stop();
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_an_open_connect() {
+        let fake = Fake::new().await;
+        let fault = Fault {
+            cmd: "AUTHORIZE",
+            evt: None,
+            silent: true,
+        };
+        fake.set(|s| s.faults = vec![fault.clone(), fault]);
+        let keys: Keyrings = Arc::new([("111", Arc::new(Keys::default()))].into());
+        let hub = keyring_hub(&fake, &keys, false);
+        hub.apply(&settings(true, "111", false));
+        until("needs_auth", || hub.status()["state"] == "needs_auth").await;
+        let connect = |hub: &Hub| {
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.authorize().await })
+        };
+        let open = connect(&hub);
+        until("approval asked", || !fake.cmds("AUTHORIZE").is_empty()).await;
+        let queued = connect(&hub);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let began = Instant::now();
+        hub.forget().await.unwrap();
+        assert!(began.elapsed() < Duration::from_secs(2));
+        for connect in [open, queued] {
+            let error = connect.await.unwrap().unwrap_err();
+            assert!(error.0.contains("Disconnected before"), "{error}");
+        }
+        assert_eq!(fake.cmds("AUTHORIZE").len(), 1);
+        fake.set(|s| s.faults.clear());
+        hub.authorize().await.unwrap();
+        until("connected", || hub.status()["state"] == "connected").await;
+        hub.stop();
+    }
+
+    #[tokio::test]
+    async fn forced_demo_never_touches_the_keyring() {
+        let fake = Fake::new().await;
+        let keys = keyrings();
+        let hub = keyring_hub(&fake, &keys, true);
+        hub.apply(&settings(true, "111", false));
+        hub.apply(&settings(true, "222", false));
+        hub.forget().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for key in keys.values() {
+            assert!(key.stored().is_some() && key.reads.load(SeqCst) == 0);
+        }
+        hub.stop();
+    }
+
     fn mock_hub() -> (Hub, Arc<Mutex<Vec<Want>>>) {
         let made: Arc<Mutex<Vec<Want>>> = Arc::default();
         let log = made.clone();
-        let factory: Factory = Arc::new(move |want, _| {
+        let factory: Factory = Arc::new(move |want, _, _| {
             lk(&log).push(want.clone());
             Some(Voice::Mock(Mock::new(
                 7,
@@ -1343,7 +2102,10 @@ mod hub {
                 Kind::Server,
             )))
         });
-        (Hub::new(factory, Arc::new(|_| None), false), made)
+        (
+            Hub::new(factory, no_stores(), Arc::new(|_| None), false),
+            made,
+        )
     }
 
     #[tokio::test]
@@ -1375,7 +2137,8 @@ mod hub {
         hub.apply(&settings(false, "", false));
         assert_eq!(hub.message(), Message::OFF.to_value(Caps::NONE));
         let forced = Hub::new(
-            Arc::new(|_, _| Some(Voice::Mock(Mock::default()))),
+            Arc::new(|_, _, _| Some(Voice::Mock(Mock::default()))),
+            no_stores(),
             Arc::new(|_| None),
             true,
         );
@@ -1409,7 +2172,7 @@ mod hub {
         let art = Art::new();
         let allowed = art.clone();
         let path = fake.path.clone();
-        let factory: Factory = Arc::new(move |want, avatar| {
+        let factory: Factory = Arc::new(move |want, _, avatar| {
             let Want::Client(id) = want else { return None };
             let store = Store::memory();
             let token = good_token(86400.0);
@@ -1425,7 +2188,12 @@ mod hub {
                 avatar,
             )))
         });
-        let hub = Hub::new(factory, Arc::new(move |url| allowed.allow(url)), false);
+        let hub = Hub::new(
+            factory,
+            no_stores(),
+            Arc::new(move |url| allowed.allow(url)),
+            false,
+        );
         tokio::task::yield_now().await;
         hub.apply(&settings(true, CLIENT_ID, false));
         let mut rx = hub.subscribe();

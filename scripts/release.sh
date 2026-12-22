@@ -5,28 +5,43 @@ ROOT=$PWD
 
 usage() {
   cat <<'USAGE'
+scripts/release.sh X.Y.Z[-pre] --tag [--dry-run]
 scripts/release.sh X.Y.Z[-pre] [--publish [--yes] [--notes FILE]] [--dry-run] [--out DIR]
 scripts/release.sh --publish [--yes] [--notes FILE] [--dry-run] [--out DIR]
 scripts/release.sh --publish --from-ci [--yes] [--notes FILE] [--dry-run] [--out DIR]
 scripts/release.sh --artefacts [--unscanned] [--out DIR]
 
+--tag: checks, personal-data scan, version bump, a local commit and tag
+vX.Y.Z, and nothing else. Pushing that tag makes the GitLab pipeline test and
+build everything, the signed Windows installer included, and offer the publish
+as a manual job (RELEASING.md). The other modes do the same work on this PC.
+
 Release: checks, personal-data scan, tests, version bump in rust/Cargo.toml,
 desktop/ and packaging/rust/, a local commit and tag vX.Y.Z, Linux artefacts
 from that tag and their scan. Without --publish nothing is pushed.
+X.Y.Z --publish also pushes the branch and the tag to origin, then stops
+until the tag pipeline has passed.
 
---publish, from the release commit on main (or right after a
-release with X.Y.Z --publish): rebuilds and scans the artefacts, pushes the
-branch and vX.Y.Z to origin, commits the tree onto the local public branch
-as one child commit by the public identity, tags it public/vX.Y.Z, scans it
-and the release notes, and after a y/N prompt (--yes skips it) pushes it to
-github main (fast-forward only) and tag vX.Y.Z and creates a GitHub release
-with the artefacts, marked pre-release when the version has a -suffix.
---notes replaces the generated release notes. --dry-run prints the commands
-without pushing or calling gh.
+--publish, from the release commit on main: pushes the branch and vX.Y.Z to
+origin when they are not there yet, stops unless the newest GitLab pipeline
+for that tag and commit has passed, rebuilds and scans the artefacts, commits
+the tree onto the local public branch as one child commit by the public
+identity, tags it public/vX.Y.Z, scans it and its metadata, and after a y/N
+prompt (--yes skips it) pushes it to github main (fast-forward only) and tag
+vX.Y.Z and creates a GitHub release with the artefacts, marked pre-release
+when the version has a -suffix. Run again after a failure, it continues where
+it stopped. --notes replaces the generated release notes, which are kept as
+release-notes.md in the output directory. --dry-run prints the commands
+without pushing, asking GitLab or calling gh.
 
-The Windows installer is built and signed on Windows (packaging/rust/README.md).
-Copied into the output directory with its .cer, it goes into SHA256SUMS, and
-its signature is checked with osslsigncode when that is installed.
+--publish --in-ci is what ci/github-release.sh runs in the tag pipeline: the
+files of the earlier jobs are in the output directory, and it checks and scans
+them like --from-ci and publishes without a question.
+
+Outside CI the Windows installer is built and signed on Windows
+(packaging/rust/README.md). Copied into the output directory with its .cer, it goes into SHA256SUMS. The
+.cer must have the SHA-256 that packaging/rust/README.md documents and must
+have signed the installer; that check needs osslsigncode and openssl.
 
 --artefacts builds and scans the artefacts for the version already in
 rust/Cargo.toml from HEAD, without tests, bump, commit or tag. --unscanned
@@ -37,11 +52,17 @@ RELEASE_DENYLIST variable is not set.
 artefacts the tag pipeline uploaded to the GitLab package registry instead of
 rebuilding them, checks them against their SHA256SUMS, checks that the source
 tarball is exactly the tag's git archive, scans them and runs smoke.sh on
-the binary. It needs GITLAB_TOKEN (read_api) for origin's GitLab.
+the binary.
+
+Every --publish except a dry run needs GITLAB_TOKEN (read_api) for origin's
+GitLab, exported in the environment and not typed on a command line. The API
+is https://<origin's host>/api/v4; set GITLAB_API when the web host differs
+from the SSH host in origin's URL.
 
 Needs git config tuxthing.publicName and tuxthing.publicEmail (not for
 --artefacts), an untracked .release-denylist or the file named by
-RELEASE_DENYLIST (one extended regex per line, case-insensitive) and, for
+RELEASE_DENYLIST (one extended regex per line, case-insensitive, UTF-8; a
+line that is not valid stops the script), strings (binutils) and, for
 --publish, remotes origin and github, a local branch public matching github
 main, and gh logged in. NODE names a Node 24 for rust/tests/pilot.mjs and
 rust/tests/mpris.mjs (which also needs dbus-daemon).
@@ -51,15 +72,24 @@ USAGE
 }
 
 die() { echo "release: $*" >&2; exit 1; }
+publish_command() {
+  local options=(--publish)
+  ((!FROM_CI)) || options+=(--from-ci)
+  [[ -z "$NOTES" ]] || options+=(--notes "$NOTES")
+  printf 'scripts/release.sh'
+  printf ' %q' "${options[@]}" --out "$OUT"
+}
 say() { printf '\n==> %s\n' "$*"; }
 
-VERSION=""; DRY=0; ARTEFACTS_ONLY=0; PUBLISH=0; PUBLISH_ONLY=0; YES=0; OUT=""; NOTES=""; UNSCANNED=0; FROM_CI=0
+VERSION=""; DRY=0; ARTEFACTS_ONLY=0; PUBLISH=0; PUBLISH_ONLY=0; YES=0; OUT=""; NOTES=""; UNSCANNED=0; FROM_CI=0; IN_CI=0; TAG_ONLY=0
 while (($#)); do
   case "$1" in
     --dry-run) DRY=1 ;;
     --artefacts) ARTEFACTS_ONLY=1 ;;
     --unscanned) UNSCANNED=1 ;;
     --from-ci) FROM_CI=1 ;;
+    --in-ci) IN_CI=1; YES=1 ;;
+    --tag) TAG_ONLY=1 ;;
     --publish) PUBLISH=1 ;;
     --yes) YES=1 ;;
     --notes) shift; NOTES=$(realpath -m "${1:?--notes needs a file}") ;;
@@ -84,7 +114,13 @@ elif ((PUBLISH)) && [[ -z "$VERSION" ]]; then
   VERSION=$(cargo_version)
 fi
 ((!FROM_CI || PUBLISH_ONLY)) || die "--from-ci needs --publish without a version, from the release tag that CI built"
-((!FROM_CI)) || [[ -n "${GITLAB_TOKEN:-}" ]] || die "--from-ci needs GITLAB_TOKEN, a token with read_api for origin's GitLab"
+((!IN_CI || (PUBLISH_ONLY && !FROM_CI))) || die "--in-ci needs --publish without a version or --from-ci"
+((!IN_CI || DRY)) || [[ "${CI_COMMIT_TAG:-}" == "v$VERSION" ]] || die "--in-ci is for the pipeline of v$VERSION"
+((!TAG_ONLY || !(ARTEFACTS_ONLY || PUBLISH || FROM_CI))) || die "--tag only goes with a version and --dry-run"
+ORIGIN_TOKEN=${GITLAB_TOKEN:-}
+export -n ORIGIN_TOKEN
+unset GITLAB_TOKEN
+((!PUBLISH || DRY || IN_CI)) || [[ -n "$ORIGIN_TOKEN" ]] || die "--publish needs GITLAB_TOKEN, a token with read_api for origin's GitLab"
 [[ "$VERSION" =~ $SEMVER ]] || { usage >&2; exit 2; }
 TAG="v$VERSION"
 PACMAN_VERSION=${VERSION//-/}
@@ -109,52 +145,121 @@ fi
 PUB_NAME=$(git config --get tuxthing.publicName || true)
 PUB_EMAIL=$(git config --get tuxthing.publicEmail || true)
 ((ARTEFACTS_ONLY)) || [[ -n "$PUB_NAME" && -n "$PUB_EMAIL" ]] || die "set git config tuxthing.publicName / tuxthing.publicEmail first"
-DENYLIST=${RELEASE_DENYLIST:-.release-denylist}
+if [[ -n "${RELEASE_DENYLIST+set}" ]]; then
+  DENYLIST=$RELEASE_DENYLIST; DENYLIST_NAME="the file named by RELEASE_DENYLIST"
+else
+  DENYLIST=.release-denylist; DENYLIST_NAME=.release-denylist
+fi
 SCANNING=1
-if [[ ! -f "$DENYLIST" ]]; then
+if [[ -z "${RELEASE_DENYLIST+set}" && ! -e "$DENYLIST" && ! -L "$DENYLIST" ]]; then
   ((UNSCANNED)) || die "missing $DENYLIST (local list of personal patterns to keep out of the public repo)"
   SCANNING=0
 fi
-PATTERNS=$(mktemp)
 WORK=$(mktemp -d)
-trap 'rm -rf "$PATTERNS" "$WORK"' EXIT
-if ((SCANNING)); then
-  grep -vE '^\s*(#|$)' "$DENYLIST" >"$PATTERNS" || true
-  [[ -s "$PATTERNS" ]] || die "$DENYLIST has no patterns"
-fi
+PATTERNS=$WORK/patterns
+trap 'rm -rf "$WORK"' EXIT
+ARCH_PACKAGES=()
 
-scan() {
-  local hits
-  ((SCANNING)) || { echo "   NOT SCANNED: no denylist, $1 is unchecked"; return; }
-  hits=$(git grep -nIiE -f "$PATTERNS" "$1" -- . || true)
-  if [[ -n "$hits" ]]; then
-    echo "$hits" | sed 's/^/   /' | head -20
-    die "personal data found in $1 (see .release-denylist); fix it first"
-  fi
-  echo "   no denylisted patterns in $1"
+bad_pattern() { die "line $1 of $DENYLIST_NAME $2; nothing was scanned"; }
+
+load_patterns() {
+  local line number=0 status
+  [[ -f "$DENYLIST" && -r "$DENYLIST" ]] || die "$DENYLIST_NAME is not a readable file"
+  LC_ALL=C tr -d '\000' <"$DENYLIST" | cmp -s - "$DENYLIST" || die "$DENYLIST_NAME has NUL bytes; save it as UTF-8"
+  iconv -f UTF-8 -t UTF-8 <"$DENYLIST" >/dev/null 2>&1 || die "$DENYLIST_NAME is not UTF-8"
+  : >"$PATTERNS"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    number=$((number + 1))
+    line=${line%$'\r'}
+    ((number > 1)) || line=${line#$'\xef\xbb\xbf'}
+    [[ ! "$line" =~ ^[[:space:]]*(#|$) ]] || continue
+    [[ ! "$line" =~ (^[[:space:]]|[[:space:]]$) ]] || bad_pattern "$number" "starts or ends with a space (write [ ] if it is meant)"
+    [[ ! "${line//\\\\/}" =~ \\[ACDEFGHIJKLMNOPQRTUVXYZacdefghijklmnopqrtuvxyz0] ]] || bad_pattern "$number" "has an escape that extended regular expressions do not know, such as \\d (write [0-9])"
+    printf '%s\n' "$line" >"$WORK/pattern"
+    status=0
+    echo | LC_ALL=C.UTF-8 grep -iE -f "$WORK/pattern" >/dev/null 2>"$WORK/pattern-errors" || status=$?
+    ((status < 2)) && [[ ! -s "$WORK/pattern-errors" ]] || bad_pattern "$number" "is not a valid extended regular expression"
+    ((status == 1)) || bad_pattern "$number" "matches every line"
+    printf '%s\n' "$line" >>"$PATTERNS"
+  done <"$DENYLIST"
+  [[ -s "$PATTERNS" ]] || die "$DENYLIST_NAME has no patterns"
+}
+
+search() {
+  local label=$1 status=0
+  shift
+  LC_ALL=C.UTF-8 grep -aiE -f "$PATTERNS" "$@" >"$WORK/hits" || status=$?
+  case $status in
+    1) ;;
+    0)
+      cut -c1-200 "$WORK/hits" | sed -n '1,20s/^/   /p'
+      die "personal data found in $label (see .release-denylist); fix it first"
+      ;;
+    *) die "the personal-data scan of $label failed (grep exit status $status)" ;;
+  esac
+}
+
+unscanned() {
+  echo "   NOT SCANNED: no denylist, $1 is unchecked"
+}
+
+wide_text() {
+  strings -a -n 4 -e l "$1" && strings -a -n 4 -e b "$1"
 }
 
 scan_files() {
-  local hits
-  ((SCANNING)) || { echo "   NOT SCANNED: no denylist, $2 is unchecked"; return; }
-  hits=$(grep -rnaiE -f "$PATTERNS" "$1" | cut -c1-200 || true)
-  if [[ -n "$hits" ]]; then
-    echo "$hits" | sed 's/^/   /' | head -20
-    die "personal data found in $2 (see .release-denylist)"
-  fi
-  echo "   no denylisted patterns in $2"
+  local file status=0 wide=$WORK/wide
+  ((SCANNING)) || { unscanned "$2"; return; }
+  find "$1" -mindepth 1 \( -type l -printf '%P\n%l\n' -o -printf '%P\n' \) >"$WORK/names"
+  search "the file names in $2" -n "$WORK/names"
+  pushd "$1" >/dev/null
+  search "$2" -rn .
+  LC_ALL=C grep -rlZaP '\x00' . >"$WORK/files" || status=$?
+  popd >/dev/null
+  ((status < 2)) || die "cannot look for UTF-16 text in $2 (grep exit status $status)"
+  rm -rf "$wide"
+  mkdir "$wide"
+  while IFS= read -r -d '' file; do
+    mkdir -p "$wide/${file%/*}"
+    wide_text "$1/$file" >"$wide/$file" || die "cannot read UTF-16 text from $file in $2"
+  done <"$WORK/files"
+  pushd "$wide" >/dev/null
+  search "UTF-16 text in $2" -rn .
+  popd >/dev/null
+  echo "   no denylisted patterns in $2 (names, contents, UTF-16 text)"
+}
+
+scan() {
+  local tree=$WORK/tree
+  ((SCANNING)) || { unscanned "$1"; return; }
+  rm -rf "$tree" "$WORK/index"
+  mkdir "$tree"
+  GIT_INDEX_FILE=$WORK/index git read-tree "$1^{tree}"
+  GIT_INDEX_FILE=$WORK/index git checkout-index -a --prefix="$tree/"
+  scan_files "$tree" "$1"
 }
 
 scan_text() {
-  local hits
-  ((SCANNING)) || { echo "   NOT SCANNED: no denylist, $2 is unchecked"; return; }
-  hits=$(grep -niE -f "$PATTERNS" "$1" | cut -c1-200 || true)
-  if [[ -n "$hits" ]]; then
-    echo "$hits" | sed 's/^/   /' | head -20
-    die "personal data found in $2 (see .release-denylist)"
-  fi
+  ((SCANNING)) || { unscanned "$2"; return; }
+  search "$2" -n "$1"
   echo "   no denylisted patterns in $2"
 }
+
+scan_metadata() {
+  { git cat-file commit "$1^{commit}"; echo; git cat-file tag "$1"; } >"$WORK/metadata"
+  scan_text "$WORK/metadata" "the commit and tag metadata of $1"
+}
+
+scan_installer() {
+  ((SCANNING)) || { unscanned "$WIN_INSTALLER"; return; }
+  { strings -a -n 12 "$OUT/$WIN_INSTALLER" && wide_text "$OUT/$WIN_INSTALLER"; } >"$WORK/installer-text" \
+    || die "cannot read text from $WIN_INSTALLER"
+  scan_text "$WORK/installer-text" "the readable text of $WIN_INSTALLER"
+  scan_text "$OUT/$WIN_CERT" "$WIN_CERT"
+}
+
+((!SCANNING)) || load_patterns
+command -v strings >/dev/null || die "strings (binutils) is needed to scan binaries"
 
 newer_than() {
   local a=${1//-/\~} b=${2//-/\~}
@@ -170,6 +275,8 @@ run_tests() {
     cargo test --locked
     cargo build --locked
   )
+  "$NODE" --test web/test/*.test.js
+  "$NODE" scripts/check-es2018.js
   TUXTHING_BINARY="$TARGET_DIR/debug/tuxthing" "$NODE" --test rust/tests/pilot.mjs
   command -v dbus-daemon >/dev/null || die "dbus-daemon is needed by rust/tests/mpris.mjs"
   TUXTHING_BINARY="$TARGET_DIR/debug/tuxthing" "$NODE" --test rust/tests/mpris.mjs
@@ -241,23 +348,68 @@ gitlab_origin() {
   fi
   GITLAB_HOST=${GITLAB_HOST%%:*}
   GITLAB_PATH=${GITLAB_PATH%.git}
-  [[ -n "$GITLAB_HOST" && "$GITLAB_PATH" == */* ]] || die "cannot read a GitLab project from origin's URL $url"
+  [[ -n "$GITLAB_HOST" && "$GITLAB_PATH" == */* ]] || die "cannot read a GitLab project from origin's URL"
+  GITLAB_PROJECT="${GITLAB_API:-https://$GITLAB_HOST/api/v4}/projects/${GITLAB_PATH//\//%2F}"
+}
+
+gitlab_get() {
+  curl -fsS --proto '=https' -H @<(printf 'PRIVATE-TOKEN: %s\n' "$ORIGIN_TOKEN") "$@"
+}
+
+pipeline_status() {
+  "$NODE" -e '
+    const [file, tag, sha] = process.argv.slice(1);
+    const list = JSON.parse(require("fs").readFileSync(file, "utf8"));
+    if (!Array.isArray(list)) throw new Error("not a list of pipelines");
+    const own = list.filter((p) => p.ref === tag && p.sha === sha).sort((a, b) => b.id - a.id);
+    console.log(own.length ? own[0].status : "missing");
+  ' "$WORK/pipelines.json" "$TAG" "$1"
+}
+
+push_origin() {
+  say "Push to origin (private)"
+  run git push --atomic origin "HEAD:refs/heads/$SOURCE_BRANCH" "refs/tags/$TAG" \
+    || die "origin did not take the push; nothing is on github. Fix that, then run $(publish_command)"
+}
+
+require_pipeline() {
+  local commit status
+  commit=$(git rev-parse "$TAG^{commit}")
+  say "Pipeline of $TAG"
+  if ((DRY)); then
+    echo "   would require a passed GitLab pipeline for $TAG at $commit"
+    return
+  fi
+  gitlab_origin
+  gitlab_get --max-time 60 -o "$WORK/pipelines.json" "$GITLAB_PROJECT/pipelines?ref=$TAG&sha=$commit&order_by=id&sort=desc&per_page=20" \
+    || die "could not ask GitLab about the $TAG pipeline; nothing is on github"
+  status=$(pipeline_status "$commit" 2>/dev/null) || die "GitLab's answer about the $TAG pipeline is not a pipeline list; nothing is on github"
+  case "$status" in
+    success) echo "   passed for $commit" ;;
+    missing) die "GitLab has no pipeline for $TAG at $commit yet; nothing is on github. Once it has passed, run $(publish_command)" ;;
+    *) die "the $TAG pipeline is '$status', not passed; nothing is on github. Once it has passed, run $(publish_command)" ;;
+  esac
 }
 
 fetch_ci_artefacts() {
   local name="tuxthing-$VERSION" base f
-  [[ -n "${GITLAB_TOKEN:-}" ]] || die "--from-ci needs GITLAB_TOKEN, a token with read_api for origin's GitLab"
   gitlab_origin
-  base="${GITLAB_API:-https://$GITLAB_HOST/api/v4}/projects/${GITLAB_PATH//\//%2F}/packages/generic/tuxthing/$VERSION"
+  base="$GITLAB_PROJECT/packages/generic/tuxthing/$VERSION"
   mkdir -p "$OUT"
   rm -f "$OUT"/tuxthing-* "$OUT"/SHA256SUMS
 
   say "Artefacts from the $TAG pipeline"
   for f in SHA256SUMS "$name.tar.gz" "$name-vendor.tar.xz" "$name-$ARCH-linux.tar.gz"; do
-    curl -fsSL --proto '=https' -H @<(printf 'PRIVATE-TOKEN: %s\n' "$GITLAB_TOKEN") -o "$OUT/$f" "$base/$f" \
+    gitlab_get -L -o "$OUT/$f" "$base/$f" \
       || die "could not download $f from $base; did the $TAG pipeline finish?"
   done
-  (cd "$OUT" && sha256sum --check --strict --quiet SHA256SUMS) || die "the downloaded files do not match their SHA256SUMS"
+  check_ci_artefacts
+}
+
+check_ci_artefacts() {
+  local name="tuxthing-$VERSION" file
+  find_arch_packages
+  (cd "$OUT" && sha256sum --check --strict --quiet SHA256SUMS) || die "the files from CI do not match their SHA256SUMS"
   echo "   SHA256SUMS ok"
   [[ "$(gzip -dc "$OUT/$name.tar.gz" | sha256sum)" == "$(git archive --format=tar --prefix="$name/" "$TAG" | sha256sum)" ]] \
     || die "$name.tar.gz from CI is not git archive of $TAG"
@@ -266,51 +418,69 @@ fetch_ci_artefacts() {
   scan_files "$WORK/$name" "$name.tar.gz"
   mkdir -p "$WORK/stage"
   tar -xzf "$OUT/$name-$ARCH-linux.tar.gz" -C "$WORK/stage"
-  scan_files "$WORK/stage/$name-$ARCH-linux" "$name-$ARCH-linux.tar.gz"
-  SMOKE_PORT=${SMOKE_PORT:-8799} "$WORK/$name/packaging/rust/smoke.sh" "$WORK/stage/$name-$ARCH-linux/tuxthing" "$VERSION"
+  scan_files "$WORK/stage" "$name-$ARCH-linux.tar.gz"
+  SMOKE_PORT=${SMOKE_PORT:-8799} env -u GH_TOKEN "$WORK/$name/packaging/rust/smoke.sh" "$WORK/stage/$name-$ARCH-linux/tuxthing" "$VERSION"
+  for file in "${ARCH_PACKAGES[@]}"; do
+    rm -rf "$WORK/package"
+    mkdir "$WORK/package"
+    tar --zstd -xf "$OUT/$file" -C "$WORK/package" || die "cannot unpack $file"
+    scan_files "$WORK/package" "$file"
+  done
   finish_artefacts
 }
 
 finish_artefacts() {
-  local windows=() f
-  for f in "$WIN_INSTALLER" "$WIN_CERT"; do
-    [[ -f "$OUT/$f" ]] && windows+=("$f")
-  done
+  local windows=()
+  check_windows_installer
+  [[ ! -f "$OUT/$WIN_INSTALLER" ]] || windows=("$WIN_INSTALLER" "$WIN_CERT")
   (cd "$OUT" && sha256sum tuxthing-* "${windows[@]}" >SHA256SUMS)
   say "Artefacts in $OUT"
   (cd "$OUT" && du -h tuxthing-* "${windows[@]}" SHA256SUMS | sed 's/^/   /')
-  check_windows_installer
+  ((SCANNING)) || return 0
+  echo "   not scanned: tuxthing-$VERSION-vendor.tar.xz (third-party crates from crates.io)"
+  ((!${#windows[@]})) || echo "   not scanned: the packed files inside $WIN_INSTALLER, and its plain text shorter than 12 characters"
+  echo "   not scanned: UTF-16 text outside ASCII, and compressed data inside other files"
+}
+
+documented_fingerprint() {
+  git show HEAD:packaging/rust/README.md \
+    | sed -nE "s/^- SHA-256 of \`$WIN_CERT\`: \`([0-9A-Fa-f]{64})\`\$/\1/p" | tr 'A-F' 'a-f'
 }
 
 check_windows_installer() {
+  local documented actual tool
   say "Windows installer"
   if [[ ! -f "$OUT/$WIN_INSTALLER" ]]; then
+    ((!IN_CI)) || die "missing $WIN_INSTALLER from the windows-installer job"
     cat <<STEPS
    Not built here. On the Windows PC with the signing key, from a clean checkout of $TAG:
      cd desktop; npm ci; npm run package
    That signs the app, the service and the installer (packaging/rust/README.md, Windows).
    Copy desktop/src-tauri/target/release/bundle/nsis/$WIN_INSTALLER
-   and $WIN_CERT into $OUT. scripts/release.sh --publish --out $OUT
-   from $TAG adds them to SHA256SUMS, checks the signature and attaches them;
+   and $WIN_CERT into $OUT. From $TAG,
+     $(publish_command)
+   adds them to SHA256SUMS, checks the signature and attaches them;
    --artefacts --out $OUT does the same without publishing.
 STEPS
     return
   fi
-  if [[ ! -f "$OUT/$WIN_CERT" ]]; then
-    echo "   $WIN_CERT is not in $OUT: signature not checked"
-    return
-  fi
-  if ! command -v osslsigncode >/dev/null || ! command -v openssl >/dev/null; then
-    echo "   osslsigncode or openssl not installed: signature not checked here"
-    return
-  fi
-  openssl x509 -inform DER -in "$OUT/$WIN_CERT" -out "$WORK/signing.pem"
-  if osslsigncode verify -CAfile "$WORK/signing.pem" -in "$OUT/$WIN_INSTALLER" >"$WORK/verify.log" 2>&1; then
-    echo "   $WIN_INSTALLER is signed by $WIN_CERT"
-  else
+  [[ -f "$OUT/$WIN_CERT" ]] || die "$WIN_INSTALLER is in $OUT without $WIN_CERT"
+  for tool in osslsigncode openssl; do
+    command -v "$tool" >/dev/null || die "$tool is needed to check the signature of $WIN_INSTALLER"
+  done
+  documented=$(documented_fingerprint)
+  [[ "$documented" =~ ^[0-9a-f]{64}$ ]] || die "packaging/rust/README.md does not name one SHA-256 for $WIN_CERT"
+  actual=$(sha256sum <"$OUT/$WIN_CERT")
+  actual=${actual%% *}
+  [[ "$actual" == "$documented" ]] || die "$WIN_CERT has SHA-256 $actual, but packaging/rust/README.md documents $documented"
+  openssl x509 -inform DER -in "$OUT/$WIN_CERT" -out "$WORK/signing.pem" || die "$WIN_CERT is not a DER certificate"
+  if ! osslsigncode verify -CAfile "$WORK/signing.pem" -require-leaf-hash "sha256:$documented" \
+    -in "$OUT/$WIN_INSTALLER" >"$WORK/verify.log" 2>&1; then
     sed 's/^/   /' "$WORK/verify.log" | tail -20
     die "$WIN_INSTALLER does not verify against $WIN_CERT"
   fi
+  echo "   $WIN_INSTALLER is signed by $WIN_CERT, the documented certificate"
+  scan_installer
 }
 
 print_publish_command() {
@@ -320,7 +490,7 @@ print_publish_command() {
       so the Windows PC can check out $TAG, build and sign it there (steps
       above) and copy it with $WIN_CERT into $OUT.
    2. From $TAG on $SOURCE_BRANCH:
-        scripts/release.sh --publish --out $OUT
+        $(publish_command)
       Add --dry-run first to see every command it will run.
 STEPS
 }
@@ -366,12 +536,22 @@ remote_ref() {
 github_repo() {
   local url
   url=$(git config --get remote.github.url) || die "need a remote 'github'"
-  [[ "$url" =~ github\.com[:/]([^/]+/[^/]+)$ ]] || die "remote 'github' is not a github.com URL: $url"
+  [[ "$url" =~ github\.com[:/]([^/]+/[^/]+)$ ]] || die "remote 'github' is not a github.com URL"
   echo "${BASH_REMATCH[1]%.git}"
 }
 
+find_arch_packages() {
+  local file
+  ARCH_PACKAGES=()
+  for file in "$OUT"/tuxthing-*.pkg.tar.zst; do
+    [[ ! -f "$file" ]] || ARCH_PACKAGES+=("${file##*/}")
+  done
+  ((!IN_CI || ${#ARCH_PACKAGES[@]} == 2)) || die "expected the two packages of the arch-packages job, found ${#ARCH_PACKAGES[@]}"
+}
+
 release_files() {
-  FILES=("tuxthing-$VERSION.tar.gz" "tuxthing-$VERSION-vendor.tar.xz" "tuxthing-$VERSION-$ARCH-linux.tar.gz" SHA256SUMS)
+  find_arch_packages
+  FILES=("tuxthing-$VERSION.tar.gz" "tuxthing-$VERSION-vendor.tar.xz" "tuxthing-$VERSION-$ARCH-linux.tar.gz" "${ARCH_PACKAGES[@]}" SHA256SUMS)
   WINDOWS=0
   if [[ -f "$OUT/$WIN_INSTALLER" ]]; then
     [[ -f "$OUT/$WIN_CERT" ]] || die "$WIN_INSTALLER is in $OUT without $WIN_CERT"
@@ -381,10 +561,11 @@ release_files() {
 }
 
 write_notes() {
-  NOTES_FILE=$WORK/notes.md
+  NOTES_FILE=$OUT/release-notes.md
+  NOTES_DRAFT=$WORK/notes.md
   if [[ -n "$NOTES" ]]; then
     [[ -f "$NOTES" ]] || die "no notes file $NOTES"
-    cp "$NOTES" "$NOTES_FILE"
+    cp "$NOTES" "$NOTES_DRAFT"
   else
     {
       if [[ "$KIND" == pre-release ]]; then
@@ -396,78 +577,104 @@ write_notes() {
       echo "- \`tuxthing-$VERSION-$ARCH-linux.tar.gz\`: the service binary for $ARCH Linux with its systemd user unit and udev rules"
       echo "- \`tuxthing-$VERSION.tar.gz\`: source"
       echo "- \`tuxthing-$VERSION-vendor.tar.xz\`: vendored crates for offline builds (Fedora)"
+      if ((${#ARCH_PACKAGES[@]})); then
+        echo "- \`tuxthing-$PACMAN_VERSION-*.pkg.tar.zst\` and \`tuxthing-desktop-$PACMAN_VERSION-*.pkg.tar.zst\`: Arch packages of the service and the tray app"
+      fi
       if ((WINDOWS)); then
         echo "- \`$WIN_INSTALLER\`: Windows installer, signed with a self-signed certificate; \`$WIN_CERT\` is its public certificate"
       fi
       echo "- \`SHA256SUMS\`: checksums of the files above"
-    } >"$NOTES_FILE"
+    } >"$NOTES_DRAFT"
   fi
-  scan_text "$NOTES_FILE" "the release notes"
+  scan_text "$NOTES_DRAFT" "the release notes"
+  ((DRY)) || { mkdir -p "$OUT" && cp "$NOTES_DRAFT" "$NOTES_FILE"; }
 }
 
 publish_checks() {
   git remote get-url origin >/dev/null || die "need a remote 'origin'"
   GITHUB_REPO=$(github_repo)
   [[ "$BRANCH" == "$SOURCE_BRANCH" ]] || die "publish from $SOURCE_BRANCH, not $BRANCH"
+  gitlab_origin
+  command -v "$NODE" >/dev/null || die "$NODE is needed; set NODE to a Node 24"
+  ORIGIN_READY=0
   git fetch -q origin
-  if ((PUBLISH_ONLY)); then
+  if ((IN_CI)); then
+    git merge-base --is-ancestor HEAD "origin/$SOURCE_BRANCH" || die "$TAG is not on origin/$SOURCE_BRANCH"
+    [[ "$(git rev-parse "$TAG^{commit}")" == "$(git rev-parse HEAD)" ]] || die "HEAD is not $TAG"
+    ORIGIN_READY=1
+  elif ((PUBLISH_ONLY)); then
     git merge-base --is-ancestor "origin/$SOURCE_BRANCH" HEAD || die "origin/$SOURCE_BRANCH is not an ancestor of HEAD (pull first)"
-    git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || die "no tag $TAG: run scripts/release.sh $VERSION first"
+    git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || die "no tag $TAG: run scripts/release.sh $VERSION --out $(printf %q "$OUT") first"
     [[ "$(git rev-parse "$TAG^{commit}")" == "$(git rev-parse HEAD)" ]] || die "HEAD is not $TAG: check out the release commit"
     local origin_tag
     origin_tag=$(remote_ref origin "refs/tags/$TAG")
     [[ -z "$origin_tag" || "$origin_tag" == "$(git rev-parse "refs/tags/$TAG")" ]] || die "origin has a different $TAG"
+    [[ -z "$origin_tag" || "$(git rev-parse "origin/$SOURCE_BRANCH")" != "$(git rev-parse HEAD)" ]] || ORIGIN_READY=1
   else
     [[ "$(git rev-parse HEAD)" == "$(git rev-parse "origin/$SOURCE_BRANCH")" ]] || die "$BRANCH differs from origin/$SOURCE_BRANCH (push or pull first)"
     [[ -z "$(remote_ref origin "refs/tags/$TAG")" ]] || die "origin already has $TAG"
     git rev-parse -q --verify "refs/tags/$PUBLIC_TAG" >/dev/null && die "tag $PUBLIC_TAG already exists"
   fi
-  [[ -z "$(remote_ref github "refs/tags/$TAG")" ]] || die "github already has $TAG"
   git rev-parse -q --verify "refs/heads/$PUBLIC_BRANCH" >/dev/null \
     || die "missing local branch '$PUBLIC_BRANCH': git fetch github && git branch $PUBLIC_BRANCH github/$GITHUB_BRANCH"
-  check_github_base
+  check_github
   if ((!DRY)); then
     command -v gh >/dev/null || die "gh (GitHub CLI) is not installed"
     gh auth status >/dev/null 2>&1 || die "gh is not logged in: gh auth login"
-    if gh release view "$TAG" --repo "$GITHUB_REPO" >/dev/null 2>&1; then
-      die "GitHub already has a release $TAG"
-    fi
+    check_github_release
   fi
   release_files
   write_notes
   echo "   github: $GITHUB_REPO, branch $GITHUB_BRANCH"
 }
 
-github_base() {
+check_github() {
+  local main tag expected public=""
+  main=$(remote_ref github "refs/heads/$GITHUB_BRANCH") || die "cannot read github"
+  tag=$(remote_ref github "refs/tags/$TAG") || die "cannot read github"
+  GITHUB_PUSHED=0
+  expected=$(git rev-parse "refs/heads/$PUBLIC_BRANCH")
   if git rev-parse -q --verify "refs/tags/$PUBLIC_TAG" >/dev/null; then
-    git rev-parse "$PUBLIC_TAG^{commit}~1"
-  else
-    git rev-parse "refs/heads/$PUBLIC_BRANCH"
+    public=$(git rev-parse "$PUBLIC_TAG^{commit}")
+    expected=$(git rev-parse "$public~1")
   fi
+  if [[ -n "$tag" ]]; then
+    [[ -n "$public" ]] || die "github already has $TAG, but this clone has no $PUBLIC_TAG; publish from the clone that pushed it"
+    [[ "$tag" == "$(git rev-parse "refs/tags/$PUBLIC_TAG")" ]] || die "github has a different $TAG than the local $PUBLIC_TAG"
+    expected=$public
+  fi
+  [[ "$main" == "$expected" || ( -n "$public" && "$main" == "$public" ) ]] \
+    || die "github $GITHUB_BRANCH is at ${main:-nothing}, local $PUBLIC_BRANCH expects $expected; fetch github and find out why (never force)"
+  [[ -z "$tag" ]] || GITHUB_PUSHED=1
 }
 
-check_github_base() {
-  local remote expected
-  remote=$(remote_ref github "refs/heads/$GITHUB_BRANCH")
-  expected=$(github_base)
-  [[ "$remote" == "$expected" ]] \
-    || die "github $GITHUB_BRANCH is at ${remote:-nothing}, local $PUBLIC_BRANCH expects $expected; fetch github and find out why (never force)"
+check_github_release() {
+  local draft
+  if draft=$(gh release view "$TAG" --repo "$GITHUB_REPO" --json isDraft --jq .isDraft 2>"$WORK/gh-errors"); then
+    [[ "$draft" == false ]] || die "GitHub has an unfinished draft release $TAG; delete it (gh release delete $TAG --repo $GITHUB_REPO, which keeps the tag), then run $(publish_command)"
+    die "GitHub already has a release $TAG; compare its files with $OUT/SHA256SUMS"
+  fi
+  grep -q 'release not found' "$WORK/gh-errors" || die "cannot tell whether GitHub has a release $TAG; check gh and the network"
 }
 
 mirror_public() {
   if git rev-parse -q --verify "refs/tags/$PUBLIC_TAG" >/dev/null; then
     [[ "$(git rev-parse "$PUBLIC_TAG^{tree}")" == "$(git rev-parse "$TAG^{tree}")" ]] || die "$PUBLIC_TAG exists with a different tree"
-    [[ "$(git rev-parse "$PUBLIC_BRANCH")" == "$(git rev-parse "$PUBLIC_TAG^{commit}")" ]] || die "$PUBLIC_BRANCH is not at $PUBLIC_TAG"
+    if [[ "$(git rev-parse "refs/heads/$PUBLIC_BRANCH")" == "$(git rev-parse "$PUBLIC_TAG^{commit}~1")" ]]; then
+      git update-ref -m "release: $TAG" "refs/heads/$PUBLIC_BRANCH" "$PUBLIC_TAG^{commit}" "$PUBLIC_TAG^{commit}~1"
+    fi
+    [[ "$(git rev-parse "refs/heads/$PUBLIC_BRANCH")" == "$(git rev-parse "$PUBLIC_TAG^{commit}")" ]] || die "$PUBLIC_BRANCH is not at $PUBLIC_TAG"
     echo "   reusing $PUBLIC_TAG"
   else
     local parent commit
     parent=$(git rev-parse "refs/heads/$PUBLIC_BRANCH")
     [[ "$(git rev-parse "$parent^{tree}")" != "$(git rev-parse "$TAG^{tree}")" ]] || die "$PUBLIC_BRANCH already has this tree; nothing to release"
     commit=$(public_git commit-tree "$TAG^{tree}" -p "$parent" -m "TuxThing $TAG")
+    public_git tag -a --no-sign "$PUBLIC_TAG" -m "TuxThing $TAG" "$commit"
     git update-ref -m "release: $TAG" "refs/heads/$PUBLIC_BRANCH" "$commit" "$parent"
-    public_git tag -a "$PUBLIC_TAG" -m "TuxThing $TAG" "$commit"
   fi
   scan "$PUBLIC_TAG"
+  scan_metadata "$PUBLIC_TAG"
 }
 
 publish() {
@@ -476,12 +683,9 @@ publish() {
     ((DRY)) || [[ -f "$OUT/$f" ]] || die "missing $OUT/$f"
     paths+=("$OUT/$f")
   done
-  local github_push=(git push github "refs/heads/$PUBLIC_BRANCH:refs/heads/$GITHUB_BRANCH" "refs/tags/$PUBLIC_TAG:refs/tags/$TAG")
+  local github_push=(git push --atomic github "refs/heads/$PUBLIC_BRANCH:refs/heads/$GITHUB_BRANCH" "refs/tags/$PUBLIC_TAG:refs/tags/$TAG")
   local release=(gh release create "$TAG" --repo "$GITHUB_REPO" --title "TuxThing $TAG" --notes-file "$NOTES_FILE"
     "${GH_KIND[@]}" --verify-tag "${paths[@]}")
-
-  say "Push to origin (private)"
-  run git push origin "HEAD:refs/heads/$SOURCE_BRANCH" "refs/tags/$TAG"
 
   say "Mirror to $PUBLIC_BRANCH"
   if ((DRY)); then
@@ -503,25 +707,35 @@ publish() {
   fi
   ((WINDOWS)) || echo "   no Windows installer in $OUT: this release is Linux only"
   echo "   notes:"
-  sed 's/^/     /' "$NOTES_FILE"
+  sed 's/^/     /' "$NOTES_DRAFT"
 
   if ((!DRY && !YES)); then
     local ans=""
     read -r -p "Publish $TAG to github $GITHUB_BRANCH as a $KIND? [y/N] " ans || true
     if [[ "$ans" != [yY] ]]; then
-      echo "   not published. Run scripts/release.sh --publish from $TAG again when ready."
+      echo "   not published. When ready, run from $TAG: $(publish_command)"
       exit 0
     fi
   fi
 
   say "Push to github (public)"
-  ((DRY)) || check_github_base
-  run "${github_push[@]}"
+  ((DRY)) || check_github
+  if ((GITHUB_PUSHED)); then
+    echo "   already there from an earlier run"
+  else
+    run "${github_push[@]}" \
+      || die "github did not take the push; the branch and the tag move together, so run $(publish_command)"
+  fi
   say "GitHub $KIND"
-  run "${release[@]}" || die "release not created; fix that, then run the gh command above"
+  run "${release[@]}" || die "github has $GITHUB_BRANCH and $TAG, but the release was not created. Fix that, then run the gh command above (its files are in $OUT) or $(publish_command)"
   ((DRY)) && say "Dry run: nothing pushed, no gh call made"
-  print_after_publish
+  ((IN_CI)) || print_after_publish
 }
+
+if ((!ARTEFACTS_ONLY)); then
+  printf '%s <%s>\n' "$PUB_NAME" "$PUB_EMAIL" >"$WORK/identity"
+  scan_text "$WORK/identity" "the public identity"
+fi
 
 if ((ARTEFACTS_ONLY)); then
   say "Personal-data scan of HEAD"
@@ -538,12 +752,17 @@ if ((PUBLISH_ONLY)); then
   publish_checks
   say "Personal-data scan of $TAG"
   scan "$TAG"
+  ((ORIGIN_READY)) || push_origin
+  ((IN_CI)) || require_pipeline
   if ((DRY && FROM_CI)); then
     say "Dry run: would download, check and scan the artefacts of the $TAG pipeline into $OUT"
   elif ((DRY)); then
     say "Dry run: would rebuild and scan the artefacts of $TAG into $OUT"
   elif ((FROM_CI)); then
     fetch_ci_artefacts
+  elif ((IN_CI)); then
+    say "Artefacts of the $TAG pipeline"
+    check_ci_artefacts
   else
     build_artefacts "$TAG"
   fi
@@ -570,13 +789,22 @@ echo "   $BRANCH: $LAST -> $TAG (pacman $PACMAN_VERSION, rpm $RPM_VERSION)"
 say "Personal-data scan of HEAD"
 scan HEAD
 
-if ((DRY)); then
-  say "Dry run: would test, bump to $VERSION, commit, tag $TAG and build artefacts into $OUT"
-  ((PUBLISH)) && publish
+if ((DRY && TAG_ONLY)); then
+  say "Dry run: would bump to $VERSION, commit and tag $TAG"
   exit 0
 fi
 
-run_tests
+if ((DRY)); then
+  say "Dry run: would test, bump to $VERSION, commit, tag $TAG and build artefacts into $OUT"
+  if ((PUBLISH)); then
+    push_origin
+    require_pipeline
+    publish
+  fi
+  exit 0
+fi
+
+((TAG_ONLY)) || run_tests
 
 say "Bump version to $VERSION"
 set_version
@@ -588,8 +816,16 @@ echo "   committed and tagged $TAG locally"
 
 say "Personal-data scan of $TAG"
 scan "$TAG"
+if ((TAG_ONLY)); then
+  say "Nothing is pushed yet. To build the release in GitLab:"
+  echo "     git push --atomic origin $SOURCE_BRANCH $TAG"
+  echo "   Then start the github-release job in the tag's pipeline."
+  exit 0
+fi
 build_artefacts "$TAG"
 if ((PUBLISH)); then
+  push_origin
+  require_pipeline
   release_files
   publish
 else

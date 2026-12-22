@@ -2066,7 +2066,7 @@ dependencies = [
 
 [[package]]
 name = "tuxthing"
-version = "1.0.0-alpha.2"
+version = "1.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -2074,6 +2074,7 @@ dependencies = [
  "bytes",
  "clap",
  "dirs",
+ "flate2",
  "futures-util",
  "interprocess",
  "libc",

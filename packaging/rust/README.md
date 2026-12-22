@@ -59,7 +59,7 @@ Macros run `sh -c` directly from the service, so every restriction on the unit a
 - `RestrictNamespaces` blocks the Chromium and Electron sandbox.
 - `SystemCallArchitectures=native` breaks 32-bit programs such as Steam, and `SystemCallFilter`, `LockPersonality` and `RestrictAddressFamilies` break whatever needs a call or socket family outside the list.
 
-The service itself, `adb` (server start, device listing), the session bus, `pactl`/`wpctl` and the admin socket were checked under `LockPersonality`, `MemoryDenyWriteExecute`, `RestrictNamespaces`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`, `SystemCallArchitectures=native` and `SystemCallFilter=@system-service`. Add them once macros start their commands through the user manager (`systemd-run --user`) instead of as children. That would also stop the service's restarts from killing apps a macro opened, because today they share its control group.
+The service itself, `adb` (server start, device listing), the session bus, `pactl`/`wpctl` and the admin socket were checked under `LockPersonality`, `MemoryDenyWriteExecute`, `RestrictNamespaces`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`, `SystemCallArchitectures=native` and `SystemCallFilter=@system-service`. Add them once macros start their commands through the user manager (`systemd-run --user`) instead of as children. Stopping or restarting the service leaves the apps a macro opened running (`KillMode=process`); they stay in its control group until they exit.
 
 Options that need a mount, UTS or user namespace (`ProtectSystem`, `ProtectHome`, `PrivateTmp`, `ProtectHostname` and similar) are left out. In a user unit they only work where unprivileged user namespaces are allowed, and where they are not, the service fails to start. `PrivateDevices` would hide `/dev/bus/usb` from `adb`.
 
@@ -83,7 +83,7 @@ It depends on `gtk-layer-shell` (the RPM only recommends it, which dnf installs 
 
 ## Windows
 
-The Windows build is a per-user NSIS installer with the desktop app and the service beside it, installed into `%LOCALAPPDATA%\Programs\TuxThing`. It is built by hand on Windows, never by the release script:
+The Windows build is a per-user NSIS installer with the desktop app and the service beside it, installed into `%LOCALAPPDATA%\Programs\TuxThing`. GitLab CI builds and signs it on Linux for every release (`windows-build` and `windows-installer`, see `RELEASING.md`). To build it on Windows:
 
 ```powershell
 cd desktop
@@ -133,7 +133,9 @@ Attach `TuxThing-code-signing.cer` to each GitHub release.
 
 ### The signing key
 
-Create it once, on the PC that builds releases:
+CI signs with a copy of the key in two protected GitLab variables that only the `windows-installer` job gets (owner decision, 2026-12-21; `RELEASING.md`, CI secrets). Project Maintainers can read or replace them.
+
+The key was created once, on a Windows PC:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File desktop\scripts\sign-windows.ps1 -Init
@@ -141,12 +143,12 @@ powershell -ExecutionPolicy Bypass -File desktop\scripts\sign-windows.ps1 -Init
 
 This makes an RSA 3072, SHA-256 code-signing certificate with the subject `CN=TuxThing Release Signing`, valid for 15 years, in `Cert:\CurrentUser\My`, and exports only the public part to `TuxThing-code-signing.cer` in the current directory (`-CerPath` to choose). Running it again re-exports the existing certificate. Signing never creates a key on its own, so a build on a PC without the key fails instead of switching to a new one.
 
-The private key lives in that Windows user's profile (`%APPDATA%\Microsoft\Crypto\Keys`), protected by the Windows login. Any program running as that user can sign with it. It is exportable so that it can be backed up. Never commit or upload it; `.gitignore` excludes `*.pfx` and `*.p12`.
+The private key lives in that Windows user's profile (`%APPDATA%\Microsoft\Crypto\Keys`), protected by the Windows login. It is a CNG key (Microsoft Software Key Storage Provider), and Windows PowerShell 5.1's `Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert` does not list certificates with CNG keys. Look the certificate up by its thumbprint instead, as below; `sign-windows.ps1` checks the Code Signing EKU itself. Any program running as that user can sign with it. It is exportable so that it can be backed up. Never commit it, and upload it nowhere but to those variables; `.gitignore` excludes `*.pfx` and `*.p12`.
 
 Back it up right after creating it, to offline storage (a USB stick or a password manager), with the password kept somewhere else, not in a synced folder:
 
 ```powershell
-$cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object Subject -eq 'CN=TuxThing Release Signing'
+$cert = Get-Item Cert:\CurrentUser\My\6F3E3D817643A6E5ADDFEF8E908C79A59C7F9141
 Export-PfxCertificate -Cert $cert -FilePath E:\TuxThing-code-signing.pfx -Password (Read-Host -AsSecureString 'Password') -CryptoAlgorithmOption AES256_SHA256
 ```
 
@@ -156,7 +158,7 @@ To rotate it (before it expires, or at once if the key may have leaked or is los
 
 1. If it leaked, say so in the repository and the next release notes. Otherwise, keep the backup of the old key.
 2. Remove it: `Remove-Item Cert:\CurrentUser\My\<old thumbprint> -DeleteKey`.
-3. Run `sign-windows.ps1 -Init`, back up the new key, and update the thumbprint above.
+3. Run `sign-windows.ps1 -Init` and back up the new key. Under "Current certificate" above, update the dates, the thumbprint and the SHA-256, and update the thumbprint in the backup command. `(Get-FileHash .\TuxThing-code-signing.cer).Hash` prints the SHA-256. Replace the two GitLab variables too. Keep that line's form, because the `windows-installer` job and `scripts/release.sh` read it from the release commit and refuse another certificate. So commit this before you run the release.
 4. Publish the new `.cer` and its thumbprint with the next release, saying that the key changed. For a planned rotation, also add the old key's signature to that release's installer, so users who know the old thumbprint can follow the change: restore the old key, then `signtool sign /as /fd sha256 /sha1 <old thumbprint> /tr http://timestamp.digicert.com /td sha256 <installer>`.
 
 ## Build locally
@@ -178,22 +180,26 @@ The same tarball works for `arch-desktop/PKGBUILD`. For the RPM, the spec expect
 
 `smoke.sh [binary] [version]` checks `--version`, starts the demo with a temporary home and runtime directory, and checks `/health`, `/status`, the embedded web assets, that the admin socket and config file are `0600`, and a clean exit on SIGTERM.
 
+`stop-smoke.sh [binary] [unit]` checks an idle stop, a program a macro opened, an open keyring prompt and the rollback of an install. It needs a systemd user session and `python3`. Stopping the service during an install can take up to 75 s while it rolls back.
+
 ## Release
+
+Releases are published by GitLab CI from a tag (`RELEASING.md`). This section describes `scripts/release.sh`, which the CI job runs and which can do the same from a PC.
 
 `scripts/release.sh X.Y.Z[-pre]` runs the checks and tests, bumps the version in `rust/Cargo.toml`, `desktop/` and these package files, commits and tags `vX.Y.Z` locally, builds the artefacts from the tag and scans them. Without `--publish` it pushes nothing. It does not build the Windows installer; it prints the steps for that. Pacman versions drop the dash (`1.0.0alpha.1`), RPM versions use a tilde (`1.0.0~alpha.1`), so pre-releases sort before the final release.
 
 `scripts/release.sh --publish`, run from the tagged release commit on `main`, publishes it to GitHub's `main` (owner decision, 2026-12-20). GitHub's `main` keeps its history: the release lands on it as one new commit on top.
 
-1. Checks: clean tree, on `main`, `origin/main` contained in HEAD, HEAD is `vX.Y.Z`, the tag is not on GitHub and has no release there, `gh` is logged in, and GitHub's `main` is exactly where the local `public` branch says it is. If someone pushed to GitHub's `main` since, it stops; it never force-pushes. The release notes (generated, or `--notes FILE`) are scanned against `.release-denylist` here, before anything is built or pushed.
-2. Rebuilds and scans the artefacts from the tag. A `TuxThing_<version>_x64-setup.exe` and `TuxThing-code-signing.cer` copied into the output directory go into `SHA256SUMS`, and the signature is checked with `osslsigncode` when it is installed.
-3. Pushes `main` and `vX.Y.Z` to `origin`.
+1. Checks: clean tree, on `main`, `origin/main` contained in HEAD, HEAD is `vX.Y.Z`, there is no GitHub release for the tag, a tag already on GitHub is the one this clone pushed, `gh` is logged in, and GitHub's `main` is exactly where the local `public` branch says it is. If someone pushed to GitHub's `main` since, it stops; it never force-pushes. The release notes (generated, or `--notes FILE`) are scanned against `.release-denylist` here, before anything is built or pushed.
+2. Pushes `main` and `vX.Y.Z` to `origin` if they are not there, then stops unless the newest GitLab pipeline for the tag has passed (needs `GITLAB_TOKEN`).
+3. Rebuilds and scans the artefacts from the tag. A `TuxThing_<version>_x64-setup.exe` and `TuxThing-code-signing.cer` copied into the output directory go into `SHA256SUMS`, and the certificate must have the SHA-256 documented here and must have signed the installer; `osslsigncode` and `openssl` are required for that.
 4. Commits the tag's tree onto the local branch `public` as one child commit by the public identity (`git config tuxthing.publicName` / `publicEmail`), tags it `public/vX.Y.Z` and scans it. The whole tree goes public; what must stay out of it is kept out by `.release-denylist`, which is untracked.
 5. Shows a summary (public commit, files, notes) and asks `[y/N]`; `--yes` skips the question. Answering no leaves `public` and `public/vX.Y.Z` in place locally, and running `--publish` again reuses them.
 6. Pushes `public` to GitHub's `main` (a plain push, so fast-forward only) and `public/vX.Y.Z` as `vX.Y.Z`, then runs `gh release create vX.Y.Z --verify-tag` with the source, vendor and Linux binary tarballs, `SHA256SUMS`, and the Windows installer and `.cer` when present. A version with a suffix (`1.0.0-alpha.2`) is marked `--prerelease --latest=false`; a plain `X.Y.Z` becomes a normal, latest release.
 
 The GitHub branch is the variable `GITHUB_BRANCH` at the top of the script; changing that one word publishes to another branch.
 
-`--dry-run` prints every push and `gh` command without running them, creating refs or calling `gh`. `X.Y.Z --publish` releases and publishes in one run, which suits a Linux-only release; when the Windows installer should be on the release, release first, build it from the tag, then `--publish`. Step by step in `RELEASING.md`.
+`--dry-run` prints every push and `gh` command without running them, creating refs or calling `gh`. `X.Y.Z --publish` releases, pushes to `origin` and stops until the tag pipeline has passed; when the Windows installer should be on the release, release first, build it from the tag, then `--publish`. Step by step in `RELEASING.md`.
 
 `--artefacts` builds and scans the artefacts for the version in `rust/Cargo.toml` from HEAD, with no tests, bump, tag or push. `--publish --from-ci` takes the artefacts from the tag pipeline instead of rebuilding them. The tag pipeline also builds and installs these packages in Arch and Fedora containers. Both are described in `RELEASING.md`, CI.
 

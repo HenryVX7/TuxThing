@@ -1,7 +1,7 @@
 use super::Apartment;
 use crate::art::MAX_BYTES;
 use crate::icons::aumid::{self, mozilla_hash};
-use crate::model::{Artwork, MediaAction, Player, now_ms};
+use crate::model::{Artwork, MediaAction, Misses, Player, now_ms};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use std::sync::mpsc;
@@ -98,6 +98,8 @@ struct Entry {
     player: Player,
     timeline: Option<Timeline>,
     art: ArtState,
+    misses: Misses,
+    known: bool,
 }
 
 #[derive(Default)]
@@ -320,10 +322,16 @@ impl Media {
                     },
                     timeline: None,
                     art: ArtState::default(),
+                    misses: Misses::default(),
+                    known: false,
                 }
             });
             entry.session = session.clone();
             if entry.refresh().is_ok() {
+                entry.known = true;
+                entry.misses.clear();
+                entries.push(entry);
+            } else if entry.known && entry.misses.tolerate() {
                 entries.push(entry);
             }
         }

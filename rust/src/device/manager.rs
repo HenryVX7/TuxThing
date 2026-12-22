@@ -8,11 +8,11 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex, OwnedMutexGuard, oneshot, watch},
-    time::{sleep, timeout},
+    time::{sleep, sleep_until, timeout},
 };
 use tuxthing::{
     config,
@@ -22,19 +22,31 @@ use tuxthing::{
 use super::{
     adb::{Adb, Listing, NO_PERMISSIONS, ServerWatch, valid_serial},
     checkup::Checkup,
+    control::{OUTDATED, Power, parse_info},
     forward::{self, Bound, Links},
-    install::{Installer, Kind, Recovery, Timings, describe},
+    install::{Installer, Kind, Probe, Recovery, Timings, describe},
     key::{Tag, Verifier},
     ownership::Ownership,
     store::{Credential, Store},
+    stuck::{self, Usb},
 };
 
 const CLOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOCK_LIMIT: Duration = Duration::from_secs(10);
 const PROBE_LIMIT: Duration = Duration::from_secs(15);
 const BACKLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
+const INFO_TIMEOUT: Duration = Duration::from_secs(8);
+const INFO_LIMIT: Duration = Duration::from_secs(10);
+const INFO_WAIT: Duration = Duration::from_secs(4);
+const POWER_TIMEOUT: Duration = Duration::from_secs(8);
+const POWER_LIMIT: Duration = Duration::from_secs(10);
+const POWER_GONE_POLL: Duration = Duration::from_millis(500);
+const READ_ONLY: &str = "Controls are read-only";
+const BUSY: &str = "another Car Thing operation is running; try again shortly";
 const DRAIN: Duration = Duration::from_secs(60);
 const SETTLE: Duration = Duration::from_secs(20);
+const LIST_MISSES: u32 = 2;
+const RECOVER_RETRY_MAX: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Pace {
@@ -42,6 +54,10 @@ pub struct Pace {
     pub max_retry: Duration,
     pub clock_resync: Duration,
     pub sleepd_debounce: Duration,
+    pub brightness_debounce: Duration,
+    pub preview: Duration,
+    pub power_wait: Duration,
+    pub stuck_wait: Duration,
 }
 
 impl Default for Pace {
@@ -51,6 +67,10 @@ impl Default for Pace {
             max_retry: Duration::from_secs(30),
             clock_resync: Duration::from_secs(4 * 3600),
             sleepd_debounce: Duration::from_millis(1500),
+            brightness_debounce: Duration::from_millis(300),
+            preview: Duration::from_secs(10),
+            power_wait: Duration::from_secs(8),
+            stuck_wait: Duration::from_secs(20),
         }
     }
 }
@@ -73,9 +93,28 @@ fn guard<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+struct Attempt {
+    transport: Option<u64>,
+    running: bool,
+    next: Instant,
+    delay: Duration,
+}
+
 struct Access {
     tags: Vec<Tag>,
     open: bool,
+    keyless: bool,
+    removals: u64,
+}
+
+impl Access {
+    fn keyed(&self, verifier: &Verifier, presented: Option<&str>) -> bool {
+        presented.is_some_and(|presented| {
+            self.tags
+                .iter()
+                .fold(false, |found, tag| verifier.matches(presented, tag) | found)
+        })
+    }
 }
 
 fn now() -> u64 {
@@ -86,11 +125,13 @@ fn now() -> u64 {
 
 pub struct Manager {
     adb: Adb,
+    usb: Option<Usb>,
     installer: Installer,
     store: Store,
     serial: Option<String>,
     local: String,
     track: bool,
+    control: bool,
     pace: Pace,
     settings: watch::Receiver<config::Device>,
     bound: watch::Sender<Bound>,
@@ -98,12 +139,16 @@ pub struct Manager {
     verifier: Verifier,
     ownership: Ownership,
     access: StdMutex<Access>,
+    access_changed: watch::Sender<()>,
     configured: AtomicBool,
     clients: StdMutex<BTreeMap<u64, Option<String>>>,
     next_client: AtomicU64,
     backlight: watch::Sender<Option<bool>>,
+    screen: Mutex<()>,
     busy: Arc<Mutex<()>>,
     installs: StdMutex<BTreeMap<String, Option<Instant>>>,
+    recoveries: StdMutex<BTreeMap<String, Attempt>>,
+    refreshed: StdMutex<BTreeSet<String>>,
     jobs: watch::Sender<usize>,
     shutdown: watch::Receiver<bool>,
 }
@@ -125,18 +170,58 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn authorized(&self) -> bool {
-        let presented = guard(&self.manager.clients)
+    fn key(&self) -> Option<String> {
+        guard(&self.manager.clients)
             .get(&self.id)
             .cloned()
-            .flatten();
-        self.manager.authorized(presented.as_deref())
+            .flatten()
+    }
+
+    pub fn authorized(&self) -> bool {
+        self.manager.authorized(self.key().as_deref())
     }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
         guard(&self.manager.clients).remove(&self.id);
+    }
+}
+
+pub struct Gate {
+    manager: Arc<Manager>,
+    changed: watch::Receiver<()>,
+    removals: u64,
+    client: Option<Client>,
+}
+
+impl Gate {
+    pub fn hello(&mut self, key: Option<String>) {
+        if self.client.is_none() {
+            self.client = Some(self.manager.client(key));
+        }
+    }
+
+    pub fn greeted(&self) -> bool {
+        self.client.is_some()
+    }
+
+    pub fn authorized(&self) -> bool {
+        self.client.as_ref().is_some_and(Client::authorized)
+    }
+
+    pub fn admitted(&self) -> bool {
+        let presented = self.client.as_ref().and_then(Client::key);
+        let access = guard(&self.manager.access);
+        access.keyed(&self.manager.verifier, presented.as_deref())
+            || (access.removals == self.removals
+                && (access.open || (access.keyless && access.tags.is_empty())))
+    }
+
+    pub async fn changed(&mut self) {
+        if self.changed.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -150,10 +235,12 @@ impl Drop for Job {
 
 pub struct Setup {
     pub adb: Adb,
+    pub usb: Option<Usb>,
     pub store: Store,
     pub serial: Option<String>,
     pub port: u16,
     pub track: bool,
+    pub control: bool,
     pub pace: Pace,
     pub settings: watch::Receiver<config::Device>,
     pub shutdown: watch::Receiver<bool>,
@@ -164,16 +251,21 @@ impl Manager {
         let installer = Installer::new(setup.adb.clone(), setup.store.clone(), true);
         Arc::new(Self {
             adb: setup.adb,
+            usb: setup.usb,
             installer,
             store: setup.store,
             configured: AtomicBool::new(setup.serial.is_some()),
             access: StdMutex::new(Access {
                 tags: Vec::new(),
                 open: setup.serial.is_some(),
+                keyless: false,
+                removals: 0,
             }),
+            access_changed: watch::Sender::new(()),
             serial: setup.serial,
             local: format!("tcp:{}", setup.port),
             track: setup.track,
+            control: setup.control,
             pace: setup.pace,
             settings: setup.settings,
             bound: watch::Sender::new(Bound::new()),
@@ -183,8 +275,11 @@ impl Manager {
             clients: StdMutex::new(BTreeMap::new()),
             next_client: AtomicU64::new(1),
             backlight: watch::Sender::new(None),
+            screen: Mutex::new(()),
             busy: Arc::new(Mutex::new(())),
             installs: StdMutex::new(BTreeMap::new()),
+            recoveries: StdMutex::new(BTreeMap::new()),
+            refreshed: StdMutex::new(BTreeSet::new()),
             jobs: watch::Sender::new(0),
             shutdown: setup.shutdown,
         })
@@ -223,17 +318,18 @@ impl Manager {
         }
     }
 
+    pub fn gate(self: &Arc<Self>) -> Gate {
+        Gate {
+            manager: self.clone(),
+            changed: self.access_changed.subscribe(),
+            removals: guard(&self.access).removals,
+            client: None,
+        }
+    }
+
     fn authorized(&self, presented: Option<&str>) -> bool {
         let access = guard(&self.access);
-        if access.open {
-            return true;
-        }
-        let Some(presented) = presented else {
-            return false;
-        };
-        access.tags.iter().fold(false, |found, tag| {
-            self.verifier.matches(presented, tag) | found
-        })
+        access.open || access.keyed(&self.verifier, presented)
     }
 
     pub fn connected(&self) -> bool {
@@ -268,6 +364,14 @@ impl Manager {
         installs.keys().cloned().collect()
     }
 
+    pub fn working(&self) -> Vec<String> {
+        guard(&self.installs)
+            .iter()
+            .filter(|(_, finished)| finished.is_none())
+            .map(|(serial, _)| serial.clone())
+            .collect()
+    }
+
     pub fn state_dir(&self) -> &std::path::Path {
         self.store.dir()
     }
@@ -281,8 +385,14 @@ impl Manager {
     }
 
     fn note_enrolled(&self, devices: &BTreeMap<String, Credential>) {
+        self.configured.store(
+            !devices.is_empty() || self.serial.as_deref().is_some_and(valid_serial),
+            Ordering::Relaxed,
+        );
+        let mut removed = false;
         let changed = self.enrolled.send_if_modified(|current| {
             let changed = current != devices;
+            removed = current.keys().any(|serial| !devices.contains_key(serial));
             if changed {
                 current.clone_from(devices);
             }
@@ -295,20 +405,22 @@ impl Manager {
             .serial
             .as_ref()
             .is_some_and(|serial| !devices.contains_key(serial));
-        let access = Access {
-            tags: devices
+        let mut access = guard(&self.access);
+        access.tags = devices
+            .values()
+            .filter_map(|credential| match credential {
+                Credential::Key(secret) => Some(self.verifier.tag(secret)),
+                Credential::Pending | Credential::Legacy => None,
+            })
+            .collect();
+        access.open = unenrolled_flag
+            || devices
                 .values()
-                .filter_map(|credential| match credential {
-                    Credential::Key(secret) => Some(self.verifier.tag(secret)),
-                    Credential::Pending | Credential::Legacy => None,
-                })
-                .collect(),
-            open: unenrolled_flag
-                || devices
-                    .values()
-                    .any(|credential| *credential == Credential::Legacy),
-        };
-        *guard(&self.access) = access;
+                .any(|credential| *credential == Credential::Legacy);
+        access.keyless = devices.values().any(Credential::needs_install);
+        access.removals += u64::from(removed);
+        drop(access);
+        self.access_changed.send_replace(());
     }
 
     fn refresh_enrolled(&self) {
@@ -326,9 +438,13 @@ impl Manager {
         *self.shutdown.borrow()
     }
 
-    fn spawn(self: &Arc<Self>, work: impl Future<Output = ()> + Send + 'static) {
+    fn counted(self: &Arc<Self>) -> Job {
         self.jobs.send_modify(|count| *count += 1);
-        let job = Job(self.clone());
+        Job(self.clone())
+    }
+
+    fn spawn(self: &Arc<Self>, work: impl Future<Output = ()> + Send + 'static) {
+        let job = self.counted();
         tokio::spawn(async move {
             work.await;
             drop(job);
@@ -342,8 +458,9 @@ impl Manager {
 
     async fn lock(&self) -> Option<OwnedMutexGuard<()>> {
         tokio::select! {
-            guard = self.busy.clone().lock_owned() => Some(guard),
+            biased;
             () = self.stopped() => None,
+            guard = self.busy.clone().lock_owned() => Some(guard),
         }
     }
 
@@ -369,6 +486,7 @@ impl Manager {
 
     pub async fn run(self: Arc<Self>) {
         tokio::spawn(self.clone().backlight_worker());
+        tokio::spawn(self.clone().brightness_worker());
         tokio::spawn(self.clone().sleepd_worker());
         self.clone().supervise().await;
         let mut jobs = self.jobs.subscribe();
@@ -388,7 +506,15 @@ impl Manager {
         }
         let mut server = ServerWatch::default();
         let mut links = Links::default();
-        let mut recovered = BTreeSet::new();
+        let mut stuck = stuck::Watch::new(
+            self.adb.clone(),
+            self.store.clone(),
+            self.usb.clone(),
+            self.busy.clone(),
+            self.pace.stuck_wait,
+        );
+        let mut attachments: BTreeMap<String, oneshot::Sender<()>> = BTreeMap::new();
+        let mut misses = 0;
         let mut retry = self.pace.poll;
         let mut store_error = None;
         let mut last_error = None;
@@ -399,12 +525,12 @@ impl Manager {
                 .into_iter()
                 .filter(|serial| valid_serial(serial))
                 .collect();
-            self.configured.store(!wanted.is_empty(), Ordering::Relaxed);
             let pending = self.store.pending_all().unwrap_or_default();
             let mut delay = self.pace.poll;
             if wanted.is_empty() && pending.is_empty() {
                 server.stop();
                 links.bound.clear();
+                stuck.reset();
             } else {
                 let lost = self.track
                     && tokio::select! {
@@ -420,6 +546,7 @@ impl Manager {
                 match pass {
                     Ok(pass) => {
                         retry = self.pace.poll;
+                        misses = 0;
                         let message = pass
                             .errors
                             .iter()
@@ -431,19 +558,25 @@ impl Manager {
                         }
                         last_error = (!message.is_empty()).then_some(message);
                         note_denied(&pass.listing, &mut denied);
+                        self.publish(&links.bound);
                         for serial in &pass.attached {
                             log::info!("Car Thing {serial}: forwarding to {}", self.local);
-                            let transport = links.bound.get(serial).copied().flatten();
-                            self.spawn(self.clone().attached(serial.clone(), transport));
+                            let (attachment, detached) = oneshot::channel();
+                            attachments.insert(serial.clone(), attachment);
+                            self.spawn(self.clone().attached(serial.clone(), detached));
                         }
                         for entry in pass.listing.car_things() {
-                            if let Some(journal) = pending.get(&entry.serial)
-                                && journal.transport.is_some()
-                                && journal.transport != entry.transport
-                                && recovered.insert((entry.serial.clone(), entry.transport))
+                            if pending.contains_key(&entry.serial)
+                                && self.recovery_due(&entry.serial, entry.transport)
                             {
                                 self.spawn(self.clone().recover(entry.serial.clone()));
                             }
+                        }
+                        let expected = wanted.iter().chain(pending.keys());
+                        tokio::select! {
+                            biased;
+                            () = self.stopped() => break,
+                            () = stuck.check(&pass.listing, expected, Instant::now()) => {}
                         }
                     }
                     Err(error) => {
@@ -452,19 +585,18 @@ impl Manager {
                             log::warn!("Car Thing forwarding: {message}");
                         }
                         last_error = Some(message);
-                        links.bound.clear();
-                        delay = retry;
-                        retry = (retry * 2).min(self.pace.max_retry);
+                        stuck.interrupted();
+                        misses += 1;
+                        if misses > LIST_MISSES {
+                            links.bound.clear();
+                            delay = retry;
+                            retry = (retry * 2).min(self.pace.max_retry);
+                        }
                     }
                 }
             }
-            self.bound.send_if_modified(|current| {
-                let changed = *current != links.bound;
-                if changed {
-                    *current = links.bound.clone();
-                }
-                changed
-            });
+            self.publish(&links.bound);
+            attachments.retain(|serial, _| links.bound.contains_key(serial));
             tokio::select! {
                 () = self.stopped() => break,
                 () = sleep(delay) => {}
@@ -473,20 +605,28 @@ impl Manager {
         self.bound.send_replace(Bound::new());
     }
 
-    fn still_bound(&self, serial: &str, transport: Option<u64>) -> bool {
-        self.bound.borrow().get(serial) == Some(&transport)
+    fn publish(&self, bound: &Bound) {
+        self.bound.send_if_modified(|current| {
+            let changed = current != bound;
+            if changed {
+                current.clone_from(bound);
+            }
+            changed
+        });
     }
 
-    async fn attached(self: Arc<Self>, serial: String, transport: Option<u64>) {
+    async fn attached(self: Arc<Self>, serial: String, mut detached: oneshot::Receiver<()>) {
         self.sync_clock(&serial).await;
-        self.repair(&serial).await;
+        self.check_install(&serial).await;
+        let level = self.settings.borrow().brightness;
+        self.apply_brightness(&serial, level, true).await;
+        self.send_backlight(&serial).await;
         loop {
             tokio::select! {
+                biased;
                 () = self.stopped() => return,
+                _ = &mut detached => return,
                 () = sleep(self.pace.clock_resync) => {}
-            }
-            if !self.still_bound(&serial, transport) {
-                return;
             }
             self.sync_clock(&serial).await;
         }
@@ -515,13 +655,16 @@ impl Manager {
         }
     }
 
-    async fn repair(&self, serial: &str) {
-        let device = self.settings.borrow().clone();
-        if !device.auto_repair {
-            return;
-        }
+    async fn check_install(&self, serial: &str) {
         let Some(_guard) = self.lock().await else {
             return;
+        };
+        let held = match self.installer.lock(serial, &self.shutdown).await {
+            Ok(held) => held,
+            Err(error) => {
+                log::warn!("Car Thing {serial}: could not check the install: {error:#}");
+                return;
+            }
         };
         let Some(credential) = self
             .store
@@ -535,7 +678,7 @@ impl Manager {
             Credential::Key(secret) => Some(secret),
             Credential::Pending | Credential::Legacy => None,
         };
-        let probe = match timeout(PROBE_LIMIT, self.installer.probe(serial, key)).await {
+        let mut probe = match timeout(PROBE_LIMIT, self.installer.probe(serial, key)).await {
             Ok(Ok(probe)) => probe,
             Ok(Err(error)) => {
                 log::warn!("Car Thing {serial}: could not check the install: {error:#}");
@@ -546,29 +689,88 @@ impl Manager {
                 return;
             }
         };
-        let reason = match (probe.loader, probe.key, key.is_some()) {
-            (true, true, _) => return,
-            (false, _, _) => "the TuxThing loader is missing (it may have switched system slots)",
-            (true, _, false) => "it has no device key yet",
-            (true, false, true) => "its loader carries another device key",
+        let device = self.settings.borrow().clone();
+        let timings = Timings::from_settings(&device);
+        let outdated = probe.current == Some(false);
+        if outdated && self.refreshed(serial) {
+            probe.current = None;
+        }
+        let repair = damage(&probe, key.is_some(), timings);
+        if !device.auto_repair
+            && let Some((kind, reason)) = repair
+        {
+            log::warn!("Car Thing {serial}: {}", advice(&probe, kind, reason));
+        }
+        let Some((kind, reason)) = repair
+            .filter(|_| device.auto_repair)
+            .or_else(|| retimed(&probe, timings))
+        else {
+            return;
         };
-        log::warn!("Car Thing {serial}: {reason}; reinstalling");
-        let kind = Kind::Loader(Timings::from_settings(&device));
+        log::warn!(
+            "Car Thing {serial}: {reason}; reinstalling the {}",
+            kind.name()
+        );
         let installing = self.installing_now(serial);
-        let result = self.installer.run(serial, kind, &self.shutdown).await;
+        let result = self
+            .installer
+            .run_locked(&held, kind, true, &self.shutdown)
+            .await;
         drop(installing);
         self.refresh_enrolled();
         match result {
             Ok(done) => {
-                log::info!("Car Thing {serial}: TuxThing reinstalled");
+                if outdated {
+                    self.note_refreshed(serial);
+                }
+                log::info!("Car Thing {serial}: {} reinstalled", kind.name());
                 for warning in done.warnings {
                     log::warn!("Car Thing {serial}: {warning}");
                 }
             }
             Err(error) => log::warn!(
-                "Car Thing {serial}: reinstalling failed, will try again the next time it is \
-                 plugged in: {error:#}"
+                "Car Thing {serial}: reinstalling the {} failed, will try again the next time \
+                 it is plugged in: {error:#}",
+                kind.name()
             ),
+        }
+    }
+
+    fn refreshed(&self, serial: &str) -> bool {
+        guard(&self.refreshed).contains(serial)
+    }
+
+    fn note_refreshed(&self, serial: &str) {
+        guard(&self.refreshed).insert(serial.to_owned());
+    }
+
+    fn recovery_due(&self, serial: &str, transport: Option<u64>) -> bool {
+        let fresh = || Attempt {
+            transport,
+            running: false,
+            next: Instant::now(),
+            delay: self.pace.poll,
+        };
+        let mut recoveries = guard(&self.recoveries);
+        let attempt = recoveries.entry(serial.to_owned()).or_insert_with(fresh);
+        if !attempt.running && attempt.transport != transport {
+            *attempt = fresh();
+        }
+        if attempt.running || Instant::now() < attempt.next {
+            return false;
+        }
+        attempt.running = true;
+        true
+    }
+
+    fn recovery_ended(&self, serial: &str, failed: bool) {
+        let mut recoveries = guard(&self.recoveries);
+        if !failed {
+            recoveries.remove(serial);
+        } else if let Some(attempt) = recoveries.get_mut(serial) {
+            attempt.running = false;
+            attempt.next = Instant::now() + attempt.delay;
+            attempt.delay = (attempt.delay * 2).min(RECOVER_RETRY_MAX);
         }
     }
 
@@ -576,15 +778,18 @@ impl Manager {
         let Some(_guard) = self.lock().await else {
             return;
         };
-        match self.installer.recover(&serial).await {
+        let recovery = self.installer.recover(&serial).await;
+        self.recovery_ended(&serial, recovery.is_err());
+        match recovery {
             Ok(Recovery::Recovered) => {
                 log::info!("Car Thing {serial}: recovered an interrupted install")
             }
             Ok(Recovery::OtherSlot(message)) => log::warn!("Car Thing {serial}: {message}"),
-            Ok(Recovery::Nothing) => {}
+            Ok(Recovery::Nothing | Recovery::Busy) => {}
             Err(error) => {
                 log::warn!(
-                    "Car Thing {serial}: recovering an interrupted install failed: {error:#}"
+                    "Car Thing {serial}: recovering an interrupted install failed, will try \
+                     again: {error:#}"
                 )
             }
         }
@@ -597,16 +802,193 @@ impl Manager {
                 () = self.stopped() => return,
                 changed = wanted.changed() => if changed.is_err() { return },
             }
-            let Some(on) = *wanted.borrow_and_update() else {
-                continue;
-            };
-            let command = self.installer.layout.backlight(on);
+            wanted.borrow_and_update();
+            let _job = self.counted();
             for serial in self.forwarding() {
-                if let Err(error) = self.adb.shell(&serial, &command, BACKLIGHT_TIMEOUT).await {
-                    log::warn!("Car Thing {serial}: backlight not set: {error:#}");
+                self.send_backlight(&serial).await;
+            }
+        }
+    }
+
+    async fn send_backlight(&self, serial: &str) {
+        let _screen = self.screen.lock().await;
+        let Some(on) = *self.backlight.borrow() else {
+            return;
+        };
+        let level = self.settings.borrow().brightness;
+        let command = if on && self.control && level > 0 {
+            self.installer.layout.backlight_level(level)
+        } else {
+            self.installer.layout.backlight(on)
+        };
+        if let Err(error) = self.adb.shell(serial, &command, BACKLIGHT_TIMEOUT).await {
+            log::warn!("Car Thing {serial}: backlight not set: {error:#}");
+        }
+    }
+
+    fn dimmed(&self) -> bool {
+        *self.backlight.borrow() == Some(false)
+    }
+
+    async fn apply_brightness(&self, serial: &str, percent: u32, on_attach: bool) {
+        if !self.control || !self.store.enrolled().is_ok_and(|set| set.contains(serial)) {
+            return;
+        }
+        let Some(_guard) = self.lock().await else {
+            return;
+        };
+        if percent > 0 {
+            self.update_old_sleepd(serial).await;
+        }
+        let _screen = self.screen.lock().await;
+        let requested = *self.backlight.borrow();
+        let dimmed = requested == Some(false);
+        let script = if on_attach && dimmed {
+            self.installer.layout.save_brightness(percent)
+        } else if on_attach && percent == 0 {
+            self.installer.layout.release_brightness()
+        } else if on_attach && requested.is_none() {
+            self.installer.layout.attach_brightness(percent)
+        } else {
+            self.installer.layout.set_brightness(percent)
+        };
+        match self.adb.shell(serial, &script, BACKLIGHT_TIMEOUT).await {
+            Ok(_) => log::debug!("Car Thing {serial}: brightness set to {percent}%"),
+            Err(error) => log::warn!("Car Thing {serial}: brightness not set: {error:#}"),
+        }
+    }
+
+    async fn update_old_sleepd(&self, serial: &str) {
+        if self.refreshed(serial) {
+            return;
+        }
+        let check = self.installer.layout.sleepd_outdated();
+        match self.adb.shell(serial, &check, BACKLIGHT_TIMEOUT).await {
+            Ok(text) if text.trim() == OUTDATED => {}
+            Ok(_) => return,
+            Err(error) => {
+                log::warn!("Car Thing {serial}: could not check the sleep daemon: {error:#}");
+                return;
+            }
+        }
+        let kind = Kind::Sleepd(Timings::from_settings(&self.settings.borrow()));
+        let _installing = self.installing_now(serial);
+        match self.installer.run(serial, kind, &self.shutdown).await {
+            Ok(_) => {
+                self.note_refreshed(serial);
+                log::info!("Car Thing {serial}: sleep daemon updated to keep the brightness");
+            }
+            Err(error) => {
+                log::warn!("Car Thing {serial}: updating the sleep daemon failed: {error:#}");
+            }
+        }
+    }
+
+    async fn brightness_worker(self: Arc<Self>) {
+        if !self.control {
+            return;
+        }
+        let mut settings = self.settings.clone();
+        let mut applied = settings.borrow_and_update().brightness;
+        let mut preview = None;
+        loop {
+            tokio::select! {
+                () = self.stopped() => return,
+                changed = settings.changed() => if changed.is_err() { return },
+                () = sleep_until(preview.unwrap_or_else(Instant::now).into()), if preview.is_some() => {
+                    preview = None;
+                    if self.dimmed() {
+                        let _job = self.counted();
+                        for serial in self.forwarding() {
+                            self.send_backlight(&serial).await;
+                        }
+                    }
+                    continue;
+                }
+            }
+            loop {
+                tokio::select! {
+                    () = self.stopped() => return,
+                    () = sleep(self.pace.brightness_debounce) => break,
+                    changed = settings.changed() => if changed.is_err() { return },
+                }
+            }
+            let wanted = settings.borrow_and_update().brightness;
+            if wanted == applied {
+                continue;
+            }
+            applied = wanted;
+            let _job = self.counted();
+            for serial in self.forwarding() {
+                self.apply_brightness(&serial, wanted, false).await;
+            }
+            preview = self.dimmed().then(|| Instant::now() + self.pace.preview);
+        }
+    }
+
+    fn require_enrolled(&self, serial: &str) -> Result<()> {
+        ensure!(
+            self.store.enrolled()?.contains(serial),
+            "Car Thing {serial} is not enrolled; run tuxthing setup first"
+        );
+        Ok(())
+    }
+
+    async fn info(self: &Arc<Self>, serial: String) -> Result<Value> {
+        self.require_enrolled(&serial)?;
+        let _guard = timeout(INFO_WAIT, self.busy.clone().lock_owned())
+            .await
+            .map_err(|_| anyhow!(BUSY))?;
+        let script = self.installer.layout.info();
+        let text = timeout(INFO_LIMIT, self.adb.shell(&serial, &script, INFO_TIMEOUT))
+            .await
+            .map_err(|_| anyhow!("the Car Thing did not answer in time"))??;
+        Ok(parse_info(&text).to_json(&serial))
+    }
+
+    async fn gone(&self, serial: &str) -> bool {
+        let deadline = Instant::now() + self.pace.power_wait;
+        loop {
+            match self.adb.devices().await {
+                Ok(listing) if listing.find(serial).is_none() => return true,
+                Ok(_) | Err(_) => {}
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            sleep(POWER_GONE_POLL).await;
+        }
+    }
+
+    async fn power(self: &Arc<Self>, serial: String, power: Power) -> Result<Value> {
+        ensure!(self.control, READ_ONLY);
+        self.require_enrolled(&serial)?;
+        let _guard = self
+            .busy
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| anyhow!(BUSY))?;
+        let _held = self
+            .store
+            .try_lock_install(&serial)?
+            .ok_or_else(|| anyhow!(BUSY))?;
+        log::info!("Car Thing {serial}: {} requested", power.verb());
+        let script = self.installer.layout.power(power);
+        let sent = timeout(POWER_LIMIT, self.adb.shell(&serial, &script, POWER_TIMEOUT)).await;
+        match sent {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                if !self.gone(&serial).await {
+                    return Err(error.context(format!("the Car Thing did not {}", power.verb())));
+                }
+            }
+            Err(_) => {
+                if !self.gone(&serial).await {
+                    bail!("the Car Thing did not {} in time", power.verb());
                 }
             }
         }
+        Ok(json!({"serial": serial}))
     }
 
     async fn sleepd_worker(self: Arc<Self>) {
@@ -629,6 +1011,7 @@ impl Manager {
                 continue;
             }
             applied = wanted;
+            let _job = self.counted();
             let enrolled = self.store.enrolled().unwrap_or_default();
             for serial in self.forwarding() {
                 if !enrolled.contains(&serial) {
@@ -652,6 +1035,19 @@ impl Manager {
                 }
             }
         }
+    }
+
+    fn forget(&self, serial: &str) -> Result<bool> {
+        if self.store.forget(serial)? {
+            return Ok(true);
+        }
+        let _held = self.store.try_lock_install(serial)?.ok_or_else(|| {
+            anyhow!(
+                "an install is running on Car Thing {serial} and will enroll it; forget it when \
+                 the install is done"
+            )
+        })?;
+        self.store.forget(serial)
     }
 
     fn serial_arg(args: &Value) -> Result<String> {
@@ -701,10 +1097,16 @@ impl Manager {
     }
 
     async fn job(self: &Arc<Self>, serial: String, kind: Kind) -> Result<Value> {
-        let guard =
-            self.busy.clone().try_lock_owned().map_err(|_| {
-                anyhow!("another Car Thing operation is running; try again shortly")
-            })?;
+        let guard = self
+            .busy
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| anyhow!(BUSY))?;
+        let held = self
+            .store
+            .try_lock_install(&serial)?
+            .ok_or_else(|| anyhow!(BUSY))?;
+        let enrolled = self.store.enrolled()?.contains(&serial);
         let (reply, result) = oneshot::channel();
         let manager = self.clone();
         self.spawn(async move {
@@ -715,8 +1117,9 @@ impl Manager {
             let installing = manager.installing_now(&serial);
             let done = manager
                 .installer
-                .run(&serial, kind, &manager.shutdown)
+                .run_locked(&held, kind, enrolled, &manager.shutdown)
                 .await;
+            drop(held);
             drop(installing);
             match &done {
                 Ok(done) => {
@@ -753,7 +1156,7 @@ impl Manager {
             }
             "device.forget" => {
                 let serial = Self::serial_arg(&args)?;
-                let changed = self.store.forget(&serial)?;
+                let changed = self.forget(&serial)?;
                 self.refresh_enrolled();
                 Ok(json!({
                     "serial": serial,
@@ -776,9 +1179,55 @@ impl Manager {
                 let serial = Self::serial_arg(&args)?;
                 self.job(serial, Kind::Uninstall).await
             }
+            "device.info" => self.info(Self::serial_arg(&args)?).await,
+            "device.reboot" => self.power(Self::serial_arg(&args)?, Power::Reboot).await,
+            "device.poweroff" => self.power(Self::serial_arg(&args)?, Power::Off).await,
             _ => bail!("Unknown operation {op:?}"),
         }
     }
+}
+
+fn damage(probe: &Probe, keyed: bool, timings: Timings) -> Option<(Kind, &'static str)> {
+    match (probe.loader, probe.key, keyed) {
+        (true, true, _) if probe.sleepd && probe.current != Some(false) => None,
+        (true, true, _) if probe.sleepd => Some((
+            Kind::Sleepd(timings),
+            "its sleep daemon is from another TuxThing version",
+        )),
+        (true, true, _) => Some((Kind::Sleepd(timings), "its sleep daemon is missing")),
+        (false, _, _) => Some((
+            Kind::Loader(timings),
+            "the TuxThing loader is missing (it may have switched system slots)",
+        )),
+        (true, _, false) => Some((Kind::Loader(timings), "it has no device key yet")),
+        (true, false, true) => Some((
+            Kind::Loader(timings),
+            "its loader carries another device key",
+        )),
+    }
+}
+
+fn retimed(probe: &Probe, timings: Timings) -> Option<(Kind, &'static str)> {
+    (probe.sleepd && probe.timings.is_some_and(|installed| installed != timings)).then_some((
+        Kind::Sleepd(timings),
+        "its sleep timings differ from the settings",
+    ))
+}
+
+fn advice(probe: &Probe, kind: Kind, reason: &str) -> String {
+    let command = match kind {
+        Kind::Sleepd(_) => "tuxthing install-sleepd",
+        Kind::Loader(_) | Kind::Uninstall => "tuxthing install-loader",
+    };
+    let effect = if probe.loader && !probe.key {
+        "; its screen can stay on Disconnected until then"
+    } else {
+        ""
+    };
+    format!(
+        "{reason}, and auto_repair is off. Install it again from the desktop app (Settings, Car \
+         Thing) or with {command}{effect}"
+    )
 }
 
 fn note_denied(listing: &Listing, denied: &mut BTreeSet<String>) -> Vec<String> {

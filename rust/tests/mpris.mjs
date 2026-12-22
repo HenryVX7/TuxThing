@@ -113,6 +113,7 @@ function fakeAudio(tool, args) {
   const command = args.join(" ");
   const apply = (state) => {
     const { sink } = state;
+    if (state.no_output && /sink|SINK/.test(command)) throw new Error("no output");
     const input = (index) => state.inputs.find((i) => String(i.index) === index) ?? missing(index);
     const source = (name) => state.sources.find((s) => s.name === name) ?? missing(name);
     const missing = (key) => {
@@ -237,6 +238,7 @@ async function mockPlayer(name, logPath) {
 function initialAudio(pids) {
   return {
     hang: null,
+    no_output: false,
     sink: { volume: 50, mute: false },
     inputs: [
       {
@@ -566,7 +568,7 @@ async function scenario(h) {
   const served = await fetch(`${base}${icon}`);
   assert.equal(served.status, 200);
   assert.equal(served.headers.get("content-type"), "image/svg+xml");
-  assert.equal(served.headers.get("content-security-policy"), "sandbox");
+  assert.equal(served.headers.get("content-security-policy"), "sandbox, frame-ancestors 'none'");
   assert.equal(await served.text(), ICON_SVG);
   assert.equal((await fetch(`${base}/icon/${SECOND}`)).status, 404);
   h.ok("DesktopEntry resolves the player and volume icon, served as svg with a sandbox CSP");
@@ -646,9 +648,19 @@ async function scenario(h) {
   await c.until("player target again", (s) => s.volume.target === "player" && s.volume.level === 48);
   h.ok("knob.target system steps the default sink though the player has a stream, and switches back live");
 
+  c.send({ type: "mic_toggle" });
+  await c.until("mic muted before the player change", (s) => s.mic.muted);
+  const beforeCycle = c.history.length;
   c.send({ type: "cycle_player" });
   s = await c.until("second player pinned", (s) => s.player.id === SECOND && s.volume.playerId === SECOND);
   assert.equal(s.pinned, SECOND);
+  assert.ok(c.history.slice(beforeCycle).some((x) => !x.audioAvailable), "no state between the players' volumes");
+  assert.deepEqual(c.history.slice(beforeCycle).filter((x) => !x.mic.present || !x.mic.muted || x.mic.name !== "Desk Mic"), []);
+  c.send({ type: "mic_toggle" });
+  await c.until("mic unmuted after the player change", (s) => s.mic.present && !s.mic.muted);
+  const volumes = (since) => new Set(c.history.slice(since).map(({ volume: v }) => `${v.target} ${v.playerId} ${v.level}`));
+  assert.deepEqual([...volumes(beforeCycle)], [`player ${FIRST} 48`, `player ${SECOND} 70`]);
+  h.ok("the mic and volume states stay put while the player changes");
   assert.equal(s.volume.level, 70);
   assert.equal(s.player.lengthMs, 60_000);
   assert.equal(s.player.artist, "Solo");
@@ -657,6 +669,15 @@ async function scenario(h) {
   assert.deepEqual(call.args, [15_000_000]);
   h.ok("cycle pins the second player; name-matched stream; relative Seek without trackid");
 
+  const beforeStall = c.history.length;
+  h.players[SECOND].kill("SIGSTOP");
+  await sleep(3_200);
+  h.players[SECOND].kill("SIGCONT");
+  await sleep(1_500);
+  assert.deepEqual(c.history.slice(beforeStall).filter((x) => x.pinned !== SECOND || x.player.id !== SECOND), []);
+  h.ok("a player that misses a read stays pinned");
+
+  const beforeLeaving = c.history.length;
   h.players[SECOND].kill("SIGTERM");
   await h.players[SECOND].exited;
   await c.until("pin cleared when player leaves", (s) => s.player.id === FIRST && s.pinned === null && s.players.length === 1);
@@ -664,10 +685,32 @@ async function scenario(h) {
     st.inputs = [];
   });
   await c.until("system volume via wpctl", (s) => s.volume.target === "system" && s.volume.level === 50);
+  assert.deepEqual(
+    [...volumes(beforeLeaving)].filter((v) => ![`player ${SECOND} 70`, `player ${FIRST} 48`, "system null 50"].includes(v)),
+    [],
+    "a closing player showed a volume nobody has",
+  );
   c.send({ type: "volume_step", id: 9, steps: -5 });
   await c.until("system volume 40", (s) => s.volumeAck === 9 && s.volume.level === 40);
   assert.ok(h.audioArgv().some((a) => a.join(" ") === "wpctl set-volume @DEFAULT_AUDIO_SINK@ 40%"));
   h.ok("vanished player unpins; without a stream, volume falls back to the wpctl default sink");
+
+  lockedState(h.statePath, (st) => {
+    st.no_output = true;
+  });
+  const togglesBefore = usbToggles();
+  c.send({ type: "mic_toggle" });
+  await c.until("mic muted without a readable output", (s) => s.mic.present && s.mic.muted);
+  await sleep(1_500);
+  assert.ok(c.state.mic.present && c.state.mic.muted, "the mute shows after a refresh too");
+  c.send({ type: "mic_toggle" });
+  await c.until("mic unmuted without a readable output", (s) => s.mic.present && !s.mic.muted);
+  assert.equal(usbToggles(), togglesBefore + 2);
+  lockedState(h.statePath, (st) => {
+    st.no_output = false;
+  });
+  await c.until("output back", (s) => s.volume.level === 40);
+  h.ok("mic_toggle works and the mute shows while the output can't be read");
 
   lockedState(h.statePath, (st) => {
     st.default_source = "alsa_output.speakers.monitor";

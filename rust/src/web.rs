@@ -1,6 +1,8 @@
 use crate::{
-    device::{DEVICE_PORT, Manager, PROBE_PATH},
+    device::{DEVICE_PORT, Gate, Manager, PROBE_PATH},
     runtime::{Ack, Runtime},
+    scores::{Choice, Scores},
+    selection::Selection,
 };
 use axum::{
     Json, Router,
@@ -23,13 +25,13 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 use tuxthing::{
-    art::Art,
+    art::{Art, Image},
     config::{self, Device, Settings},
-    discord,
+    discord, doctor,
     icons::Icons,
     lyrics::{self, Coordinator, Lyrics, Track, View},
     macros::{Macros, Reports},
-    model::{AudioAction, MediaAction, now_ms},
+    model::{Audio, AudioAction, MediaAction, now_ms},
 };
 
 pub const SETTINGS_POLL: Duration = Duration::from_secs(2);
@@ -180,6 +182,15 @@ impl Live {
         lock(&self.settings).values().discord.clone()
     }
 
+    fn sports_choice(&self) -> Choice {
+        let settings = lock(&self.settings);
+        let values = settings.values();
+        Choice {
+            enabled: values.features.sports,
+            teams: values.sports.teams.clone(),
+        }
+    }
+
     fn volume_step(&self) -> i32 {
         lock(&self.settings).values().knob.volume_step as i32
     }
@@ -224,6 +235,7 @@ pub struct Service {
     pub icons: Icons,
     pub live: Arc<Live>,
     pub discord: discord::Hub,
+    pub scores: Arc<Scores>,
 }
 
 fn offset() -> i16 {
@@ -232,6 +244,25 @@ fn offset() -> i16 {
 
 fn hello(config: Value) -> Value {
     json!({"type":"hello","serverTime":now_ms(),"tzOffsetMinutes":offset(),"config":config})
+}
+
+fn volume(audio: Option<&Audio>, selection: &Selection, icon: Option<&str>) -> Value {
+    let owner = audio.and_then(|a| a.player_id.as_deref());
+    let name = owner.map_or("System", |id| {
+        let mut listed = selection.listed();
+        listed
+            .find(|p| p.id == id)
+            .map_or("Player", |p| p.name.as_str())
+    });
+    let current = selection.current().map(|p| p.id.as_str());
+    json!({
+        "level": audio.map_or(0, |a| a.level),
+        "muted": audio.is_some_and(|a| a.muted),
+        "target": if owner.is_some() { "player" } else { "system" },
+        "name": name,
+        "playerId": owner,
+        "iconUrl": icon.filter(|_| owner.is_some() && owner == current),
+    })
 }
 
 impl Service {
@@ -253,16 +284,14 @@ impl Service {
             .map(|p| json!({"id":p.id,"name":p.name}))
             .collect();
         let audio = s.audio.as_ref();
-        let target = current.filter(|p| audio.and_then(|a| a.player_id.as_ref()) == Some(&p.id));
+        let known = audio.or(s.held_audio.as_ref());
         json!({
             "type":"state","serverTime":now_ms(),"tzOffsetMinutes":offset(),
             "player":player,"players":players,"pinned":s.selection.pinned,
             "volumeAck":ack.load(Ordering::Relaxed),
-            "volume":{"level":audio.map_or(0,|a|a.level),"muted":audio.is_some_and(|a|a.muted),
-                "target":if target.is_some() {"player"} else {"system"},
-                "name":target.map_or("System",|p|p.name.as_str()),"playerId":target.map(|p|&p.id),"iconUrl":target.and(icon)},
-            "mic":{"present":audio.is_some_and(|a|a.mic_present),"muted":audio.is_some_and(|a|a.mic_muted),
-                "name":audio.map_or("Microphone",|a|a.mic_name.as_str())},
+            "volume":volume(known, &s.selection, icon.as_deref()),
+            "mic":{"present":known.is_some_and(|a|a.mic_present),"muted":known.is_some_and(|a|a.mic_muted),
+                "name":known.map_or("Microphone",|a|a.mic_name.as_str())},
             "audioAvailable":audio.is_some(),"mediaAvailable":s.media_ok
         })
     }
@@ -285,6 +314,7 @@ impl Service {
         let live = self.live.clone();
         if let Ok(Some(previous)) = tokio::task::spawn_blocking(move || live.reload()).await {
             self.apply_discord();
+            self.apply_sports();
             self.live.changed(&self.runtime, previous);
         }
     }
@@ -294,6 +324,7 @@ impl Service {
         let (result, previous) = tokio::task::spawn_blocking(move || live.patch(patch)).await??;
         if result["changed"] == json!(true) {
             self.apply_discord();
+            self.apply_sports();
             self.live.changed(&self.runtime, previous);
         }
         Ok(result)
@@ -301,6 +332,10 @@ impl Service {
 
     pub fn apply_discord(&self) {
         self.discord.apply(&self.live.discord_settings());
+    }
+
+    pub fn apply_sports(&self) {
+        self.scores.apply(|| self.live.sports_choice());
     }
 
     pub fn watch_settings(&self) {
@@ -318,7 +353,13 @@ impl Service {
 }
 
 async fn status(State(service): State<Service>) -> Json<Value> {
-    Json(service.status())
+    let mut status = service.status();
+    for list in ["forwarding", "enrolled", "named", "needsReinstall"] {
+        for serial in status[list].as_array_mut().into_iter().flatten() {
+            *serial = json!(serial.as_str().map(doctor::masked));
+        }
+    }
+    Json(status)
 }
 
 #[derive(Deserialize)]
@@ -417,9 +458,45 @@ async fn send(socket: &mut WebSocket, value: Value) -> bool {
 
 static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
 
+const DEVICE_HELLO: Duration = Duration::from_secs(5);
+
+async fn admitted(socket: &mut WebSocket, gate: &mut Gate) -> bool {
+    let greeting = async {
+        while !gate.admitted() && !gate.greeted() {
+            let text = match socket.recv().await {
+                Some(Ok(Message::Text(text))) => text,
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_))) => continue,
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+            };
+            if let Ok(Input::Hello { device: true, key }) = serde_json::from_str(&text) {
+                gate.hello(key);
+            }
+        }
+    };
+    let _ = tokio::time::timeout(DEVICE_HELLO, greeting).await;
+    gate.admitted()
+}
+
+async fn access_changed(gate: &mut Option<Gate>) {
+    match gate {
+        Some(gate) => gate.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn session(mut socket: WebSocket, mut service: Service, device_host: bool) {
+    let shared_port = service.ports.contains(&DEVICE_PORT);
+    let mut gate = (device_host && !shared_port).then(|| service.device.gate());
+    if let Some(gate) = &mut gate {
+        let admitted = tokio::select! {
+            _ = service.shutdown.changed() => return,
+            admitted = admitted(&mut socket, gate) => admitted,
+        };
+        if !admitted {
+            return;
+        }
+    }
     let ack = Ack::default();
-    let mut device_client = None;
     let mut discord = service.discord.subscribe();
     let (outbox, mut replies) = mpsc::channel(16);
     let reply = discord::Reply {
@@ -437,11 +514,13 @@ async fn session(mut socket: WebSocket, mut service: Service, device_host: bool)
         runtime: service.runtime.clone(),
         lyrics: false,
     };
+    let mut scores = service.scores.seat();
     let greeting = hello(hellos.borrow_and_update().clone());
     let call = discord.borrow_and_update().clone();
     if !send(&mut socket, greeting).await
         || !send(&mut socket, call).await
         || !send(&mut socket, service.snapshot(&ack)).await
+        || !send(&mut socket, scores.message()).await
     {
         return;
     }
@@ -449,10 +528,14 @@ async fn session(mut socket: WebSocket, mut service: Service, device_host: bool)
     ping.tick().await;
     let mut awaiting_pong = false;
     loop {
-        let mut follow = None;
+        let mut follow = Vec::new();
         let value = tokio::select! {
             biased;
             _ = service.shutdown.changed() => break,
+            () = access_changed(&mut gate) => {
+                if gate.as_ref().is_some_and(|gate| !gate.admitted()) {break;}
+                continue;
+            }
             _ = ping.tick() => {
                 if awaiting_pong || !matches!(tokio::time::timeout(Duration::from_secs(3),socket.send(Message::Ping(Default::default()))).await,Ok(Ok(()))) {break;}
                 awaiting_pong=true;
@@ -468,12 +551,16 @@ async fn session(mut socket: WebSocket, mut service: Service, device_host: bool)
             }
             config = hellos.changed() => {
                 if config.is_err() {break;}
-                follow = Some(discord.borrow_and_update().clone());
+                follow = vec![discord.borrow_and_update().clone(), scores.message()];
                 hello(hellos.borrow_and_update().clone())
             }
             call = discord.changed() => {
                 if call.is_err() {break;}
                 discord.borrow_and_update().clone()
+            }
+            games = scores.changed() => {
+                if games.is_err() {break;}
+                scores.message()
             }
             Some(answer) = replies.recv() => answer,
             message = published.changed(), if topics.lyrics => {
@@ -491,23 +578,29 @@ async fn session(mut socket: WebSocket, mut service: Service, device_host: bool)
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     _ => continue,
                 };
+                if gate.as_ref().is_some_and(|gate| !gate.admitted()) {break;}
                 let Ok(raw) = serde_json::from_str::<Value>(&text) else {continue};
                 let Ok(input) = Input::deserialize(&raw) else {continue};
                 match input {
                     Input::Hello { device, key } => {
-                        if device && device_host && device_client.is_none() {
-                            device_client = Some(service.device.client(key));
+                        if device && device_host {
+                            let gate = gate.get_or_insert_with(|| service.device.gate());
+                            gate.hello(key);
+                            if !gate.admitted() {break;}
                         }
                         service.snapshot(&ack)
                     }
                     Input::Backlight { on } => {
-                        if device_client.as_ref().is_some_and(|client| client.authorized()) {
+                        if gate.as_ref().is_some_and(Gate::authorized) {
                             service.device.set_backlight(on);
+                            scores.dim(!on);
                         }
                         continue;
                     }
                     Input::Subscribe { topics: Value::Array(list) } => {
-                        let lyrics = list.iter().any(|topic| topic == "lyrics");
+                        let wants = |name: &str| list.iter().any(|topic| topic == name);
+                        scores.subscribe(wants("sports"));
+                        let lyrics = wants("lyrics");
                         if lyrics {
                             published.mark_unchanged();
                         }
@@ -540,10 +633,10 @@ async fn session(mut socket: WebSocket, mut service: Service, device_host: bool)
         if !send(&mut socket, value).await {
             break;
         }
-        if let Some(call) = follow
-            && !send(&mut socket, call).await
-        {
-            break;
+        for message in follow {
+            if !send(&mut socket, message).await {
+                return;
+            }
         }
     }
 }
@@ -560,7 +653,7 @@ async fn ws(
     headers: HeaderMap,
     State(service): State<Service>,
 ) -> Response {
-    let device = device_host(&headers) && service.device.accepts_device_port();
+    let device = device_host(&headers);
     upgrade
         .max_message_size(4096)
         .max_frame_size(4096)
@@ -591,7 +684,18 @@ async fn art(State(service): State<Service>, Query(query): Query<ArtQuery>) -> R
     let Some(key) = query.u.filter(|u| !u.is_empty()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some((body, content_type)) = service.art.get(&key).await else {
+    image(service.art.get(&key).await)
+}
+
+async fn logo(
+    State(service): State<Service>,
+    Path((league, abbr)): Path<(String, String)>,
+) -> Response {
+    image(service.scores.logo(&league, &abbr).await)
+}
+
+fn image(found: Option<Image>) -> Response {
+    let Some((body, content_type)) = found else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let content_type = HeaderValue::from_str(&content_type)
@@ -671,6 +775,17 @@ async fn index(State(service): State<Service>) -> axum::response::Html<String> {
     axum::response::Html(preview.unwrap_or_else(|| html.to_owned()))
 }
 
+async fn unframeable(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.append(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    response
+}
+
 pub fn router(service: Service) -> Router {
     let ports: Arc<[u16]> = service.ports.clone().into();
     let device = service.device.clone();
@@ -698,6 +813,7 @@ pub fn router(service: Service) -> Router {
         .route("/status", get(status))
         .route("/art", get(art))
         .route("/icon/{id}", get(icon))
+        .route("/sports/logo/{league}/{abbr}", get(logo))
         .layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let mut ports = ports.to_vec();
@@ -722,12 +838,14 @@ pub fn router(service: Service) -> Router {
             get(|| async { ([(header::CACHE_CONTROL, "no-store")], "ok") }),
         )
         .route(&format!("{PROBE_PATH}{{nonce}}"), get(ownership_probe))
+        .layer(axum::middleware::from_fn(unframeable))
         .with_state(service)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tuxthing::model::Player;
 
     fn headers(host: &str, origin: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -765,5 +883,39 @@ mod tests {
         ] {
             assert_eq!(macro_slot(&slot), expected, "{slot}");
         }
+    }
+
+    #[test]
+    fn a_closed_players_level_is_not_reported_as_the_systems() {
+        let player = |id: &str| Player {
+            id: id.into(),
+            name: "Spotify".into(),
+            title: "Song".into(),
+            ..Player::default()
+        };
+        let mut selection = Selection::default();
+        selection.update(vec![player("a")]);
+        let mut audio = Audio {
+            level: 40,
+            player_id: Some("a".into()),
+            ..Audio::default()
+        };
+        let open = volume(Some(&audio), &selection, Some("/icon/a"));
+        assert_eq!(open["name"], "Spotify");
+        assert_eq!(open["iconUrl"], "/icon/a");
+        selection.update(vec![]);
+        let closed = volume(Some(&audio), &selection, None);
+        assert_eq!(
+            closed,
+            json!({"level":40,"muted":false,"target":"player","name":"Player","playerId":"a","iconUrl":null})
+        );
+        audio.level = 100;
+        audio.player_id = None;
+        let system = volume(Some(&audio), &selection, None);
+        assert_eq!(
+            (&system["target"], &system["level"]),
+            (&json!("system"), &json!(100))
+        );
+        assert_eq!(volume(None, &selection, None)["target"], "system");
     }
 }

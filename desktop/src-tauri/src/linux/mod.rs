@@ -6,15 +6,20 @@ pub use detach::leave_terminal;
 
 use crate::{
     admin,
-    resident::{self, describe, start_hidden},
+    jobs::Jobs,
+    resident::{self, describe, start_hidden, HIDDEN},
+    upgrade::{self, Watch},
     Check, Status,
 };
 use gtk::prelude::*;
 use serde_json::Value;
 use std::{
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Mutex, MutexGuard, PoisonError,
+        mpsc, Mutex, MutexGuard, OnceLock, PoisonError,
     },
     time::{Duration, Instant},
 };
@@ -36,10 +41,11 @@ const OFFLINE: &str = "TuxThing\nService offline";
 const TRAY_ID: &str = "tuxthing";
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const WINDOW: &str = "main";
-const PAPER_LIGHT: Color = Color(237, 240, 244, 255);
-const PAPER_DARK: Color = Color(8, 11, 16, 255);
+const PAPER_LIGHT: Color = Color(249, 249, 255, 255);
+const PAPER_DARK: Color = Color(17, 19, 24, 255);
 const POLL: Duration = Duration::from_secs(5);
 const GAP: f64 = 12.0;
+const PANEL: f64 = 48.0;
 const BLUR_GRACE: Duration = Duration::from_millis(300);
 const FOCUS_SETTLE: Duration = Duration::from_millis(50);
 const SIGN_IN: &str = "Start at sign-in";
@@ -49,6 +55,47 @@ struct Flyout {
     blurred_at: Mutex<Option<Instant>>,
     pointer_visited: AtomicBool,
     opening: Mutex<()>,
+    replaced_by: OnceLock<PathBuf>,
+}
+
+fn restarts(replaced: bool, window_open: bool, installing: bool) -> bool {
+    replaced && !window_open && !installing
+}
+
+fn new_copy(path: &Path) -> Command {
+    let mut command = Command::new(path);
+    command.args([HIDDEN, detach::FOREGROUND]);
+    command
+}
+
+fn restart_if_replaced(app: &AppHandle, watch: Option<&mut Watch>, installing: bool) -> bool {
+    let Some(watch) = watch else {
+        return false;
+    };
+    let replaced = watch.replaced();
+    let flyout = app.state::<Flyout>();
+    let _opening = lock(&flyout.opening);
+    let window_open = app.get_webview_window(WINDOW).is_some();
+    let installing = installing || app.state::<Jobs>().unread(Instant::now());
+    if !restarts(replaced, window_open, installing) {
+        return false;
+    }
+    if flyout.replaced_by.set(watch.path().to_owned()).is_ok() {
+        eprintln!("{} was replaced; restarting", watch.path().display());
+        app.exit(upgrade::RESTART_EXIT_CODE);
+    }
+    true
+}
+
+fn become_new_copy(app: &AppHandle) {
+    let flyout = app.state::<Flyout>();
+    let Some(path) = flyout.replaced_by.get() else {
+        return;
+    };
+    app.cleanup_before_exit();
+    let error = new_copy(path).exec();
+    eprintln!("Could not start {}: {error}", path.display());
+    std::process::exit(upgrade::RESTART_EXIT_CODE);
 }
 
 fn closes_on_blur(pointer_visited: bool, visible: bool, focused: bool) -> bool {
@@ -79,6 +126,9 @@ pub fn single_instance() -> TauriPlugin<Wry> {
 pub fn keep_running(app: &AppHandle, event: &RunEvent) {
     if in_tray(app) {
         resident::keep_running(event);
+        if matches!(event, RunEvent::Exit) {
+            become_new_copy(app);
+        }
     }
 }
 
@@ -155,7 +205,9 @@ fn open(app: &AppHandle) -> tauri::Result<()> {
         return window.set_focus();
     }
     flyout.pointer_visited.store(false, Ordering::SeqCst);
+    let size = window_size(app);
     let window = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        .inner_size(size.0.into(), size.1.into())
         .decorations(false)
         .skip_taskbar(true)
         .always_on_top(true)
@@ -163,12 +215,27 @@ fn open(app: &AppHandle) -> tauri::Result<()> {
         .build()?;
     window.set_background_color(Some(paper(&window)))?;
     watch_pointer(&window)?;
-    if on_layer_shell(&window)? {
+    if on_layer_shell(&window, size)? {
         return window.show();
     }
     position(app, &window)?;
     window.show()?;
     window.set_focus()
+}
+
+pub fn window_size(app: &AppHandle) -> (i32, i32) {
+    let config = &app.config().app.windows[0];
+    let height = config.height.round() as i32;
+    let shortest = app
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|monitor| f64::from(monitor.work_area().size.height) / monitor.scale_factor() - PANEL)
+        .reduce(f64::min);
+    let height = shortest.map_or(height, |room| {
+        resident::fitted_height(height, room as i32, GAP.round() as i32)
+    });
+    (config.width.round() as i32, height)
 }
 
 fn watch_pointer(window: &WebviewWindow) -> tauri::Result<()> {
@@ -185,11 +252,9 @@ fn watch_pointer(window: &WebviewWindow) -> tauri::Result<()> {
     })
 }
 
-fn on_layer_shell(window: &WebviewWindow) -> tauri::Result<bool> {
+fn on_layer_shell(window: &WebviewWindow, size: (i32, i32)) -> tauri::Result<bool> {
     let (sender, receiver) = mpsc::channel();
     let target = window.clone();
-    let config = &window.app_handle().config().app.windows[0];
-    let size = (config.width.round() as i32, config.height.round() as i32);
     window.run_on_main_thread(move || {
         let gap = GAP.round() as i32;
         let layered = target
@@ -256,14 +321,16 @@ fn tray_host() -> bool {
         .unwrap_or(false)
 }
 
-async fn check() -> String {
+async fn check() -> (String, bool) {
     let Ok(endpoint) = admin::default_endpoint() else {
-        return OFFLINE.into();
+        return (OFFLINE.into(), false);
     };
     match admin::call(&endpoint, "status", Value::Null, Duration::from_secs(3)).await {
-        Ok(value) => serde_json::from_value(value)
-            .map_or_else(|_| NAME.into(), |status: Status| describe(&status)),
-        Err(_) => OFFLINE.into(),
+        Ok(value) => serde_json::from_value(value).map_or_else(
+            |_| (NAME.into(), false),
+            |status: Status| (describe(&status), !status.working.is_empty()),
+        ),
+        Err(_) => (OFFLINE.into(), false),
     }
 }
 
@@ -324,9 +391,35 @@ pub fn start(app: &AppHandle, hidden: bool) -> tauri::Result<bool> {
         autostart::enabled(),
         None::<&str>,
     )?;
+    let reboot = MenuItem::with_id(
+        app,
+        "device-reboot",
+        "Restart Car Thing…",
+        true,
+        None::<&str>,
+    )?;
+    let poweroff = MenuItem::with_id(
+        app,
+        "device-poweroff",
+        "Power off Car Thing…",
+        true,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, "quit", "Quit TuxThing", true, None::<&str>)?;
     let line = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open, &sign_in, &line, &quit])?;
+    let device_line = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open,
+            &sign_in,
+            &device_line,
+            &reboot,
+            &poweroff,
+            &line,
+            &quit,
+        ],
+    )?;
     let listed = menu.clone();
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .title(NAME)
@@ -343,7 +436,11 @@ pub fn start(app: &AppHandle, hidden: bool) -> tauri::Result<bool> {
                 let _ = sign_in.set_checked(autostart::enabled());
                 publish_new_layout(app, &listed);
             }
-            _ => {}
+            item => {
+                if crate::ask_device(app, item) {
+                    show(app);
+                }
+            }
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
@@ -360,10 +457,15 @@ pub fn start(app: &AppHandle, hidden: bool) -> tauri::Result<bool> {
     }
     let tray = builder.build(app)?;
 
+    let running = app.clone();
+    let mut watch = upgrade::installed_executable().and_then(Watch::new);
     tauri::async_runtime::spawn(async move {
         let mut shown = String::new();
         loop {
-            let text = check().await;
+            let (text, installing) = check().await;
+            if restart_if_replaced(&running, watch.as_mut(), installing) {
+                return;
+            }
             if text != shown && tray.set_tooltip(Some(&text)).is_ok() {
                 shown = text;
             }
@@ -396,6 +498,24 @@ mod tests {
             "Started 2 times at sign-in: tuxthing-desktop.service and ~/.config/autostart/tuxthing.desktop"
         );
         assert!(check.fix.is_some());
+    }
+
+    #[test]
+    fn a_replaced_app_restarts_only_with_no_window_and_no_install() {
+        assert!(restarts(true, false, false));
+        assert!(!restarts(true, true, false));
+        assert!(!restarts(true, false, true));
+        assert!(!restarts(false, false, false));
+    }
+
+    #[test]
+    fn the_new_copy_starts_hidden_and_keeps_its_process() {
+        let command = new_copy(Path::new("/usr/bin/tuxthing-desktop"));
+        assert_eq!(command.get_program(), "/usr/bin/tuxthing-desktop");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--hidden", "--foreground"]
+        );
     }
 
     #[test]

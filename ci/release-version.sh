@@ -13,7 +13,8 @@ fi
 check() { [[ "$2" == "$version" ]] || fail "$1 says ${2:-nothing}, rust/Cargo.toml says $version"; }
 check desktop/src-tauri/Cargo.toml "$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"/\1/p' desktop/src-tauri/Cargo.toml | head -n1)"
 check desktop/package.json "$(sed -n 's/^  "version": "\(.*\)",$/\1/p' desktop/package.json | head -n1)"
-for f in packaging/rust/arch/PKGBUILD packaging/rust/arch-desktop/PKGBUILD; do
+for f in packaging/rust/arch/PKGBUILD packaging/rust/arch-desktop/PKGBUILD \
+  packaging/rust/aur/PKGBUILD packaging/rust/aur-desktop/PKGBUILD; do
   check "$f" "$(sed -n 's/^_tag=//p' "$f")"
 done
 for f in packaging/rust/fedora/tuxthing.spec packaging/rust/fedora/tuxthing-desktop.spec; do

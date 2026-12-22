@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::model::AudioPrefs;
+use crate::{logs::one_line, model::AudioPrefs};
 
 pub const APP_DIR_NAME: &str = "tuxthing";
 pub const CONFIG_FILE_NAME: &str = "config.toml";
@@ -53,6 +53,7 @@ pub struct Device {
     pub sleep_after_min: u32,
     pub wake_for_s: u32,
     pub auto_repair: bool,
+    pub brightness: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -64,6 +65,12 @@ pub struct Mic {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Features {
     pub lyrics: Option<bool>,
+    pub sports: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Sports {
+    pub teams: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -81,6 +88,7 @@ pub struct Values {
     pub device: Device,
     pub mic: Mic,
     pub features: Features,
+    pub sports: Sports,
     pub discord: Discord,
 }
 
@@ -103,11 +111,18 @@ impl Default for Values {
                 sleep_after_min: 30,
                 wake_for_s: 30,
                 auto_repair: true,
+                brightness: 0,
             },
             mic: Mic {
                 match_name: String::new(),
             },
-            features: Features { lyrics: None },
+            features: Features {
+                lyrics: None,
+                sports: None,
+            },
+            sports: Sports {
+                teams: String::new(),
+            },
             discord: Discord {
                 enabled: false,
                 client_id: String::new(),
@@ -139,11 +154,11 @@ struct Field {
     note: &'static str,
 }
 
-const SECTIONS: [&str; 7] = [
-    "knob", "seek", "idle", "device", "mic", "features", "discord",
+const SECTIONS: [&str; 8] = [
+    "knob", "seek", "idle", "device", "mic", "features", "sports", "discord",
 ];
 
-const FIELDS: [Field; 14] = [
+const FIELDS: [Field; 17] = [
     Field {
         section: "knob",
         key: "volume_step",
@@ -199,6 +214,12 @@ const FIELDS: [Field; 14] = [
         note: "true = reinstall TuxThing when a set-up Car Thing is back on stock software",
     },
     Field {
+        section: "device",
+        key: "brightness",
+        spec: Spec::Int(0, 100),
+        note: "screen brightness in % (0 = automatic, from the ambient light sensor)",
+    },
+    Field {
         section: "mic",
         key: "match",
         spec: Spec::Str(200),
@@ -209,6 +230,18 @@ const FIELDS: [Field; 14] = [
         key: "lyrics",
         spec: Spec::Bool,
         note: "false = lyrics page hidden, lrclib.net is never contacted",
+    },
+    Field {
+        section: "features",
+        key: "sports",
+        spec: Spec::Bool,
+        note: "false = sports page hidden, ESPN is never contacted",
+    },
+    Field {
+        section: "sports",
+        key: "teams",
+        spec: Spec::Str(1000),
+        note: "followed teams, most important first, like \"nfl/kc, nba/lal\" (30 at most)",
     },
     Field {
         section: "discord",
@@ -310,8 +343,11 @@ impl Values {
             ("device", "sleep_after_min") => Scalar::Int(self.device.sleep_after_min),
             ("device", "wake_for_s") => Scalar::Int(self.device.wake_for_s),
             ("device", "auto_repair") => Scalar::Bool(self.device.auto_repair),
+            ("device", "brightness") => Scalar::Int(self.device.brightness),
             ("mic", "match") => Scalar::Str(self.mic.match_name.clone()),
             ("features", "lyrics") => Scalar::Bool(self.features.lyrics?),
+            ("features", "sports") => Scalar::Bool(self.features.sports?),
+            ("sports", "teams") => Scalar::Str(self.sports.teams.clone()),
             ("discord", "enabled") => Scalar::Bool(self.discord.enabled),
             ("discord", "client_id") => Scalar::Str(self.discord.client_id.clone()),
             ("discord", "demo") => Scalar::Bool(self.discord.demo),
@@ -336,8 +372,11 @@ impl Values {
             ("device", "sleep_after_min", Scalar::Int(v)) => self.device.sleep_after_min = v,
             ("device", "wake_for_s", Scalar::Int(v)) => self.device.wake_for_s = v,
             ("device", "auto_repair", Scalar::Bool(v)) => self.device.auto_repair = v,
+            ("device", "brightness", Scalar::Int(v)) => self.device.brightness = v,
             ("mic", "match", Scalar::Str(v)) => self.mic.match_name = v,
             ("features", "lyrics", Scalar::Bool(v)) => self.features.lyrics = Some(v),
+            ("features", "sports", Scalar::Bool(v)) => self.features.sports = Some(v),
+            ("sports", "teams", Scalar::Str(v)) => self.sports.teams = v,
             ("discord", "enabled", Scalar::Bool(v)) => self.discord.enabled = v,
             ("discord", "client_id", Scalar::Str(v)) => self.discord.client_id = v,
             ("discord", "demo", Scalar::Bool(v)) => self.discord.demo = v,
@@ -358,7 +397,7 @@ impl Values {
         };
         for (section, table) in tables {
             if !SECTIONS.contains(&section.as_str()) {
-                warnings.push(format!("unknown section [{section}]"));
+                warnings.push(format!("unknown section [{}]", one_line(section)));
                 continue;
             }
             let Value::Object(table) = table else {
@@ -370,7 +409,7 @@ impl Values {
                     continue;
                 }
                 let Some(field) = field(section, key) else {
-                    warnings.push(format!("unknown key {section}.{key}"));
+                    warnings.push(format!("unknown key {section}.{}", one_line(key)));
                     continue;
                 };
                 match coerce(field.spec, value) {
@@ -482,6 +521,7 @@ pub struct Settings {
     values: Values,
     path: Option<PathBuf>,
     mtime: Option<SystemTime>,
+    missing: bool,
     load_warnings: Vec<String>,
 }
 
@@ -516,18 +556,7 @@ impl Settings {
             return Ok(self.replace(Values::default(), Vec::new()));
         };
         self.mtime = modified(&path);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Ok(self.replace(Values::default(), Vec::new()));
-            }
-            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
-        };
-        let table: toml::Table = toml::from_str(&String::from_utf8_lossy(&bytes))
-            .with_context(|| format!("cannot parse {}", path.display()))?;
-        let raw = serde_json::to_value(table)
-            .with_context(|| format!("cannot convert {}", path.display()))?;
-        let (values, warnings) = Values::default().merged(&raw);
+        let (values, warnings) = read(&path)?.unwrap_or_default();
         Ok(self.replace(values, warnings))
     }
 
@@ -535,7 +564,11 @@ impl Settings {
         let Some(path) = &self.path else {
             return Ok(false);
         };
-        if modified(path) == self.mtime {
+        let mtime = modified(path);
+        let vanished = mtime.is_none() && self.mtime.is_some();
+        let first_miss = vanished && !self.missing;
+        self.missing = vanished;
+        if mtime == self.mtime || first_miss {
             return Ok(false);
         }
         self.reload()
@@ -568,8 +601,28 @@ impl Settings {
     }
 
     pub fn apply_patch(&mut self, patch: Value) -> Result<Changed> {
-        let (values, warnings) = self.values.merged(&patch);
-        let previous = std::mem::replace(&mut self.values, values);
+        let previous = self.values.clone();
+        let mut current = previous.clone();
+        if let Some(path) = &self.path {
+            match read(path) {
+                Ok(Some((values, warnings))) => {
+                    for warning in warnings {
+                        log::warn!("Settings: {warning}");
+                    }
+                    current = values;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let copy = keep_copy(path)?;
+                    log::warn!(
+                        "Settings unreadable, keeping your version as {}: {e:#}",
+                        copy.display()
+                    );
+                }
+            }
+        }
+        let (values, warnings) = current.merged(&patch);
+        self.values = values;
         if let Err(e) = self.save() {
             self.values = previous;
             return Err(e);
@@ -592,6 +645,27 @@ impl Settings {
     pub fn to_json(&self) -> Value {
         self.values.to_json()
     }
+}
+
+fn read(path: &Path) -> Result<Option<(Values, Vec<String>)>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let table: toml::Table = toml::from_str(&String::from_utf8_lossy(&bytes))
+        .with_context(|| format!("cannot parse {}", path.display()))?;
+    let raw = serde_json::to_value(table)
+        .with_context(|| format!("cannot convert {}", path.display()))?;
+    Ok(Some(Values::default().merged(&raw)))
+}
+
+fn keep_copy(path: &Path) -> Result<PathBuf> {
+    let mut name = path.file_name().map(OsString::from).unwrap_or_default();
+    name.push(".bak");
+    let copy = path.with_file_name(name);
+    fs::copy(path, &copy).with_context(|| format!("cannot keep a copy of {}", path.display()))?;
+    Ok(copy)
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -785,9 +859,10 @@ mod tests {
                 "knob": {"volume_step": 2, "target": "player"},
                 "seek": {"step_s": 5, "idle_s": 5},
                 "idle": {"auto_clock_s": 30, "dim_min": 10},
-                "device": {"sleep_after_min": 30, "wake_for_s": 30, "auto_repair": true},
+                "device": {"sleep_after_min": 30, "wake_for_s": 30, "auto_repair": true, "brightness": 0},
                 "mic": {"match": ""},
-                "features": {"lyrics": null},
+                "features": {"lyrics": null, "sports": null},
+                "sports": {"teams": ""},
                 "discord": {"enabled": false, "client_id": "", "demo": false},
             })
         );
@@ -997,6 +1072,8 @@ mod tests {
         assert_eq!(parse(&Values::default().to_toml()), unchosen);
         let mut chosen = Values::default();
         chosen.features.lyrics = Some(false);
+        chosen.features.sports = Some(true);
+        chosen.sports.teams = "nfl/kc, nba/lal".into();
         assert_eq!(parse(&chosen.to_toml()), chosen.to_json());
     }
 
@@ -1098,6 +1175,65 @@ mod tests {
     }
 
     #[test]
+    fn sports_stays_unchosen_until_patched_and_is_never_a_page() {
+        let scratch = Scratch::new("sports");
+        let path = scratch.join("config.toml");
+        let mut s = Settings::new(&path);
+        s.ensure_file().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(
+            "\n# sports = false         # false = sports page hidden, ESPN is never contacted\n"
+        ));
+        assert!(text.contains("\n[sports]\nteams = \"\""));
+        let mut s = Settings::load(&path).unwrap();
+        s.apply_patch(json!({"knob": {"volume_step": 3}})).unwrap();
+        assert_eq!(
+            Settings::load(&path).unwrap().values().features.sports,
+            None
+        );
+        for on in [false, true] {
+            s.apply_patch(json!({"features": {"sports": on}})).unwrap();
+            let loaded = Settings::load(&path).unwrap();
+            assert_eq!(loaded.values().features.sports, Some(on));
+            assert_eq!(loaded.pages(), vec!["nowplaying"]);
+        }
+        assert_eq!(s.values().features.lyrics, None);
+    }
+
+    #[test]
+    fn followed_teams_are_kept_as_written_without_warnings() {
+        let scratch = Scratch::new("teams");
+        let path = scratch.join("config.toml");
+        let mut s = Settings::new(&path);
+        let most = vec!["wnba/abcdef"; 30].join(", ");
+        for teams in ["nfl/kc, nba/lal", "nfl/kc,junk, epl/ars ,NFL/KC", &most, ""] {
+            let saved = s.apply_patch(json!({"sports": {"teams": teams}})).unwrap();
+            assert!(saved.changed && saved.warnings.is_empty(), "{teams}");
+            assert_eq!(s.to_json()["sports"], json!({"teams": teams}));
+            let loaded = Settings::load(&path).unwrap();
+            assert_eq!(loaded.values().sports.teams, teams);
+            assert!(loaded.load_warnings().is_empty());
+        }
+        let wrong = s.apply_patch(json!({"sports": {"teams": ["nfl/kc"]}}));
+        assert_eq!(wrong.unwrap().warnings, ["sports.teams: must be a string"]);
+    }
+
+    #[test]
+    fn unknown_names_with_line_breaks_stay_on_one_line() {
+        let (_, warnings) = validate(json!({
+            "sports": {"tea\nms": ""},
+            "spo\r\nrts\u{1b}[2J\u{2028}é": {},
+        }));
+        assert_eq!(
+            warnings,
+            [
+                r"unknown section [spo\r\nrts\u{1b}[2J\u{2028}é]",
+                r"unknown key sports.tea\nms",
+            ]
+        );
+    }
+
+    #[test]
     fn broken_file_is_an_error_and_reload_keeps_current() {
         let scratch = Scratch::new("broken");
         let path = scratch.join("config.toml");
@@ -1136,6 +1272,90 @@ mod tests {
         assert!(!s.reload_if_changed().unwrap());
         let changed = s.apply_patch(json!({"knob": {"volume_step": 9}})).unwrap();
         assert!(!changed.changed);
+        assert!(!s.reload_if_changed().unwrap());
+    }
+
+    fn dated(path: &Path, text: &str, seconds: u64) {
+        fs::write(path, text).unwrap();
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    #[test]
+    fn saving_keeps_a_hand_edit_that_was_not_read_yet() {
+        let scratch = Scratch::new("unread");
+        let path = scratch.join("config.toml");
+        dated(&path, "[knob]\nvolume_step = 4\n", 1_000);
+        let mut s = Settings::load(&path).unwrap();
+        dated(&path, "[knob]\nvolume_step = 9\n", 2_000);
+        let saved = s.apply_patch(json!({"seek": {"step_s": 7}})).unwrap();
+        assert!(saved.changed && saved.warnings.is_empty());
+        let file = parse(&fs::read_to_string(&path).unwrap());
+        assert_eq!(
+            (&file["knob"]["volume_step"], &file["seek"]["step_s"]),
+            (&json!(9), &json!(7))
+        );
+        dated(
+            &path,
+            "[knob]\nvolume_step = 3\n[seek]\nstep_s = 7\n",
+            3_000,
+        );
+        let saved = s.apply_patch(json!({"seek": {"step_s": 7}})).unwrap();
+        assert!(saved.changed);
+        assert_eq!(s.values().knob.volume_step, 3);
+    }
+
+    #[test]
+    fn saving_over_a_broken_file_keeps_a_copy() {
+        let scratch = Scratch::new("broken-save");
+        let path = scratch.join("config.toml");
+        let backup = scratch.join("config.toml.bak");
+        dated(&path, "[knob]\nvolume_step = 6\n", 1_000);
+        let mut s = Settings::load(&path).unwrap();
+        for (seen, broken) in [(false, "[knob\nmine = 1"), (true, "[knob\nmine = 2")] {
+            dated(&path, broken, 2_000);
+            if seen {
+                assert!(s.reload_if_changed().is_err());
+            }
+            s.apply_patch(json!({"seek": {"step_s": 8}})).unwrap();
+            assert_eq!(fs::read_to_string(&backup).unwrap(), broken);
+            let file = parse(&fs::read_to_string(&path).unwrap());
+            assert_eq!(file["knob"]["volume_step"], json!(6));
+            assert_eq!(file["seek"]["step_s"], json!(8));
+        }
+        fs::remove_file(&backup).unwrap();
+        fs::create_dir(&backup).unwrap();
+        fs::write(&path, "[knob\nmine = 3").unwrap();
+        assert!(s.apply_patch(json!({"seek": {"step_s": 9}})).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[knob\nmine = 3");
+        assert_eq!(s.values().seek.step_s, 8);
+    }
+
+    #[test]
+    fn a_briefly_missing_file_keeps_the_settings() {
+        let scratch = Scratch::new("missing");
+        let path = scratch.join("config.toml");
+        dated(&path, "[knob]\nvolume_step = 6\n", 1_000);
+        let mut s = Settings::load(&path).unwrap();
+        for seconds in [2_000, 3_000] {
+            fs::remove_file(&path).unwrap();
+            assert!(!s.reload_if_changed().unwrap());
+            assert_eq!(s.values().knob.volume_step, 6);
+            dated(&path, "[knob]\nvolume_step = 6\n", seconds);
+            assert!(!s.reload_if_changed().unwrap());
+        }
+        fs::remove_file(&path).unwrap();
+        s.apply_patch(json!({"seek": {"step_s": 8}})).unwrap();
+        let file = parse(&fs::read_to_string(&path).unwrap());
+        assert_eq!(file["knob"]["volume_step"], json!(6));
+        fs::remove_file(&path).unwrap();
+        assert!(!s.reload_if_changed().unwrap());
+        assert!(s.reload_if_changed().unwrap());
+        assert_eq!(s.values(), &Values::default());
         assert!(!s.reload_if_changed().unwrap());
     }
 

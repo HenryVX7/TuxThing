@@ -7,16 +7,27 @@ mod admin;
 mod config;
 #[cfg(any(windows, test))]
 mod flyout;
+mod jobs;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(all(target_os = "linux", test))]
+mod model;
 #[cfg(any(windows, target_os = "linux"))]
 mod resident;
+#[cfg(any(windows, test))]
+mod saved;
+mod saves;
 #[cfg(windows)]
 mod tray;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[rustfmt::skip]
+#[path = "../../../rust/src/upgrade.rs"]
+mod upgrade;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 #[cfg(not(windows))]
 use tauri::{AppHandle, Manager, WebviewWindowBuilder};
 
@@ -68,6 +79,8 @@ struct Status {
     enrolled: Vec<String>,
     #[serde(default)]
     forwarding: Vec<String>,
+    #[serde(default)]
+    working: Vec<String>,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -97,6 +110,16 @@ struct Failure {
     endpoint: Option<String>,
     message: String,
     unsupported: bool,
+    offline: bool,
+    #[serde(skip)]
+    unsure: bool,
+}
+
+#[derive(Serialize)]
+struct Help {
+    start: Option<String>,
+    restarts: bool,
+    logs: Vec<String>,
 }
 
 const READ_OPS: [&str; 8] = [
@@ -109,22 +132,41 @@ const READ_OPS: [&str; 8] = [
     "macros.get",
     "device.list",
 ];
-const OBJECT_OPS: [&str; 4] = ["config.set", "logs", "macros.set", "macros.test"];
-const DEVICE_OPS: [&str; 4] = [
+const OBJECT_OPS: [&str; 5] = [
+    "config.set",
+    "logs",
+    "macros.set",
+    "macros.test",
+    "sports.teams",
+];
+const DEVICE_OPS: [&str; 7] = [
     "device.enroll",
     "device.forget",
     "device.install",
     "device.uninstall",
+    "device.info",
+    "device.reboot",
+    "device.poweroff",
 ];
+const DEVICE_PROMPTS: [(&str, &str); 2] =
+    [("device-reboot", "reboot"), ("device-poweroff", "poweroff")];
+const PROMPT_KEEP: Duration = Duration::from_secs(60);
+const EXIT_WAIT: Duration = Duration::from_secs(5);
+#[cfg(any(windows, target_os = "linux"))]
+const TELL_PAGE: &str = "window.dispatchEvent(new Event('device-prompt'))";
 const UNKNOWN_OP: &str = "Unknown operation";
 const VERSION_MISMATCH: &str = "Unexpected reply. Update the service and app to the same version.";
 
 fn limit(op: &str) -> Duration {
     Duration::from_secs(match op {
         "discord.connect" => 130,
+        "discord.disconnect" => 70,
         "macros.test" => 5,
         "device.list" | "device.enroll" => 6,
         "doctor" => 20,
+        "device.info" => 15,
+        "sports.teams" => 12,
+        "device.reboot" | "device.poweroff" => 20,
         "device.install" | "device.uninstall" => 150,
         _ => 3,
     })
@@ -153,6 +195,20 @@ fn failure(endpoint: Option<String>, message: String) -> Failure {
         endpoint,
         message,
         unsupported: false,
+        offline: false,
+        unsure: false,
+    }
+}
+
+fn may_have_landed(error: &admin::ClientError) -> bool {
+    match error {
+        admin::ClientError::Timeout
+        | admin::ClientError::Io(_)
+        | admin::ClientError::Protocol(_) => true,
+        admin::ClientError::Offline(_)
+        | admin::ClientError::Denied(_)
+        | admin::ClientError::Untrusted(_)
+        | admin::ClientError::Remote(_) => false,
     }
 }
 
@@ -168,9 +224,15 @@ async fn call(op: &str, args: Value) -> Result<(String, Value), Failure> {
                 endpoint: Some(shown),
                 message: "Needs a newer service".into(),
                 unsupported: true,
+                offline: false,
+                unsure: false,
             })
         }
-        Err(error) => Err(failure(Some(shown), describe(error, limit))),
+        Err(error) => Err(Failure {
+            offline: matches!(error, admin::ClientError::Offline(_)),
+            unsure: may_have_landed(&error),
+            ..failure(Some(shown), describe(error, limit))
+        }),
     }
 }
 
@@ -197,10 +259,102 @@ fn arguments(op: &str, args: Option<Value>) -> Result<Value, Failure> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Asked {
+    action: &'static str,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct DevicePrompt(std::sync::Mutex<Option<Asked>>);
+
+fn still_asked(asked: Option<Asked>, now: Instant) -> Option<&'static str> {
+    asked
+        .filter(|asked| now.duration_since(asked.at) < PROMPT_KEEP)
+        .map(|asked| asked.action)
+}
+
+fn prompt_for(item: &str) -> Option<&'static str> {
+    DEVICE_PROMPTS
+        .iter()
+        .find(|(id, _)| *id == item)
+        .map(|(_, action)| *action)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn ask_device(app: &tauri::AppHandle, item: &str) -> bool {
+    use tauri::Manager;
+    let Some(action) = prompt_for(item) else {
+        return false;
+    };
+    *app.state::<DevicePrompt>()
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Asked {
+        action,
+        at: Instant::now(),
+    });
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(error) = window.eval(TELL_PAGE) {
+            eprintln!("Could not show the question in the open window: {error}");
+        }
+    }
+    true
+}
+
 #[tauri::command]
-async fn admin_call(op: String, args: Option<Value>) -> Result<Value, Failure> {
+fn take_device_prompt(prompt: tauri::State<DevicePrompt>) -> Option<&'static str> {
+    let asked = prompt
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    still_asked(asked, Instant::now())
+}
+
+#[tauri::command]
+fn take_device_job(jobs: tauri::State<jobs::Jobs>) -> Option<jobs::Job> {
+    jobs.collect(Instant::now())
+}
+
+#[tauri::command]
+async fn admin_call(
+    jobs: tauri::State<'_, jobs::Jobs>,
+    saves: tauri::State<'_, saves::Saves>,
+    op: String,
+    args: Option<Value>,
+    turn: Option<saves::Turn>,
+) -> Result<Value, Failure> {
     let args = arguments(&op, args)?;
-    Ok(call(&op, args).await?.1)
+    if op == "config.set" {
+        let send = |patch| async { call("config.set", patch).await.map(|(_, value)| value) };
+        return saves.run(turn, args, send).await;
+    }
+    if op == "config.get" {
+        saves.finished().await;
+    }
+    let job = jobs.begin(&op, &args);
+    let result = call(&op, args).await.map(|(_, value)| value);
+    if let Some(job) = job {
+        jobs.finish(job, &result, Instant::now());
+    }
+    result
+}
+
+#[tauri::command]
+async fn last_failed_save(
+    saves: tauri::State<'_, saves::Saves>,
+) -> Result<Option<saves::Failed>, Failure> {
+    Ok(saves.last_failed().await)
+}
+
+#[tauri::command]
+async fn failed_save_shown(
+    saves: tauri::State<'_, saves::Saves>,
+    turn: saves::Turn,
+) -> Result<(), Failure> {
+    saves.shown(&turn).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -215,7 +369,23 @@ async fn read_status() -> Result<Snapshot, Failure> {
 }
 
 #[cfg(windows)]
-use tray::{controls, set_controls as switch_controls};
+use tray::{controls, help, set_controls as switch_controls};
+
+#[cfg(not(windows))]
+fn help(_: &tauri::AppHandle) -> Help {
+    if !cfg!(target_os = "linux") {
+        return Help {
+            start: None,
+            restarts: false,
+            logs: Vec::new(),
+        };
+    }
+    Help {
+        start: Some("systemctl --user enable --now tuxthing".into()),
+        restarts: false,
+        logs: vec!["journalctl --user -u tuxthing".into()],
+    }
+}
 
 #[cfg(not(windows))]
 fn controls(_: &tauri::AppHandle) -> Controls {
@@ -229,6 +399,11 @@ fn controls(_: &tauri::AppHandle) -> Controls {
 #[cfg(not(windows))]
 async fn switch_controls(_: &tauri::AppHandle, _: bool) -> Result<(), String> {
     Err("Set in the tuxthing user service: systemctl --user edit tuxthing".into())
+}
+
+#[tauri::command]
+fn service_help(app: tauri::AppHandle) -> Help {
+    help(&app)
 }
 
 #[tauri::command]
@@ -275,11 +450,32 @@ fn open_window(app: &AppHandle) -> tauri::Result<()> {
         window.show()?;
         return window.set_focus();
     }
-    WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?.build()?;
+    let builder = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?;
+    #[cfg(target_os = "linux")]
+    let builder = {
+        let (width, height) = linux::window_size(app);
+        builder.inner_size(width.into(), height.into())
+    };
+    builder.build()?;
     Ok(())
 }
 
+fn finish_saves(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let saves = app.state::<saves::Saves>();
+    let waited = tauri::async_runtime::block_on(async {
+        tokio::time::timeout(EXIT_WAIT, saves.finished()).await
+    });
+    if waited.is_err() {
+        eprintln!("Closed before every setting was saved");
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(saved::DELETE) {
+        std::process::exit(i32::from(saved::delete_all().is_err()));
+    }
     let context = tauri::generate_context!();
     #[cfg(target_os = "linux")]
     linux::leave_terminal(&context.config().identifier);
@@ -298,10 +494,18 @@ fn main() {
             read_controls,
             set_controls,
             admin_call,
+            last_failed_save,
+            failed_save_shown,
             desktop_checks,
             dismiss,
-            pointer_entered
+            pointer_entered,
+            take_device_prompt,
+            take_device_job,
+            service_help
         ])
+        .manage(jobs::Jobs::default())
+        .manage(saves::Saves::default())
+        .manage(DevicePrompt::default())
         .setup(|app| {
             #[cfg(windows)]
             {
@@ -320,11 +524,14 @@ fn main() {
         })
         .build(context)
         .expect("Could not open TuxThing")
-        .run(|_app, _event| {
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                finish_saves(app);
+            }
             #[cfg(windows)]
-            resident::keep_running(&_event);
+            resident::keep_running(&event);
             #[cfg(target_os = "linux")]
-            linux::keep_running(_app, &_event);
+            linux::keep_running(app, &event);
         });
 }
 
@@ -360,7 +567,7 @@ mod tests {
         for op in [
             "status",
             "shell",
-            "device.reboot",
+            "sports.status",
             "device.screenshot",
             "device.mirror.start",
             "",
@@ -371,6 +578,76 @@ mod tests {
     }
 
     #[test]
+    fn power_operations_need_a_serial() {
+        for op in ["device.info", "device.reboot", "device.poweroff"] {
+            assert!(DEVICE_OPS.contains(&op), "{op}");
+            assert!(arguments(op, Some(serde_json::json!({}))).is_err(), "{op}");
+        }
+    }
+
+    #[test]
+    fn a_team_list_is_asked_for_by_league() {
+        let league = serde_json::json!({"league": "nfl"});
+        assert_eq!(
+            arguments("sports.teams", Some(league.clone())).ok(),
+            Some(league)
+        );
+        assert!(arguments("sports.teams", None).is_err());
+    }
+
+    #[test]
+    fn only_the_device_menu_items_ask_for_a_prompt() {
+        assert_eq!(prompt_for("device-reboot"), Some("reboot"));
+        assert_eq!(prompt_for("device-poweroff"), Some("poweroff"));
+        for item in ["open", "quit", "sign-in", "reboot", ""] {
+            assert_eq!(prompt_for(item), None, "{item}");
+        }
+    }
+
+    #[test]
+    fn a_request_from_the_tray_menu_expires() {
+        let at = Instant::now();
+        let asked = Some(Asked {
+            action: "reboot",
+            at,
+        });
+        assert_eq!(still_asked(asked, at), Some("reboot"));
+        assert_eq!(still_asked(asked, at + PROMPT_KEEP), None);
+        assert_eq!(still_asked(None, at), None);
+    }
+
+    #[test]
+    fn only_a_save_without_a_usable_answer_may_have_landed() {
+        assert!(may_have_landed(&admin::ClientError::Timeout));
+        assert!(may_have_landed(&admin::ClientError::Protocol("".into())));
+        assert!(!may_have_landed(&admin::ClientError::Remote("".into())));
+        let offline = std::io::ErrorKind::NotFound.into();
+        assert!(!may_have_landed(&admin::ClientError::Offline(offline)));
+    }
+
+    #[test]
+    fn disconnect_waits_longer_than_the_service_may_take() {
+        let service = Duration::from_secs(62);
+        assert!(limit("discord.disconnect") > service);
+    }
+
+    #[test]
+    fn a_status_without_running_work_is_still_read() {
+        let mut status = serde_json::json!({
+            "version": "1.0.0", "mode": "native", "control": true, "device": false,
+            "player": null,
+            "volume": {"level": 1, "muted": false, "target": "system", "name": ""},
+            "mic": {"present": false, "muted": false, "name": ""},
+            "audioAvailable": true, "mediaAvailable": true,
+            "installing": ["SB1"],
+        });
+        let read = |status: &Value| serde_json::from_value::<Status>(status.clone()).unwrap();
+        assert!(read(&status).working.is_empty());
+        status["working"] = serde_json::json!(["SB1"]);
+        assert_eq!(read(&status).working, ["SB1"]);
+    }
+
+    #[test]
     fn long_operations_get_longer_limits() {
         assert_eq!(limit("discord.connect"), Duration::from_secs(130));
         assert_eq!(limit("macros.test"), Duration::from_secs(5));
@@ -378,6 +655,10 @@ mod tests {
         assert_eq!(limit("device.uninstall"), Duration::from_secs(150));
         assert_eq!(limit("device.list"), Duration::from_secs(6));
         assert_eq!(limit("doctor"), Duration::from_secs(20));
+        assert_eq!(limit("device.info"), Duration::from_secs(15));
+        assert_eq!(limit("sports.teams"), Duration::from_secs(12));
+        assert_eq!(limit("device.reboot"), Duration::from_secs(20));
+        assert_eq!(limit("device.poweroff"), Duration::from_secs(20));
         assert_eq!(limit("device.forget"), Duration::from_secs(3));
         assert_eq!(limit("logs"), Duration::from_secs(3));
     }

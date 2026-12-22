@@ -7,6 +7,10 @@
     "externalBin": [
       "binaries/tuxthing"
     ],
+    "resources": {
+      "../node_modules/@fontsource-variable/roboto/LICENSE": "licenses/Roboto.txt",
+      "../node_modules/@mdi/js/LICENSE": "licenses/MaterialDesignIcons.txt"
+    },
     "windows": {
       "signCommand": {
         "cmd": "powershell.exe",
@@ -23,6 +27,8 @@
       },
       "nsis": {
         "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
         "installerHooks": "installer.nsh"
       }
     }

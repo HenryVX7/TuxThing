@@ -27,7 +27,7 @@ Python code; `docs/plans/rust-pilot.md` describes the Rust service.
                                                     └──────────────────────────────────────┘
 ```
 
-- Repo: `~/Applications/tuxthing`. Python venv already at `.venv` (python 3.14, dbus-next, aiohttp, pytest, pytest-asyncio). Use `.venv/bin/python`.
+- Building, testing and running it: "Develop" in [README.md](README.md).
 - Server binds **127.0.0.1:8780** only.
 - Desktop preview: open `http://127.0.0.1:8780/` in a normal browser (no `?device=1`); keyboard simulates the hardware.
 
@@ -64,6 +64,7 @@ The hub never talks to the OS directly. It depends on four ports, and `__main__.
 - Stock supervisord programs that setup turns off: `superbird` (the dead stock Spotify UI, about 60 % of a core), `swupdate` (the OTA updater), `bluetoothd` (unused). `backlight`, `chromium`, `earlyoom` and the sleep daemon are never touched (`PROTECTED_PROGRAMS`).
 - Backlight: `supervisorctl start` of a program that is already running exits non-zero ("already started"), so `DIM_CMD` and `ON_CMD` (one `adb shell` call each) discard supervisorctl's status and take their exit status from the sysfs write. Stopping a stopped stock daemon or starting a running one fails the same way, so those calls are best effort.
 - adb server restarts: every reverse rule dies with the adb server, and transport ids restart from 1, so a new id can equal one recorded before the restart. When the server restarts (or `adb track-devices` dies with it), `DeviceManager` forgets every applied rule instead of comparing transport ids.
+- After a PC suspend the adb server can stop listing a Car Thing that is still on USB, until the server is restarted. The Rust service does that itself on Linux; see `docs/plans/rust-pilot.md`.
 - `adb track-devices` only sends a frame when something changes. While a device sits in "no permissions", the tracker re-evaluates the last frame every `NOPERM_RECHECK` (2 s), and after `NOPERM_POLLS` (2) observations in a row it runs `adb kill-server` (at most once per `KILL_SERVER_MIN_INTERVAL`).
 - Screenshot forward: the first `adb forward` uses `tcp:0` so adb picks a free local port and prints it. After a reconnect drops the forward, TuxThing rebinds that same local port, so a repair doesn't leak a new forward each time. DevTools' `webSocketDebuggerUrl` names whatever host and port Chromium thinks it has, so TuxThing points it at the forward.
 - Sleep daemon activation: `supervisorctl reread` + `update` picks up a new or changed conf and drops the legacy `ctp-sleepd` program; the `restart` after it applies a changed script when the conf itself didn't change.
@@ -97,7 +98,7 @@ The hub never talks to the OS directly. It depends on four ports, and `__main__.
 ### Client → server
 ```jsonc
 {"type": "hello", "device": true, "key": "<64 hex>"} // first message; device=true only when loaded with ?device=1; key from the loader's #k= fragment
-{"type": "subscribe", "topics": ["lyrics"]}       // replaces this connection's topics (v2, Subscriptions)
+{"type": "subscribe", "topics": ["lyrics"]}       // replaces this connection's topics (v2, Subscriptions; "sports" in v12)
 {"type": "volume_step", "id": 17, "steps": -1}    // id: client-monotonic int; steps: ±n detents
 {"type": "mute_toggle"}                           // output mute (the knob's target: player or system)
 {"type": "mic_toggle"}                            // PC microphone mute (v2, Mic mute)
@@ -550,3 +551,65 @@ The Car Thing has no battery-backed clock: every power-up starts at 2015-01-01 0
   (it was learned against the 2015 clock); otherwise the saved offset is used as before.
 - `tuxthing doctor` reads `date +%s` on the device: OK within 60 s of the PC, else a warning
   with the fix (replug; reinstall loader).
+
+## v10: device info, brightness, restart and power off (user-approved)
+
+- `device.info`, `device.reboot`, `device.poweroff` (admin channel, enrolled serial required) and `[device] brightness` (0 = automatic, else 1 to 100 %). Details in `docs/plans/rust-pilot.md`.
+- The chosen level lives on the device in `/var/lib/tuxthing/brightness` (raw sysfs value) so that `tuxthing-sleepd` restores it on every wake instead of starting the `backlight` ambient-light program. The file is absent while brightness is automatic.
+- Read-only mode refuses restart, power-off and brightness changes; `device.info` stays available.
+- The panel is inverted (checked on hardware 2026-12-21): a higher raw level is darker, 0 is off. 100 % is raw 1, 1 % is raw 235, and dimmed is raw 243. "Dim to 12" in the older sections is superseded.
+
+## v11: boot result
+
+The bootloader (`spsgsb/uboot`, `common/cmd_bootctl_avb.c`) takes one try and clears the success mark on every boot, and fails over to the other system slot, with 7 new tries, once none are left. The stock app marked each boot as successful. TuxThing turns that app off, so `tuxthing-sleepd` runs `phb -r 1 /dev/misc` once per boot, after 60 s of uptime and only while `chromium` is RUNNING. A boot that never gets there still counts against the slot. `phb` leaves the CRC of the slot data stale; that bootloader doesn't check it and writes a new one on the next boot.
+
+## v12: sports page (user-approved)
+
+Live scores for followed teams in the NFL, NBA, MLB, NHL, MLS and WNBA, from ESPN's public scoreboards. Off until chosen (`[features] sports`, like lyrics); while off, ESPN is never contacted. The service side is in `docs/plans/rust-pilot.md`, Sports.
+
+### Behaviour
+
+- Only games of followed teams (`[sports] teams`, for example `"nfl/kc, nba/lal"`, most important first, 30 at most) appear, preseason and exhibition games included.
+- A game is in its window from 30 minutes before its start until 15 minutes after the service saw it final. A delayed, postponed or suspended game stays for up to an hour with that status, then leaves until play resumes. The service stops looking 36 hours after the original start.
+- When the source fails, the last score stays with `staleSince` set, and the game leaves after 5 minutes. A score counts as current only if ESPN was asked for it at most 90 s ago (30 s while the source is failing), measured by the longer of the PC clock and the machine's uptime, so a clock that is set back or jumps ahead never keeps an old score up as live.
+- The page is in the carousel (`nowplaying`, `lyrics`, `sports`, `discord`) exactly while the last `sports` message has a game. The screen never switches to it by itself, and no other page shows a banner. When it leaves while on screen, Now Playing shows.
+- One game fills the page; a vertical swipe moves to the next or previous game in followed order and wraps. `SPORTS_TAP_CYCLES` in `web/controls.js` (off) makes a tap do the same. The knob and buttons keep their meaning.
+- Away team left, home team right. Each side's colour glows in from its edge, darkened by the page so white text reads. Scores sit beside the logos; both look the same during play, and after a final with a winner the loser's dims. When a score changes while its game is on screen, the digits that change roll like a mechanical scoreboard: the old digit scrolls up out of a window one digit tall and the new one scrolls in from below, units first, 120 ms apart, in under a second. A correction downward rolls down. Nothing rolls when the page opens, the game changes or a score is refreshed unchanged.
+- One situation line: NFL down, distance and spot with a possession marker; MLB count and last play with a bases diamond and outs; elsewhere the last play, or the last goal or card in MLS.
+- Line score: when a game has no situation line to show (halftime, between periods, a delay, after the final), a small table takes its place with each side's points per quarter, period, inning or half, and runs, hits and errors for MLB. The columns cover the regulation length from the start, with blanks for parts not played yet; overtime, a shootout and extra innings are added as they happen, and with more than 16 columns the first ones are dropped. The service sends `lineScore` only when its columns add up to the score, so a line score never contradicts the score above it. MLS has no values per half from ESPN; they are counted from the goal list.
+- NBA and WNBA scores always stand in three fixed places, so a score passing 99 rolls a new digit in without moving the others.
+- Pregame: the start time in the format of the idle clock, each team's record and the channel.
+- Idle clock: one line under the date for a followed game. In play or delayed with a score on both sides, it shows both logos and scores, the period and the clock; before the start, both logos and the start time. Several such games take turns every 10 seconds. Dimming and sleep are unchanged.
+- When the page loses the PC, scores grey after 15 s and games leave after 5 minutes.
+
+### WebSocket
+
+- Client to server: `subscribe` accepts the topic `"sports"` next to `"lyrics"`. The page sends it while the sports page is on screen. It only makes the scores refresh faster.
+- Server to every client, after each `hello` (on a new connection after the first `state`) and whenever the games change:
+
+```jsonc
+{"type": "sports", "serverTime": 1797444437563, "games": [{
+  "id": "nfl:1001", "league": "nfl",
+  "state": "pre" | "in" | "post" | "delayed",    // delayed covers postponed and suspended
+  "start": 1797444437563,                         // ms epoch
+  "period": "4th" | "Halftime" | "Top 5th" | "Final/OT" | "Postponed" | null,
+  "clock": "14:23" | "45+2'" | null,
+  "channel": "ESPN" | null,
+  "away": {"abbr": "DEN", "score": 10 | null, "color": "fb4f14",
+           "logoUrl": "/sports/logo/nfl/den" | null, "record": "5-3" | null, "winner": false},
+  "home": { /* same */ },
+  "situation": null | {"text": "3rd & 4 at DEN 41", "possession": "away" | "home" | null,
+                       "bases": [false, true, false] | null, "outs": 1 | null,
+                       "balls": 2 | null, "strikes": 1 | null},
+  "lineScore": null | {"labels": ["1", "2", "3", "4", "OT"],          // regulation columns always, extra ones as they happen
+                      "away": [7, 6, 0, 0, 3], "home": [7, 7, 6, 0, 0],  // null for a part not played yet
+                      "totals": null | {"labels": ["R", "H", "E"], "away": [4, 9, 0], "home": [3, 7, 1]}},  // MLB
+  "staleSince": null | 1797444437563
+}]}
+```
+
+`games` is in followed order, holds a game once even when both teams are followed, and is empty while sports is off or no game is in its window.
+
+### HTTP
+
+`GET /sports/logo/<league>/<abbr>` serves a team's logo from ESPN, kept in memory, with the guards and headers of `/art`. It answers 404 for a team that is in no current game and no loaded team list, for an opponent ESPN's team list doesn't contain (that side has `logoUrl: null`), and while sports is off. In demo mode it serves the fictional logos of the demo's own teams and answers 404 for every other team.

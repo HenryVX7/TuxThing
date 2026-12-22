@@ -2,6 +2,7 @@ mod demo;
 mod device;
 mod mirror;
 mod runtime;
+mod scores;
 mod selection;
 mod web;
 
@@ -9,6 +10,7 @@ use anyhow::bail;
 use clap::{Args, Parser, Subcommand};
 use futures_util::FutureExt;
 use runtime::Runtime;
+use scores::Scores;
 use serde_json::Value;
 use std::{
     net::Ipv4Addr,
@@ -16,6 +18,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 use tokio::sync::watch;
 use tuxthing::{
@@ -27,6 +30,9 @@ use tuxthing::{
     macros::Macros,
     upgrade,
 };
+
+const OPEN_REQUESTS_GRACE: Duration = Duration::from_secs(2);
+const BLOCKING_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Parser)]
 #[command(
@@ -62,6 +68,11 @@ enum Command {
         #[arg(long, default_value_t = 8781, help = "The service's host port")]
         port: u16,
     },
+    #[command(
+        subcommand,
+        about = "Read and control an enrolled Car Thing through the service"
+    )]
+    Device(DeviceCommand),
     #[command(about = "(Re)install the loader page and sleep daemon, and enroll the Car Thing")]
     InstallLoader(Target),
     #[command(about = "(Re)install the sleep daemon with the configured timings")]
@@ -70,6 +81,35 @@ enum Command {
         about = "Restore the stock daemons, remove the sleep daemon and forget the Car Thing"
     )]
     UninstallDevice(Target),
+}
+
+#[derive(Subcommand)]
+enum DeviceCommand {
+    #[command(about = "Show the Car Thing's firmware version, USID, Bluetooth MAC and brightness")]
+    Info(Pick),
+    #[command(about = "Set the screen brightness: 1 to 100, or auto for the light sensor")]
+    Brightness {
+        #[arg(value_name = "LEVEL", value_parser = device::Level::parse)]
+        level: device::Level,
+    },
+    #[command(about = "Restart the Car Thing")]
+    Reboot(Confirm),
+    #[command(about = "Power the Car Thing off; it stays off until it is unplugged and replugged")]
+    PowerOff(Confirm),
+}
+
+#[derive(Args)]
+struct Pick {
+    #[arg(long, value_name = "SERIAL", help = "The Car Thing to ask")]
+    serial: Option<String>,
+}
+
+#[derive(Args)]
+struct Confirm {
+    #[arg(long, value_name = "SERIAL", help = "The Car Thing to change")]
+    serial: Option<String>,
+    #[arg(long, short, help = "Don't ask first")]
+    yes: bool,
 }
 
 #[derive(Args)]
@@ -175,6 +215,20 @@ fn lyrics_source(demo_mode: bool) -> anyhow::Result<Lyrics> {
     Lyrics::new()
 }
 
+fn sports_source(demo_mode: bool) -> anyhow::Result<Arc<Scores>> {
+    if demo_mode {
+        Scores::demo()
+    } else {
+        Scores::native()
+    }
+}
+
+fn changes_brightness(patch: &Value) -> bool {
+    patch
+        .get("device")
+        .is_some_and(|device| device.get("brightness").is_some())
+}
+
 struct Control {
     service: web::Service,
     screen: Arc<mirror::Screen>,
@@ -184,6 +238,8 @@ impl Control {
     fn status(&self) -> Value {
         let mut status = self.service.status();
         status["installing"] = serde_json::json!(self.service.device.installing());
+        status["working"] = serde_json::json!(self.service.device.working());
+        status["sports"] = self.service.scores.source();
         status["stateDir"] = serde_json::json!(self.service.device.state_dir());
         status
     }
@@ -195,7 +251,12 @@ impl Admin for Control {
             match op {
                 "status" => Ok(self.status()),
                 "config.get" => Ok(self.service.live.config_json()),
-                "config.set" => self.service.set_config(args).await,
+                "config.set" => {
+                    if !self.service.control && changes_brightness(&args) {
+                        bail!("Controls are read-only");
+                    }
+                    self.service.set_config(args).await
+                }
                 "macros.get" => Ok(self.service.macros.to_admin()),
                 "macros.set" => {
                     let macros = self.service.macros.clone();
@@ -218,14 +279,28 @@ impl Admin for Control {
                 "discord.status" => Ok(self.service.discord.status()),
                 "discord.connect" => Ok(self.service.discord.authorize().await?),
                 "discord.disconnect" => Ok(self.service.discord.forget().await?),
+                "sports.teams" => self.service.scores.teams(&args).await,
+                "sports.status" => Ok(self.service.scores.status()),
                 _ => bail!("Unknown operation {op:?}"),
             }
         })
     }
 }
 
-#[tokio::main(worker_threads = 2)]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let code = runtime.block_on(run()).unwrap_or_else(|error| {
+        eprintln!("Error: {error:?}");
+        1
+    });
+    runtime.shutdown_timeout(BLOCKING_GRACE);
+    std::process::exit(code)
+}
+
+async fn run() -> anyhow::Result<i32> {
     let options = Options::parse();
     logs::init();
     let (command, port) = match options.command {
@@ -237,7 +312,7 @@ async fn main() -> anyhow::Result<()> {
                     "On Windows the checks are in the TuxThing desktop app: open it from the \
                      notification area and look under Details."
                 );
-                return Ok(());
+                return Ok(0);
             }
             std::process::exit(
                 doctor::cli(
@@ -258,6 +333,23 @@ async fn main() -> anyhow::Result<()> {
             },
             port,
         ),
+        Some(Command::Device(command)) => {
+            let remote = match command {
+                DeviceCommand::Info(pick) => device::Remote::Info {
+                    serial: pick.serial,
+                },
+                DeviceCommand::Brightness { level } => device::Remote::Brightness { level },
+                DeviceCommand::Reboot(confirm) => device::Remote::Reboot {
+                    serial: confirm.serial,
+                    yes: confirm.yes,
+                },
+                DeviceCommand::PowerOff(confirm) => device::Remote::PowerOff {
+                    serial: confirm.serial,
+                    yes: confirm.yes,
+                },
+            };
+            std::process::exit(device::run_remote(remote).await);
+        }
         Some(Command::InstallLoader(target)) => (
             device::Command::InstallLoader {
                 serial: target.serial,
@@ -280,7 +372,7 @@ async fn main() -> anyhow::Result<()> {
     std::process::exit(device::run_command(command, port).await);
 }
 
-async fn serve(options: Serve) -> anyhow::Result<()> {
+async fn serve(options: Serve) -> anyhow::Result<i32> {
     let installed = upgrade::installed_executable().and_then(upgrade::Watch::new);
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, options.port)).await?;
     let port = listener.local_addr()?.port();
@@ -291,10 +383,12 @@ async fn serve(options: Serve) -> anyhow::Result<()> {
     let live = web::Live::start(settings, lyrics_source(options.demo)?, &runtime);
     let manager = device::Manager::new(device::Setup {
         adb: device::Adb::platform(),
+        usb: device::Usb::system(),
         store: device::Store::default_location(),
         serial: options.device,
         port,
         track: true,
+        control: allows_control,
         pace: device::Pace::default(),
         settings: live.device_settings(),
         shutdown: shutdown.clone(),
@@ -303,6 +397,7 @@ async fn serve(options: Serve) -> anyhow::Result<()> {
     let screen = mirror::Screen::new(manager.clone());
     let art = Art::new();
     let macros = load_macros();
+    let scores = sports_source(options.demo)?;
     let avatars = art.clone();
     let discord = discord::Hub::with_default_factory(
         Arc::new(move |url: &str| avatars.allow(url)),
@@ -321,8 +416,11 @@ async fn serve(options: Serve) -> anyhow::Result<()> {
         icons: tuxthing::icons::Icons::native(),
         live: live.clone(),
         discord: discord.clone(),
+        scores: scores.clone(),
     };
     service.apply_discord();
+    service.apply_sports();
+    let scoring = tokio::spawn(scores.run(shutdown.clone()));
     service.watch_settings();
     let control: Arc<dyn Admin> = Arc::new(Control {
         service: service.clone(),
@@ -339,7 +437,7 @@ async fn serve(options: Serve) -> anyhow::Result<()> {
     let signal = stop.clone();
     let upgraded = Arc::new(AtomicBool::new(false));
     let restart = upgraded.clone();
-    let result = axum::serve(listener, app)
+    let serving = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = shutdown_signal() => {}
@@ -347,20 +445,33 @@ async fn serve(options: Serve) -> anyhow::Result<()> {
             }
             signal.send_replace(true);
         })
-        .await;
+        .into_future();
+    let mut stopping = shutdown;
+    let result = tokio::select! {
+        result = serving => result,
+        _ = async {
+            let _ = stopping.wait_for(|stopping| *stopping).await;
+            tokio::time::sleep(OPEN_REQUESTS_GRACE).await;
+        } => {
+            log::warn!("Closing connections with unfinished requests");
+            Ok(())
+        }
+    };
     stop.send_replace(true);
     screen.close().await;
     devices.await?;
     administration.await?;
+    scoring.await?;
     discord.stop();
     live.close();
     art.shutdown().await;
     macros.stop().await;
     result?;
-    if upgraded.load(Ordering::Relaxed) {
-        std::process::exit(upgrade::RESTART_EXIT_CODE);
-    }
-    Ok(())
+    Ok(if upgraded.load(Ordering::Relaxed) {
+        upgrade::RESTART_EXIT_CODE
+    } else {
+        0
+    })
 }
 
 #[cfg(test)]
@@ -390,6 +501,59 @@ mod tests {
         assert!(Options::try_parse_from(["tuxthing", "--demo", "setup"]).is_err());
         let options = Options::try_parse_from(["tuxthing", "doctor", "--port", "9"]).unwrap();
         assert!(matches!(options.command, Some(Command::Doctor { port: 9 })));
+    }
+
+    #[test]
+    fn only_a_device_brightness_patch_counts_as_changing_brightness() {
+        assert!(changes_brightness(
+            &serde_json::json!({"device": {"brightness": 5}})
+        ));
+        assert!(!changes_brightness(
+            &serde_json::json!({"device": {"wake_for_s": 5}})
+        ));
+        assert!(!changes_brightness(
+            &serde_json::json!({"knob": {"brightness": 5}})
+        ));
+        assert!(!changes_brightness(&serde_json::json!({"device": 5})));
+        assert!(!changes_brightness(&serde_json::json!(null)));
+    }
+
+    #[test]
+    fn device_commands_read_and_control_an_enrolled_car_thing() {
+        let parse =
+            |args: &[&str]| Options::try_parse_from(["tuxthing", "device"].iter().chain(args));
+        assert!(matches!(
+            parse(&["info", "--serial", "SB1"]).unwrap().command,
+            Some(Command::Device(DeviceCommand::Info(Pick { serial: Some(ref s) }))) if s == "SB1"
+        ));
+        assert!(matches!(
+            parse(&["brightness", "auto"]).unwrap().command,
+            Some(Command::Device(DeviceCommand::Brightness {
+                level: device::Level::Auto
+            }))
+        ));
+        assert!(matches!(
+            parse(&["brightness", "40"]).unwrap().command,
+            Some(Command::Device(DeviceCommand::Brightness {
+                level: device::Level::Percent(40)
+            }))
+        ));
+        assert!(parse(&["brightness", "0"]).is_err());
+        assert!(parse(&["brightness"]).is_err());
+        assert!(matches!(
+            parse(&["power-off", "--yes"]).unwrap().command,
+            Some(Command::Device(DeviceCommand::PowerOff(Confirm {
+                yes: true,
+                ..
+            })))
+        ));
+        assert!(matches!(
+            parse(&["reboot"]).unwrap().command,
+            Some(Command::Device(DeviceCommand::Reboot(Confirm {
+                yes: false,
+                serial: None
+            })))
+        ));
     }
 
     #[test]

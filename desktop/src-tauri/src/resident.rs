@@ -1,6 +1,11 @@
 use crate::Status;
 #[cfg(any(windows, test))]
-use std::time::Duration;
+use std::{
+    fs::{self, File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tauri::RunEvent;
 
 pub const HIDDEN: &str = "--hidden";
@@ -50,6 +55,28 @@ pub fn stored_control(allow_control: bool) -> u32 {
     u32::from(allow_control)
 }
 
+#[cfg(any(windows, test))]
+pub fn starts_with_windows(run: bool, approved: Option<&[u8]>) -> bool {
+    run && approved
+        .and_then(|bytes| bytes.first())
+        .is_none_or(|state| state & 1 == 0)
+}
+
+#[cfg(any(windows, test))]
+pub fn old_log(log: &Path) -> PathBuf {
+    log.with_extension("old.log")
+}
+
+#[cfg(any(windows, test))]
+pub fn fresh_log(log: &Path) -> io::Result<File> {
+    match fs::rename(log, old_log(log)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            OpenOptions::new().create(true).append(true).open(log)
+        }
+        _ => File::create(log),
+    }
+}
+
 pub fn describe(status: &Status) -> String {
     let text = match &status.player {
         Some(player) if !player.title.is_empty() && !player.artist.is_empty() => {
@@ -71,9 +98,20 @@ fn shorten(text: &str) -> String {
         .collect()
 }
 
+pub fn fitted_height(height: i32, room: i32, gap: i32) -> i32 {
+    height.min(room - 2 * gap).max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_is_no_taller_than_the_room_between_its_gaps() {
+        assert_eq!(fitted_height(560, 1032, 12), 560);
+        assert_eq!(fitted_height(560, 584, 12), 560);
+        assert_eq!(fitted_height(560, 464, 12), 440);
+    }
 
     #[test]
     fn tooltips_fit_the_windows_limit() {
@@ -110,6 +148,36 @@ mod tests {
         for allow in [true, false] {
             assert_eq!(allows_control(Some(stored_control(allow))), allow);
         }
+    }
+
+    #[test]
+    fn a_restart_keeps_the_log_of_the_run_before() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("tuxthing-log-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("service.log");
+        for run in ["first", "second", "third"] {
+            fresh_log(&log).unwrap().write_all(run.as_bytes()).unwrap();
+        }
+        assert_eq!(old_log(&log), dir.join("service.old.log"));
+        assert_eq!(fs::read_to_string(&log).unwrap(), "third");
+        assert_eq!(fs::read_to_string(old_log(&log)).unwrap(), "second");
+        fs::remove_file(old_log(&log)).unwrap();
+        fs::create_dir_all(old_log(&log).join("in the way")).unwrap();
+        fresh_log(&log).unwrap().write_all(b", fourth").unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "third, fourth");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_start_disabled_in_task_manager_counts_as_off() {
+        assert!(starts_with_windows(true, None));
+        assert!(starts_with_windows(true, Some(&[2, 0, 0, 0])));
+        assert!(starts_with_windows(true, Some(&[6, 0, 0, 0])));
+        assert!(!starts_with_windows(true, Some(&[3, 0, 0, 0, 9, 9])));
+        assert!(!starts_with_windows(true, Some(&[7])));
+        assert!(starts_with_windows(true, Some(&[])));
+        assert!(!starts_with_windows(false, None));
     }
 
     #[test]

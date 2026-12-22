@@ -4,10 +4,16 @@ use futures_util::{
     FutureExt, StreamExt,
     future::{BoxFuture, Shared, join_all},
 };
-use reqwest::{StatusCode, header::CONTENT_TYPE, redirect::Policy};
+use reqwest::{
+    Response, StatusCode, Url,
+    dns::{Addrs, Name, Resolve, Resolving},
+    header::LOCATION,
+    redirect::Policy,
+};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -19,6 +25,8 @@ pub const MAX_BYTES: usize = 15 * 1024 * 1024;
 pub const CACHE_BUDGET: usize = 32 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 4096 * 4096;
 const MAX_URL_LEN: usize = 16 * 1024;
+const SVG_HEAD: usize = 4096;
+const MAX_REDIRECTS: usize = 5;
 
 pub type Image = (Bytes, String);
 
@@ -30,6 +38,7 @@ pub struct Limits {
     pub fetches: usize,
     pub timeout: Duration,
     pub retry_after: Duration,
+    pub internal: fn(IpAddr) -> bool,
 }
 
 impl Default for Limits {
@@ -41,6 +50,7 @@ impl Default for Limits {
             fetches: 2,
             timeout: Duration::from_secs(10),
             retry_after: Duration::from_secs(30),
+            internal: is_internal,
         }
     }
 }
@@ -51,6 +61,7 @@ pub struct Art(Arc<Inner>);
 struct Inner {
     limits: Limits,
     client: reqwest::Client,
+    outside: reqwest::Client,
     permits: Semaphore,
     state: Mutex<State>,
 }
@@ -100,17 +111,23 @@ impl Art {
     }
 
     pub fn with_limits(limits: Limits) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(limits.timeout)
-            .user_agent("tuxthing")
-            .redirect(Policy::limited(5))
-            .no_proxy()
+        let builder = || {
+            reqwest::Client::builder()
+                .timeout(limits.timeout)
+                .user_agent("tuxthing")
+                .redirect(Policy::none())
+                .no_proxy()
+        };
+        let client = builder().build().unwrap_or_default();
+        let outside = builder()
+            .dns_resolver(Arc::new(OutsideOnly(limits.internal)))
             .build()
             .unwrap_or_default();
         Self(Arc::new(Inner {
             permits: Semaphore::new(limits.fetches.max(1)),
             limits,
             client,
+            outside,
             state: Mutex::default(),
         }))
     }
@@ -136,12 +153,16 @@ impl Art {
         if data.is_empty() || data.len() > self.0.limits.max_bytes || !fits(data) {
             return None;
         }
+        let content_type = image_type(data)?;
         let key = format!("{INLINE_SCHEME}{hash}");
         let mut state = self.lock();
         state.admit(&key, Source::Inline, self.0.limits.allow_max);
         if !state.cache.contains_key(&key) {
-            let content_type = sniff_content_type(data, "image/jpeg").to_owned();
-            state.store(&key, (data.clone(), content_type), self.0.limits.budget);
+            state.store(
+                &key,
+                (data.clone(), content_type.to_owned()),
+                self.0.limits.budget,
+            );
         }
         Some(art_path(&key))
     }
@@ -234,7 +255,11 @@ impl Art {
     async fn fetch(&self, source: &Source) -> Option<Image> {
         let limits = &self.0.limits;
         match source {
-            Source::Http(url) => self.fetch_http(url).await.ok().flatten(),
+            Source::Http(url) => tokio::time::timeout(limits.timeout, self.fetch_http(url))
+                .await
+                .ok()?
+                .ok()
+                .flatten(),
             Source::File(path) => {
                 let path = path.clone();
                 let max = limits.max_bytes;
@@ -249,26 +274,52 @@ impl Art {
         }
     }
 
+    async fn follow(&self, url: &str) -> reqwest::Result<Option<Response>> {
+        let internal = self.0.limits.internal;
+        let Ok(mut url) = Url::parse(url) else {
+            return Ok(None);
+        };
+        let mut outside = false;
+        for _ in 0..=MAX_REDIRECTS {
+            if outside && literal_address(&url).is_some_and(internal) {
+                return Ok(None);
+            }
+            let client = if outside {
+                &self.0.outside
+            } else {
+                &self.0.client
+            };
+            let response = client.get(url.clone()).send().await?;
+            if !response.status().is_redirection() {
+                return Ok(Some(response));
+            }
+            outside |= !response
+                .remote_addr()
+                .is_some_and(|peer| internal(peer.ip()));
+            let next = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|target| target.to_str().ok())
+                .and_then(|target| url.join(target).ok())
+                .filter(|next| matches!(next.scheme(), "http" | "https"));
+            match next {
+                Some(next) => url = next,
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
     async fn fetch_http(&self, url: &str) -> reqwest::Result<Option<Image>> {
         let max = self.0.limits.max_bytes;
-        let response = self.0.client.get(url).send().await?;
+        let Some(response) = self.follow(url).await? else {
+            return Ok(None);
+        };
         if response.status() != StatusCode::OK
             || response.content_length().is_some_and(|n| n > max as u64)
         {
             return Ok(None);
         }
-        let declared = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| {
-                v.split(';')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase()
-            })
-            .filter(|v| v.starts_with("image/"));
         let capacity = response.content_length().unwrap_or(0) as usize;
         let mut data = Vec::with_capacity(capacity.min(max));
         let mut body = response.bytes_stream();
@@ -279,9 +330,68 @@ impl Art {
             }
             data.extend_from_slice(&chunk);
         }
-        let content_type = declared
-            .unwrap_or_else(|| sniff_content_type(&data, "application/octet-stream").to_owned());
-        Ok(Some((Bytes::from(data), content_type)))
+        Ok(identified(data))
+    }
+}
+
+struct OutsideOnly(fn(IpAddr) -> bool);
+
+impl Resolve for OutsideOnly {
+    fn resolve(&self, name: Name) -> Resolving {
+        let internal = self.0;
+        async move {
+            let mut found: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            found.retain(|address| !internal(address.ip()));
+            if found.is_empty() {
+                return Err("the name has no public address".into());
+            }
+            Ok(Box::new(found.into_iter()) as Addrs)
+        }
+        .boxed()
+    }
+}
+
+fn literal_address(url: &Url) -> Option<IpAddr> {
+    url.host_str()?
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .ok()
+}
+
+pub fn is_internal(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => internal_v4(v4),
+        IpAddr::V6(v6) => match embedded_v4(v6) {
+            Some(v4) => internal_v4(v4),
+            None => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || v6.is_unique_local()
+                    || matches!(v6.segments()[0], 0xfe80..=0xfeff)
+            }
+        },
+    }
+}
+
+fn internal_v4(address: Ipv4Addr) -> bool {
+    let [a, b, ..] = address.octets();
+    a == 0
+        || address.is_loopback()
+        || address.is_private()
+        || address.is_link_local()
+        || address.is_multicast()
+        || address.is_broadcast()
+        || (a == 100 && (64..128).contains(&b))
+}
+
+fn embedded_v4(address: Ipv6Addr) -> Option<Ipv4Addr> {
+    let from = |high: u16, low: u16| Ipv4Addr::from(u32::from(high) << 16 | u32::from(low));
+    match address.segments() {
+        [0, 0, 0, 0, 0, 0xffff, high, low]
+        | [0x64, 0xff9b, 0, 0, 0, 0, high, low]
+        | [0x2002, high, low, ..] => Some(from(high, low)),
+        _ => None,
     }
 }
 
@@ -410,26 +520,12 @@ fn read_file(path: &Path, max: usize) -> Option<Image> {
     if data.is_empty() || data.len() > max {
         return None;
     }
-    let content_type = sniff_content_type(&data, guess_content_type(path)).to_owned();
-    Some((Bytes::from(data), content_type))
+    identified(data)
 }
 
-fn guess_content_type(path: &Path) -> &'static str {
-    let extension = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match extension.as_str() {
-        "jpg" | "jpeg" | "jpe" => "image/jpeg",
-        "png" => "image/png",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "bmp" => "image/bmp",
-        "ico" => "image/vnd.microsoft.icon",
-        _ => "application/octet-stream",
-    }
+fn identified(data: Vec<u8>) -> Option<Image> {
+    let content_type = image_type(&data)?.to_owned();
+    Some((Bytes::from(data), content_type))
 }
 
 pub fn art_path(key: &str) -> String {
@@ -459,30 +555,74 @@ pub fn content_key(data: &[u8]) -> String {
     format!("{:016x}{:016x}", halves[0], halves[1])
 }
 
-pub fn sniff_content_type<'a>(data: &[u8], fallback: &'a str) -> &'a str {
+pub fn image_type(data: &[u8]) -> Option<&'static str> {
     if data.starts_with(b"\xff\xd8\xff") {
-        return "image/jpeg";
+        return Some("image/jpeg");
     }
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return "image/png";
+        return Some("image/png");
     }
     if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
-        return "image/gif";
+        return Some("image/gif");
     }
     if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
-        return "image/webp";
+        return Some("image/webp");
     }
-    let head = data[..data.len().min(256)]
-        .trim_ascii_start()
-        .to_ascii_lowercase();
-    let xml_svg = || {
-        let start = data[..data.len().min(1024)].to_ascii_lowercase();
-        start.windows(4).any(|w| w == b"<svg")
-    };
-    if head.starts_with(b"<svg") || (head.starts_with(b"<?xml") && xml_svg()) {
-        return "image/svg+xml";
+    if data.get(4..8) == Some(b"ftyp") && matches!(data.get(8..12), Some(b"avif" | b"avis")) {
+        return Some("image/avif");
     }
-    fallback
+    if is_bmp(data) {
+        return Some("image/bmp");
+    }
+    if is_ico(data) {
+        return Some("image/vnd.microsoft.icon");
+    }
+    is_svg(data).then_some("image/svg+xml")
+}
+
+fn is_bmp(data: &[u8]) -> bool {
+    data.starts_with(b"BM")
+        && data.get(6..10) == Some(&[0; 4])
+        && matches!(
+            data.get(14..18),
+            Some([12 | 40 | 52 | 56 | 64 | 108 | 124, 0, 0, 0])
+        )
+}
+
+fn is_ico(data: &[u8]) -> bool {
+    data.starts_with(&[0, 0, 1, 0])
+        && data.get(4..6).is_some_and(|count| count != [0, 0])
+        && data.get(9) == Some(&0)
+}
+
+fn is_svg(data: &[u8]) -> bool {
+    let head = data[..data.len().min(SVG_HEAD)].to_ascii_lowercase();
+    let mut rest = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&head);
+    loop {
+        rest = rest.trim_ascii_start();
+        let end: &[u8] = if rest.starts_with(b"<?xml") {
+            b"?>"
+        } else if rest.starts_with(b"<!--") {
+            b"-->"
+        } else if rest.starts_with(b"<!doctype svg") {
+            let subset = rest.iter().position(|b| *b == b'[');
+            let close = rest.iter().position(|b| *b == b'>');
+            if subset.is_some() && subset < close {
+                b"]>"
+            } else {
+                b">"
+            }
+        } else {
+            return rest.strip_prefix(b"<svg").is_some_and(|tail| {
+                tail.first()
+                    .is_some_and(|b| b.is_ascii_whitespace() || b"/>".contains(b))
+            });
+        };
+        let Some(at) = rest.windows(end.len()).position(|w| w == end) else {
+            return false;
+        };
+        rest = &rest[at + end.len()..];
+    }
 }
 
 pub fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
@@ -493,7 +633,7 @@ pub fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
         let b = data.get(i..i + 3)?;
         Some(u32::from(b[0]) | u32::from(b[1]) << 8 | u32::from(b[2]) << 16)
     };
-    match sniff_content_type(data, "") {
+    match image_type(data).unwrap_or_default() {
         "image/png" if data.get(12..16) == Some(b"IHDR") => Some((be32(16)?, be32(20)?)),
         "image/gif" => Some((le16(6)?, le16(8)?)),
         "image/webp" => match data.get(12..16)? {
@@ -546,6 +686,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x08\x08\x02\0\0\0";
+
+    const BMP: &[u8] = b"BM\x46\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x02\0\0\0";
+    const ICO: &[u8] = b"\0\0\x01\0\x01\0\x10\x10\0\0\x01\0\x20\0";
 
     fn png(width: u32, height: u32) -> Vec<u8> {
         let mut data = PNG.to_vec();
@@ -601,6 +744,10 @@ mod tests {
                 get(|| async { ([(header::CONTENT_TYPE, "image/png")], png(5000, 5000)) }),
             )
             .route(
+                "/lie",
+                get(|| async { ([(header::CONTENT_TYPE, "image/png")], "no image") }),
+            )
+            .route(
                 "/missing",
                 get(|Extract(c): Extract<Counters>| async move {
                     c.requests.fetch_add(1, Ordering::SeqCst);
@@ -633,19 +780,41 @@ mod tests {
 
     #[test]
     fn sniffs_and_measures_like_python() {
-        assert_eq!(sniff_content_type(b"\xff\xd8\xff\xdb", "x"), "image/jpeg");
-        assert_eq!(sniff_content_type(PNG, "x"), "image/png");
-        assert_eq!(sniff_content_type(b"GIF89a\x02\0\x03\0", "x"), "image/gif");
-        assert_eq!(
-            sniff_content_type(b"RIFF\0\0\0\0WEBPVP8 ", "x"),
-            "image/webp"
-        );
-        assert_eq!(sniff_content_type(b"  <SVG xmlns=", "x"), "image/svg+xml");
-        assert_eq!(
-            sniff_content_type(b"<?xml version='1.0'?>\n<svg>", "x"),
-            "image/svg+xml"
-        );
-        assert_eq!(sniff_content_type(b"<html>", "fallback"), "fallback");
+        for (data, expected) in [
+            (&b"\xff\xd8\xff\xdb"[..], "image/jpeg"),
+            (PNG, "image/png"),
+            (b"GIF89a\x02\0\x03\0", "image/gif"),
+            (b"RIFF\0\0\0\0WEBPVP8 ", "image/webp"),
+            (b"\0\0\0\x20ftypavif\0\0\0\0", "image/avif"),
+            (BMP, "image/bmp"),
+            (ICO, "image/vnd.microsoft.icon"),
+            (b"  <SVG xmlns=", "image/svg+xml"),
+            (b"<svg/>", "image/svg+xml"),
+            (b"<?xml version='1.0'?>\n<svg>", "image/svg+xml"),
+            (
+                b"\xef\xbb\xbf<?xml version='1.0'?><!-- <a> --><!DOCTYPE svg PUBLIC 'x' 'y'><svg >",
+                "image/svg+xml",
+            ),
+            (
+                b"<!DOCTYPE svg [ <!ENTITY a 'b'> ]><svg xmlns='&a;'>",
+                "image/svg+xml",
+            ),
+        ] {
+            assert_eq!(image_type(data), Some(expected), "{data:?}");
+        }
+        for data in [
+            &b"<html><svg></svg>"[..],
+            b"<!-- a --><html><svg>",
+            b"<?xml version='1.0'?><secrets><svg/></secrets>",
+            b"<svgish>",
+            b"BM is how this note starts, and it is no bitmap",
+            b"\0\0\x01\0\0\0",
+            b"\0\0\0\x20ftypisom\0\0\0\0",
+            b"-----BEGIN OPENSSH PRIVATE KEY-----",
+            b"",
+        ] {
+            assert_eq!(image_type(data), None, "{data:?}");
+        }
         assert_eq!(dimensions(PNG), Some((16, 8)));
         assert_eq!(dimensions(b"GIF89a\x02\0\x03\0"), Some((2, 3)));
         let jpeg = b"\xff\xd8\xff\xe0\0\x04ab\xff\xc0\0\x11\x08\x01\x40\x02\x80";
@@ -843,6 +1012,144 @@ mod tests {
         art.allow(&url(&dir)).unwrap();
         assert_eq!(art.get(&url(&dir)).await, None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refuses_reported_files_and_replies_that_are_no_image() {
+        let dir = std::env::temp_dir().join(format!("tuxthing-art-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = b"-----BEGIN OPENSSH PRIVATE KEY-----";
+        let art = Art::new();
+        for (name, data, served) in [
+            ("id_ed25519", &secret[..], None),
+            ("key.png", secret, None),
+            ("cover.bmp", BMP, Some("image/bmp")),
+            ("cover", ICO, Some("image/vnd.microsoft.icon")),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, data).unwrap();
+            let path = path.display().to_string().replace('\\', "/");
+            let url = format!("file:///{}", path.trim_start_matches('/'));
+            art.allow(&url).unwrap();
+            let image = art.get(&url).await;
+            assert_eq!(image.as_ref().map(|(_, t)| t.as_str()), served, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let url = format!("{}/lie", serve(Counters::default()).await);
+        art.allow(&url).unwrap();
+        assert_eq!(art.get(&url).await, None);
+        assert_eq!(
+            art.publish(&player(Artwork::inline(Bytes::from_static(secret)))),
+            None
+        );
+    }
+
+    async fn hop(address: &str, status: u16, target: Option<String>) -> (String, Arc<AtomicUsize>) {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        let listener = tokio::net::TcpListener::bind((address, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().fallback(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let reply = axum::http::Response::builder().status(status);
+            let reply = match &target {
+                Some(target) => reply.header(header::LOCATION, target),
+                None => reply,
+            };
+            let reply = reply.body(Body::from(png(4, 4))).unwrap();
+            async move { reply }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://{address}:{port}"), seen)
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn redirects_from_outside_never_reach_internal_addresses() {
+        let (inside, seen) = hop("127.0.0.1", 200, None).await;
+        let by_name = inside.replace("127.0.0.1", "localhost");
+        let art = Art::with_limits(Limits {
+            internal: |address| address != IpAddr::from([127, 0, 0, 2]),
+            ..Limits::default()
+        });
+        for target in [&inside, &by_name] {
+            let (outside, _) = hop("127.0.0.2", 302, Some(target.clone())).await;
+            let (twice, _) = hop("127.0.0.2", 307, Some(outside.clone())).await;
+            for url in [outside, twice] {
+                art.allow(&url).unwrap();
+                assert_eq!(art.get(&url).await, None, "{url} to {target}");
+            }
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+        art.allow(&by_name).unwrap();
+        assert!(art.get(&by_name).await.is_some());
+        let (image, _) = hop("127.0.0.2", 200, None).await;
+        for (address, target) in [("127.0.0.1", inside), ("127.0.0.2", image)] {
+            let (url, _) = hop(address, 301, Some(target)).await;
+            art.allow(&url).unwrap();
+            assert!(art.get(&url).await.is_some(), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_loops_end() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/again", listener.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        let app = Router::new().fallback(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { (StatusCode::FOUND, [(header::LOCATION, "/again")]) }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let art = Art::new();
+        art.allow(&url).unwrap();
+        assert_eq!(art.get(&url).await, None);
+        assert_eq!(seen.load(Ordering::SeqCst), 1 + 5);
+    }
+
+    #[test]
+    fn internal_addresses_are_recognised_in_every_form() {
+        for address in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "255.255.255.255",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fec0::1",
+            "fd00::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::a00:1",
+            "2002:c0a8:101::",
+        ] {
+            assert!(is_internal(address.parse().unwrap()), "{address}");
+        }
+        for address in [
+            "1.1.1.1",
+            "100.63.0.1",
+            "100.128.0.1",
+            "172.32.0.1",
+            "2606:4700::1111",
+            "::ffff:1.1.1.1",
+            "64:ff9b::101:101",
+        ] {
+            assert!(!is_internal(address.parse().unwrap()), "{address}");
+        }
+        let literal = |url: &str| literal_address(&Url::parse(url).unwrap());
+        assert_eq!(literal("http://0x7f.1/"), Some([127, 0, 0, 1].into()));
+        assert_eq!(
+            literal("http://[::1]:80/"),
+            Some(Ipv6Addr::LOCALHOST.into())
+        );
+        assert_eq!(literal("http://localhost/"), None);
     }
 
     #[tokio::test]

@@ -56,6 +56,7 @@ impl fmt::Display for IpcError {
 
 pub enum OpenError {
     Unavailable,
+    Untrusted,
     Refused(Option<i64>),
     Handshake(&'static str),
 }
@@ -137,33 +138,152 @@ pub fn supported() -> bool {
 }
 
 #[cfg(unix)]
-async fn open_stream(path: &Path) -> io::Result<Boxed> {
-    Ok(Box::new(tokio::net::UnixStream::connect(path).await?))
+#[derive(Clone, Copy, Debug)]
+pub struct Owner(pub u32);
+
+#[cfg(unix)]
+impl Owner {
+    pub fn current() -> Self {
+        Self(unsafe { libc::geteuid() })
+    }
+
+    fn holds(self, stream: &tokio::net::UnixStream) -> bool {
+        stream.peer_cred().is_ok_and(|peer| peer.uid() == self.0)
+    }
+}
+
+#[cfg(unix)]
+async fn open_stream(path: &Path, owner: Owner) -> Result<Boxed, OpenError> {
+    let stream = tokio::net::UnixStream::connect(path)
+        .await
+        .map_err(|_| OpenError::Unavailable)?;
+    if !owner.holds(&stream) {
+        return Err(OpenError::Untrusted);
+    }
+    Ok(Box::new(stream))
 }
 
 #[cfg(windows)]
-async fn open_stream(path: &Path) -> io::Result<Boxed> {
+mod pipe_owner {
+    use std::{
+        io,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        ptr,
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree},
+        Security::{
+            Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT},
+            EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+            TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Owner;
+
+    fn token_information(class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
+        let mut raw = ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let handle = token.as_raw_handle();
+        let mut length = 0u32;
+        unsafe { GetTokenInformation(handle, class, ptr::null_mut(), 0, &mut length) };
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
+        let into = buffer.as_mut_ptr().cast();
+        if unsafe { GetTokenInformation(handle, class, into, length, &mut length) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(buffer)
+    }
+
+    fn owned_by_us(pipe: &impl AsRawHandle) -> io::Result<bool> {
+        let user = token_information(TokenUser)?;
+        let default_owner = token_information(TokenOwner)?;
+        let ours: [PSID; 2] = unsafe {
+            [
+                (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+                (*default_owner.as_ptr().cast::<TOKEN_OWNER>()).Owner,
+            ]
+        };
+        let mut owner: PSID = ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                pipe.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let equal =
+            !owner.is_null() && ours.iter().any(|sid| unsafe { EqualSid(owner, *sid) } != 0);
+        unsafe { LocalFree(descriptor as HLOCAL) };
+        Ok(equal)
+    }
+
+    impl Owner {
+        pub fn current() -> Self {
+            Self
+        }
+
+        pub fn holds(self, pipe: &impl AsRawHandle) -> bool {
+            owned_by_us(pipe).unwrap_or(false)
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use pipe_owner::Owner;
+
+#[cfg(windows)]
+async fn open_stream(path: &Path, owner: Owner) -> Result<Boxed, OpenError> {
     use tokio::net::windows::named_pipe::ClientOptions;
     use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
     const BUSY_WAIT: Duration = Duration::from_secs(1);
     let deadline = Instant::now() + BUSY_WAIT;
     loop {
         match ClientOptions::new().open(path) {
-            Ok(pipe) => return Ok(Box::new(pipe)),
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-                if Instant::now() >= deadline {
-                    return Err(e);
-                }
+            Ok(pipe) if owner.holds(&pipe) => return Ok(Box::new(pipe)),
+            Ok(_) => return Err(OpenError::Untrusted),
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                    && Instant::now() < deadline =>
+            {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(e) => return Err(e),
+            Err(_) => return Err(OpenError::Unavailable),
         }
     }
 }
 
 #[cfg(not(any(unix, windows)))]
-async fn open_stream(_: &Path) -> io::Result<Boxed> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "no Discord IPC"))
+#[derive(Clone, Copy, Debug)]
+pub struct Owner;
+
+#[cfg(not(any(unix, windows)))]
+impl Owner {
+    pub fn current() -> Self {
+        Self
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn open_stream(_: &Path, _: Owner) -> Result<Boxed, OpenError> {
+    Err(OpenError::Unavailable)
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -198,15 +318,15 @@ pub struct Conn(Arc<Inner>);
 impl Conn {
     pub async fn open(
         path: &Path,
+        owner: Owner,
         client_id: &str,
         ready: Duration,
         handler: Handler,
     ) -> Result<Conn, OpenError> {
         let deadline = Instant::now() + ready;
-        let stream = match timeout_at(deadline, open_stream(path)).await {
-            Ok(Ok(stream)) => stream,
-            _ => return Err(OpenError::Unavailable),
-        };
+        let stream = timeout_at(deadline, open_stream(path, owner))
+            .await
+            .unwrap_or(Err(OpenError::Unavailable))?;
         let (mut reader, writer) = tokio::io::split(stream);
         let conn = Conn(Arc::new(Inner {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),

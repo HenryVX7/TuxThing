@@ -1,4 +1,4 @@
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { defineConfig } from "vite";
 
-export default defineConfig({ plugins: [svelte({ configFile: false })] });
+export default defineConfig({ plugins: [svelte({ configFile: false })], build: { assetsInlineLimit: 0 } });

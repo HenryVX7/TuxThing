@@ -1,21 +1,23 @@
 {
   "name": "tuxthing-desktop",
   "private": true,
-  "version": "1.0.0-alpha.2",
+  "version": "1.0.0-alpha.3",
   "type": "module",
   "scripts": {
     "dev": "tauri dev --no-dev-server",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "build": "vite build",
+    "test": "node --test test/*.test.mjs",
     "package": "node scripts/package.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
-    "@fontsource/chivo-mono": "^5.3.1",
+    "@fontsource-variable/roboto": "^5.3.1",
     "@tauri-apps/api": "^2.0.0",
     "svelte": "^5.0.0"
   },
   "devDependencies": {
+    "@mdi/js": "^7.4.47",
     "@sveltejs/vite-plugin-svelte": "^6.0.0",
     "@tauri-apps/cli": "^2.0.0",
     "svelte-check": "^4.0.0",

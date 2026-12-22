@@ -35,13 +35,31 @@
   Delete "$INSTDIR\tuxthing-rs.exe"
 !macroend
 
+!macro TUXTHING_DELETE_DATA
+  Push $0
+  StrCpy $0 1
+  ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --delete-data' $0
+  ${If} $0 <> 0
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Some of TuxThing's saved data could not be deleted." /SD IDOK
+  ${EndIf}
+  Pop $0
+!macroend
+
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro TUXTHING_STOP
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    !insertmacro TUXTHING_DELETE_DATA
+  ${EndIf}
   Delete "$INSTDIR\tuxthing-rs.exe"
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
-    DeleteRegKey HKCU "Software\TuxThing"
+    ${If} $DeleteAppDataCheckboxState = 1
+      DeleteRegKey HKCU "Software\TuxThing"
+    ${Else}
+      DeleteRegValue HKCU "Software\TuxThing" "StartAtSignInSet"
+    ${EndIf}
   ${EndIf}
 !macroend

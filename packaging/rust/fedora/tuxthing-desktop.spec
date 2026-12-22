@@ -1,4 +1,4 @@
-%global tag 1.0.0-alpha.2
+%global tag 1.0.0-alpha.3
 
 Name:           tuxthing-desktop
 Version:        %{lua: print((rpm.expand("%{tag}"):gsub("-", "~")))}
@@ -52,6 +52,8 @@ find .cargo/registry/src -type f -name '*.rs' -perm /111 -exec chmod a-x {} +
 %build
 cd desktop
 npm run build
+cp node_modules/@fontsource-variable/roboto/LICENSE LICENSE.roboto
+cp node_modules/@mdi/js/LICENSE LICENSE.mdi
 cd src-tauri
 %cargo_build -f tauri/custom-protocol
 %cargo_license_summary -f tauri/custom-protocol
@@ -85,12 +87,15 @@ fi
 
 
 %files -f files.list
-%license LICENSE desktop/src-tauri/LICENSE.dependencies
+%license LICENSE desktop/src-tauri/LICENSE.dependencies desktop/LICENSE.roboto desktop/LICENSE.mdi
 %{_datadir}/applications/app.hphan.tuxthing.desktop
 %{_datadir}/icons/hicolor/128x128/apps/app.hphan.tuxthing.png
 
 
 %changelog
+* Tue Dec 22 2026 Henry <github@henrythephan.com> - 1.0.0~alpha.3-1
+- Release 1.0.0-alpha.3
+
 * Sun Dec 20 2026 Henry <github@henrythephan.com> - 1.0.0~alpha.2-1
 - Rename tuxthing-rs to tuxthing; replaces tuxthing-rs and the Python tuxthing
 

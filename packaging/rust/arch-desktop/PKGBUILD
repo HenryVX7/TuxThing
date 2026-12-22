@@ -1,7 +1,7 @@
 # Maintainer: tuxthing contributors
 
 pkgname=tuxthing-desktop
-_tag=1.0.0-alpha.2
+_tag=1.0.0-alpha.3
 pkgver=${_tag//-/}
 pkgrel=1
 pkgdesc="Status window for the TuxThing Car Thing service (Tauri, WebKitGTK)"
@@ -43,4 +43,6 @@ package() {
   install -Dm644 packaging/rust/tuxthing-desktop.service "$pkgdir/usr/lib/systemd/user/tuxthing-desktop.service"
   install -Dm644 desktop/src-tauri/icons/icon.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/app.hphan.tuxthing.png"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 desktop/node_modules/@fontsource-variable/roboto/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE.roboto"
+  install -Dm644 desktop/node_modules/@mdi/js/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE.mdi"
 }

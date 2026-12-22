@@ -1,8 +1,8 @@
 use super::{
     Avatar, Call, Caps, Channel, Error, Kind, Link, MAX_CHANNELS, Me, Message, Person, SCOPES,
     State, Status, Token, TokenEndpoint, channel_name, id_string,
-    ipc::{self, Conn, Handler, IpcError, OpenError},
-    log,
+    ipc::{self, Conn, Handler, IpcError, OpenError, Owner},
+    keyring_kept_login, log,
     oauth::{Form, now, pkce_pair},
     store::Store,
     volume,
@@ -11,8 +11,11 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{Notify, watch},
@@ -26,7 +29,11 @@ pub const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const RECONNECT_GRACE: Duration = Duration::from_secs(10);
 pub const BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+pub const REREAD: Duration = Duration::from_secs(60);
 const REFRESH_MARGIN: f64 = 300.0;
+const INVALID_TOKEN: i64 = 4009;
+const RENEW_AGAIN: Duration = Duration::from_secs(3600);
+const REJECTED_GRANT: [&str; 3] = ["invalid_grant", "invalid_client", "unauthorized_client"];
 const CHANNEL_EVENTS: [&str; 5] = [
     "VOICE_STATE_CREATE",
     "VOICE_STATE_UPDATE",
@@ -36,14 +43,18 @@ const CHANNEL_EVENTS: [&str; 5] = [
 ];
 const UNSUPPORTED: &str = "Discord is not supported on this system.";
 const NOT_IN_CALL: &str = "Not connected to a Discord call.";
+const SUPERSEDED: &str = "Disconnected before the login finished.";
 
 #[derive(Clone, Debug)]
 pub struct Options {
     pub client_id: String,
     pub caps: Caps,
     pub ipc_paths: Option<Vec<PathBuf>>,
+    pub ipc_owner: Owner,
+    pub reread: Duration,
     pub grace: Duration,
     pub ready_timeout: Duration,
+    pub sync_timeout: Duration,
     pub backoff: (Duration, Duration),
 }
 
@@ -53,8 +64,11 @@ impl Options {
             client_id: client_id.into(),
             caps: Caps::ALL,
             ipc_paths: None,
+            ipc_owner: Owner::current(),
+            reread: REREAD,
             grace: RECONNECT_GRACE,
             ready_timeout: READY_TIMEOUT,
+            sync_timeout: REQUEST_TIMEOUT,
             backoff: BACKOFF,
         }
     }
@@ -74,24 +88,29 @@ struct Sync {
     task: JoinHandle<()>,
 }
 
+struct Subscription {
+    channel: String,
+    evt: &'static str,
+    confirmed: bool,
+}
+
 struct Shared {
     state: State,
     error: Option<String>,
     authorizing: bool,
     background: (State, Option<String>),
-    token: Option<Token>,
-    token_loaded: bool,
+    refused: Option<(String, Instant)>,
     user_id: Option<String>,
     conn: Option<Conn>,
     awaiting: Option<(u64, Arc<Notify>)>,
     grace: Option<JoinHandle<()>>,
     sync: Option<Sync>,
-    sub_channel: Option<String>,
     call: Option<CallInfo>,
     people: Vec<Person>,
     cdn: HashMap<String, Option<String>>,
     me: Me,
     me_server: (bool, bool),
+    roster_changes: u64,
     channels: Option<(String, HashSet<String>)>,
 }
 
@@ -104,6 +123,7 @@ struct Inner {
     wake: Notify,
     published: watch::Sender<Message>,
     run: Mutex<Option<JoinHandle<()>>>,
+    warned_untrusted: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -115,6 +135,40 @@ enum OpenFailure {
 }
 
 struct Transient;
+
+enum NoLogin {
+    Unreachable,
+    Refused(Option<i64>),
+}
+
+impl NoLogin {
+    fn message(&self) -> String {
+        match self {
+            Self::Unreachable => "Could not reach discord.com to renew the login.".into(),
+            Self::Refused(code) => {
+                let code = code.map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+                format!(
+                    "Discord refused the login (code {code}). If this stays, restart Discord, or \
+                     disconnect and connect again."
+                )
+            }
+        }
+    }
+}
+
+enum Waited {
+    Closed,
+    Approved,
+    StoredLogin,
+}
+
+fn grant_rejected(status: u16, body: &Value) -> bool {
+    matches!(status, 400 | 401)
+        && body
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|error| REJECTED_GRANT.contains(&error))
+}
 
 fn truthy(value: Option<&Value>) -> bool {
     match value {
@@ -171,24 +225,24 @@ impl Client {
                 error: None,
                 authorizing: false,
                 background: (State::NoClient, None),
-                token: None,
-                token_loaded: false,
+                refused: None,
                 user_id: None,
                 conn: None,
                 awaiting: None,
                 grace: None,
                 sync: None,
-                sub_channel: None,
                 call: None,
                 people: Vec::new(),
                 cdn: HashMap::new(),
                 me: Me::default(),
                 me_server: (false, false),
+                roster_changes: 0,
                 channels: None,
             }),
             wake: Notify::new(),
             published: watch::Sender::new(Message::OFF),
             run: Mutex::new(None),
+            warned_untrusted: AtomicBool::new(false),
         }))
     }
 
@@ -310,8 +364,8 @@ impl Client {
         }
     }
 
-    fn idle_state(s: &Shared) -> State {
-        if s.token.is_some() {
+    fn idle_state(&self) -> State {
+        if self.0.store.logged_in() {
             State::NoClient
         } else {
             State::NeedsAuth
@@ -323,7 +377,7 @@ impl Client {
         if Self::current_state(&s) == State::Reconnecting && s.grace.is_some() {
             return;
         }
-        let state = Self::idle_state(&s);
+        let state = self.idle_state();
         self.set_state(&mut s, state, None, false);
     }
 
@@ -340,7 +394,7 @@ impl Client {
                 let mut s = client.lock();
                 s.grace = None;
                 if Self::current_state(&s) == State::Reconnecting {
-                    let state = Self::idle_state(&s);
+                    let state = client.idle_state();
                     client.set_state(&mut s, state, None, false);
                 }
             }));
@@ -348,7 +402,7 @@ impl Client {
             current,
             State::Connected | State::NeedsAuth | State::Authorizing
         ) {
-            let state = Self::idle_state(s);
+            let state = self.idle_state();
             self.set_state(s, state, None, false);
         }
     }
@@ -386,7 +440,7 @@ impl Client {
             }
             std::future::pending::<()>().await;
         }
-        self.load_token().await;
+        self.0.store.get().await;
         let (low, high) = self.0.options.backoff;
         let mut delay = low;
         loop {
@@ -439,6 +493,7 @@ impl Client {
         for path in paths {
             match Conn::open(
                 &path,
+                self.0.options.ipc_owner,
                 &self.0.options.client_id,
                 self.0.options.ready_timeout,
                 self.handler(),
@@ -447,6 +502,12 @@ impl Client {
             {
                 Ok(conn) => return Ok(conn),
                 Err(OpenError::Unavailable) => continue,
+                Err(OpenError::Untrusted) => {
+                    if !self.0.warned_untrusted.swap(true, Ordering::Relaxed) {
+                        log("ignoring a Discord socket owned by another account");
+                    }
+                    continue;
+                }
                 Err(OpenError::Handshake(kind)) => {
                     log(format_args!("handshake failed ({kind})"));
                     continue;
@@ -467,11 +528,24 @@ impl Client {
         let client = self.clone();
         let target = conn.clone();
         let signal = wake.clone();
+        let (low, high) = self.0.options.backoff;
         let task = tokio::spawn(async move {
+            let mut subscriptions = Vec::new();
             loop {
                 signal.notified().await;
-                if let Err(e) = client.sync_channel(&target).await {
-                    log(format_args!("channel sync failed ({})", e.kind()));
+                let mut delay = low;
+                while let Err(e) = client.sync_channel(&target, &mut subscriptions).await {
+                    if delay == low {
+                        log(format_args!("channel sync failed ({}); retrying", e.kind()));
+                    }
+                    if e == IpcError::Closed {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = signal.notified() => {}
+                    }
+                    delay = (delay * 2).min(high);
                 }
             }
         });
@@ -506,7 +580,6 @@ impl Client {
         let mut s = self.lock();
         if s.conn.as_ref().is_some_and(|c| c.id() == conn.id()) {
             s.conn = None;
-            s.sub_channel = None;
             s.awaiting = None;
             self.on_lost(&mut s);
         }
@@ -524,79 +597,124 @@ impl Client {
         Ok(id_string(data.pointer("/user/id")))
     }
 
-    async fn stored_login(&self, conn: &Conn) -> Result<Result<bool, Transient>, IpcError> {
+    fn just_renewed(&self, access: &str) -> bool {
+        self.lock()
+            .refused
+            .as_ref()
+            .is_some_and(|(refused, at)| refused == access && at.elapsed() < RENEW_AGAIN)
+    }
+
+    async fn stored_login(&self, conn: &Conn) -> Result<Result<bool, NoLogin>, IpcError> {
+        let (mut epoch, before) = self.0.store.login();
         let Ok(token) = self.usable_token(false).await else {
-            return Ok(Err(Transient));
+            return Ok(Err(NoLogin::Unreachable));
         };
         let Some(token) = token else {
             return Ok(Ok(false));
         };
-        match self.authenticate(conn, &token.access_token).await {
-            Ok(user) => {
-                self.lock().user_id = user;
-                return Ok(Ok(true));
+        let renewed = before.is_some_and(|before| before.access_token != token.access_token)
+            || self.just_renewed(&token.access_token);
+        let token = if renewed {
+            Some(token)
+        } else {
+            match self.authenticate(conn, &token.access_token).await {
+                Ok(user) => {
+                    self.lock().user_id = user;
+                    return Ok(Ok(true));
+                }
+                Err(IpcError::Rpc(_)) => log("stored login rejected"),
+                Err(e) => return Err(e),
             }
-            Err(IpcError::Rpc(_)) => log("stored login rejected"),
-            Err(e) => return Err(e),
-        }
-        let Ok(token) = self.usable_token(true).await else {
-            return Ok(Err(Transient));
+            epoch = self.0.store.login().0;
+            let Ok(token) = self.usable_token(true).await else {
+                return Ok(Err(NoLogin::Unreachable));
+            };
+            token
         };
         let Some(token) = token else {
             return Ok(Ok(false));
         };
         match self.authenticate(conn, &token.access_token).await {
             Ok(user) => {
-                self.lock().user_id = user;
+                let mut s = self.lock();
+                s.user_id = user;
+                s.refused = None;
                 Ok(Ok(true))
             }
-            Err(IpcError::Rpc(_)) => {
-                self.drop_token().await;
+            Err(IpcError::Rpc(Some(INVALID_TOKEN))) => {
+                self.reject_login(epoch).await;
                 Ok(Ok(false))
+            }
+            Err(IpcError::Rpc(code)) => {
+                let mut s = self.lock();
+                if s.refused
+                    .as_ref()
+                    .is_none_or(|(refused, _)| *refused != token.access_token)
+                {
+                    log("Discord refused a login that was just renewed");
+                    s.refused = Some((token.access_token, Instant::now()));
+                }
+                Ok(Err(NoLogin::Refused(code)))
             }
             Err(e) => Err(e),
         }
     }
 
-    async fn session(&self, conn: &Conn) -> Result<bool, IpcError> {
-        let authed = match self.stored_login(conn).await? {
-            Ok(authed) => authed,
-            Err(Transient) => {
-                let mut s = self.lock();
-                self.set_state(
-                    &mut s,
-                    State::Error,
-                    Some("Could not reach discord.com to renew the login.".into()),
-                    false,
-                );
-                return Ok(false);
+    async fn wait_for_login(&self, conn: &Conn) -> Waited {
+        let approved = Arc::new(Notify::new());
+        {
+            let mut s = self.lock();
+            Self::cancel_grace(&mut s);
+            self.clear_call(&mut s);
+            self.set_state(&mut s, State::NeedsAuth, None, false);
+            s.awaiting = Some((conn.id(), approved.clone()));
+        }
+        let waited = loop {
+            tokio::select! {
+                _ = conn.closed() => break Waited::Closed,
+                _ = approved.notified() => break Waited::Approved,
+                _ = tokio::time::sleep(self.0.options.reread) => {}
+            }
+            let authorizing = self.lock().authorizing;
+            if authorizing || self.0.store.get().await.is_none() {
+                continue;
+            }
+            let mut s = self.lock();
+            if !s.authorizing {
+                s.awaiting = None;
+                return Waited::StoredLogin;
             }
         };
-        if !authed {
-            let approved = Arc::new(Notify::new());
-            {
-                let mut s = self.lock();
-                Self::cancel_grace(&mut s);
-                self.clear_call(&mut s);
-                self.set_state(&mut s, State::NeedsAuth, None, false);
-                s.awaiting = Some((conn.id(), approved.clone()));
-            }
-            let ok = tokio::select! {
-                _ = conn.closed() => false,
-                _ = approved.notified() => true,
-            };
-            {
-                let mut s = self.lock();
-                if s.awaiting.as_ref().is_some_and(|(id, _)| *id == conn.id()) {
-                    s.awaiting = None;
+        let mut s = self.lock();
+        if s.awaiting.as_ref().is_some_and(|(id, _)| *id == conn.id()) {
+            s.awaiting = None;
+        }
+        waited
+    }
+
+    async fn session(&self, conn: &Conn) -> Result<bool, IpcError> {
+        self.0.store.get().await;
+        loop {
+            match self.stored_login(conn).await? {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(reason) => {
+                    let mut s = self.lock();
+                    self.set_state(&mut s, State::Error, Some(reason.message()), false);
+                    return Ok(false);
                 }
             }
-            if !ok || conn.is_closed() {
-                return Ok(false);
+            match self.wait_for_login(conn).await {
+                Waited::Closed => return Ok(false),
+                Waited::Approved => break,
+                Waited::StoredLogin => {}
             }
         }
         {
             let mut s = self.lock();
+            if conn.is_closed() || !self.0.store.logged_in() {
+                return Ok(false);
+            }
             Self::cancel_grace(&mut s);
             self.set_state(&mut s, State::Connected, None, false);
         }
@@ -612,43 +730,21 @@ impl Client {
         Ok(true)
     }
 
-    async fn load_token(&self) {
-        if self.lock().token_loaded {
-            return;
-        }
-        let token = self.0.store.get().await;
-        let mut s = self.lock();
-        if !s.token_loaded {
-            s.token = token;
-            s.token_loaded = true;
-        }
-    }
-
-    async fn save_token(&self, token: Token) {
-        {
-            let mut s = self.lock();
-            s.token = Some(token.clone());
-            s.token_loaded = true;
-        }
-        self.0.store.set(&token).await;
-    }
-
-    async fn drop_token(&self) {
-        self.lock().token = None;
-        if let Err(e) = self.0.store.delete().await {
+    async fn reject_login(&self, epoch: u64) {
+        if let Err(e) = self.0.store.reject(epoch).await {
             log(format_args!("deleting the login failed ({e})"));
         }
     }
 
     async fn usable_token(&self, force: bool) -> Result<Option<Token>, Transient> {
-        let Some(token) = self.lock().token.clone() else {
+        let (epoch, Some(token)) = self.0.store.login() else {
             return Ok(None);
         };
         if !force && token.expires_at - now() > REFRESH_MARGIN {
             return Ok(Some(token));
         }
         let Some(refresh) = token.refresh_token.clone().filter(|r| !r.is_empty()) else {
-            self.drop_token().await;
+            self.reject_login(epoch).await;
             return Ok(None);
         };
         let form: Form = vec![
@@ -668,12 +764,18 @@ impl Client {
             .flatten();
         let Some(fresh) = fresh else {
             log(format_args!("token refresh failed (HTTP {status})"));
-            self.drop_token().await;
-            return Ok(None);
+            if !grant_rejected(status, &body) {
+                return Err(Transient);
+            }
+            self.reject_login(epoch).await;
+            return Ok(self.0.store.login().1);
         };
-        self.save_token(fresh.clone()).await;
-        log("token refreshed");
-        Ok(Some(fresh))
+        if self.0.store.renew(epoch, &fresh).await {
+            log("token refreshed");
+        } else {
+            log("token refresh discarded; the login changed meanwhile");
+        }
+        Ok(self.0.store.login().1)
     }
 
     async fn exchange(&self, form: Form) -> Result<Token, Error> {
@@ -691,9 +793,18 @@ impl Client {
     }
 
     pub async fn authorize(&self, limit: Duration) -> Result<(), Error> {
+        self.authorize_unless(limit, std::future::pending()).await
+    }
+
+    pub async fn authorize_unless(
+        &self,
+        limit: Duration,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<(), Error> {
         if !ipc::supported() {
             return Err(Error::new(UNSUPPORTED));
         }
+        let (epoch, _) = self.0.store.login();
         let existing = {
             let mut s = self.lock();
             if s.authorizing {
@@ -705,12 +816,23 @@ impl Client {
             s.conn.clone().filter(|c| !c.is_closed())
         };
         let mut own = None;
-        let result = self.authorize_on(existing, &mut own, limit).await;
+        let result = tokio::select! {
+            biased;
+            () = cancelled => Err(Error::new(SUPERSEDED)),
+            result = self.authorize_on(existing, &mut own, epoch, limit) => result,
+        };
         if let Some(own) = own {
             own.close().await;
         }
         let mut s = self.lock();
         s.authorizing = false;
+        let result = result.and_then(|authorized| {
+            if self.0.store.logged_in() {
+                Ok(authorized)
+            } else {
+                Err(Error::new(SUPERSEDED))
+            }
+        });
         match result {
             Ok(Some((awaiting, user))) => {
                 log("authorized");
@@ -746,6 +868,7 @@ impl Client {
         &self,
         existing: Option<Conn>,
         own: &mut Option<Conn>,
+        epoch: u64,
         limit: Duration,
     ) -> Result<Option<(Arc<Notify>, Option<String>)>, Error> {
         let conn = match existing {
@@ -809,20 +932,17 @@ impl Client {
                     _ => Error::new("Lost the connection to Discord."),
                 })?;
         }
-        self.save_token(token).await;
+        if !self.0.store.log_in(epoch, &token).await {
+            return Err(Error::new(SUPERSEDED));
+        }
         Ok(awaiting.map(|notify| (notify, user)))
     }
 
-    pub async fn forget(&self) -> Result<(), Error> {
-        {
-            let mut s = self.lock();
-            s.token = None;
-            s.token_loaded = true;
-            s.user_id = None;
-        }
-        let stored = self.0.store.delete().await;
+    pub async fn forget(&self, deadline: Instant) -> Result<(), Error> {
+        let stored = self.0.store.delete_by(deadline).await;
         let conn = {
             let mut s = self.lock();
+            s.user_id = None;
             Self::cancel_grace(&mut s);
             self.clear_call(&mut s);
             self.set_state(&mut s, State::NeedsAuth, None, true);
@@ -833,12 +953,7 @@ impl Client {
         }
         self.0.wake.notify_one();
         log("login forgotten");
-        stored.map_err(|e| {
-            log(format_args!("removing the stored login failed ({e})"));
-            Error::new(
-                "Disconnected, but the saved Discord login could not be removed from the keyring.",
-            )
-        })
+        stored.map_err(keyring_kept_login)
     }
 
     fn call_conn(s: &Shared) -> Result<Conn, Error> {
@@ -1089,6 +1204,9 @@ impl Client {
         {
             return;
         }
+        if evt.starts_with("VOICE_STATE_") {
+            s.roster_changes += 1;
+        }
         let changed = match evt {
             "VOICE_STATE_CREATE" | "VOICE_STATE_UPDATE" => self.upsert(&mut s, &data).is_some(),
             "VOICE_STATE_DELETE" => {
@@ -1172,105 +1290,160 @@ impl Client {
         Some(id)
     }
 
-    fn is_current(&self, conn: &Conn) -> bool {
-        self.lock().conn.as_ref().map(Conn::id) == Some(conn.id())
+    async fn unsubscribe(&self, conn: &Conn, channel: &str, evt: &str) -> Result<(), IpcError> {
+        match conn
+            .request(
+                "UNSUBSCRIBE",
+                json!({"channel_id": channel}),
+                Some(evt),
+                self.0.options.sync_timeout,
+            )
+            .await
+        {
+            Ok(_) | Err(IpcError::Rpc(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
-    async fn sync_channel(&self, conn: &Conn) -> Result<(), IpcError> {
-        if !self.is_current(conn) {
-            return Ok(());
-        }
-        let data = conn
-            .request(
-                "GET_SELECTED_VOICE_CHANNEL",
-                json!({}),
-                None,
-                REQUEST_TIMEOUT,
-            )
-            .await?;
-        let kind = data
-            .get("id")
-            .filter(|v| !v.is_null())
-            .and_then(|_| Kind::from_channel_type(data.get("type").unwrap_or(&Value::Null)));
-        let channel_id = kind.and(id_string(data.get("id")));
-        let stale = {
-            let mut s = self.lock();
-            if s.sub_channel.is_some() && s.sub_channel != channel_id {
-                s.sub_channel.take()
-            } else {
-                None
+    async fn unsubscribe_others(
+        &self,
+        conn: &Conn,
+        subscriptions: &mut Vec<Subscription>,
+        channel: Option<&str>,
+    ) -> Result<(), IpcError> {
+        let mut index = 0;
+        while let Some(old) = subscriptions.get_mut(index) {
+            if Some(old.channel.as_str()) == channel {
+                index += 1;
+                continue;
             }
-        };
-        if let Some(old) = stale {
-            for evt in CHANNEL_EVENTS {
-                match conn
-                    .request(
-                        "UNSUBSCRIBE",
-                        json!({"channel_id": old}),
-                        Some(evt),
-                        REQUEST_TIMEOUT,
-                    )
-                    .await
-                {
-                    Err(IpcError::Closed) => return Err(IpcError::Closed),
-                    _ => continue,
+            old.confirmed = false;
+            match self.unsubscribe(conn, &old.channel, old.evt).await {
+                Ok(()) => {
+                    subscriptions.remove(index);
                 }
+                Err(IpcError::Closed) => return Err(IpcError::Closed),
+                Err(_) => index += 1,
             }
-        }
-        let (Some(kind), Some(channel_id)) = (kind, channel_id) else {
-            let mut s = self.lock();
-            self.clear_call(&mut s);
-            return Ok(());
-        };
-        let subscribe = {
-            let mut s = self.lock();
-            if s.conn.as_ref().map(Conn::id) != Some(conn.id()) {
-                return Ok(());
-            }
-            if s.call.as_ref().is_none_or(|c| c.id != channel_id) {
-                s.call = None;
-                s.people.clear();
-                s.cdn.clear();
-                s.channels = None;
-            }
-            let mut seen = HashSet::new();
-            for vs in data
-                .get("voice_states")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(id) = self.upsert(&mut s, vs) {
-                    seen.insert(id);
-                }
-            }
-            s.people.retain(|p| seen.contains(&p.id));
-            let server = kind == Kind::Server;
-            s.call = Some(CallInfo {
-                id: channel_id.clone(),
-                kind,
-                channel: if server { text(data.get("name")) } else { None },
-                guild: if server {
-                    id_string(data.get("guild_id"))
-                } else {
-                    None
-                },
-            });
-            self.emit(&s);
-            s.sub_channel.as_deref() != Some(channel_id.as_str())
-        };
-        if subscribe {
-            for evt in CHANNEL_EVENTS {
-                conn.request(
-                    "SUBSCRIBE",
-                    json!({"channel_id": channel_id}),
-                    Some(evt),
-                    REQUEST_TIMEOUT,
-                )
-                .await?;
-            }
-            self.lock().sub_channel = Some(channel_id);
         }
         Ok(())
+    }
+
+    async fn subscribe_missing(
+        &self,
+        conn: &Conn,
+        subscriptions: &mut Vec<Subscription>,
+        channel: &str,
+    ) -> Result<bool, IpcError> {
+        let mut added = false;
+        for evt in CHANNEL_EVENTS {
+            let known = subscriptions
+                .iter()
+                .position(|s| s.channel == channel && s.evt == evt);
+            if let Some(index) = known {
+                if subscriptions[index].confirmed {
+                    continue;
+                }
+                self.unsubscribe(conn, channel, evt).await?;
+                subscriptions.remove(index);
+            }
+            let answer = conn
+                .request(
+                    "SUBSCRIBE",
+                    json!({"channel_id": channel}),
+                    Some(evt),
+                    self.0.options.sync_timeout,
+                )
+                .await;
+            if !matches!(answer, Err(IpcError::Rpc(_))) {
+                subscriptions.push(Subscription {
+                    channel: channel.to_owned(),
+                    evt,
+                    confirmed: answer.is_ok(),
+                });
+            }
+            answer?;
+            added = true;
+        }
+        Ok(added)
+    }
+
+    async fn sync_channel(
+        &self,
+        conn: &Conn,
+        subscriptions: &mut Vec<Subscription>,
+    ) -> Result<(), IpcError> {
+        loop {
+            let roster_changes = self.lock().roster_changes;
+            let data = conn
+                .request(
+                    "GET_SELECTED_VOICE_CHANNEL",
+                    json!({}),
+                    None,
+                    self.0.options.sync_timeout,
+                )
+                .await?;
+            let kind = data
+                .get("id")
+                .filter(|v| !v.is_null())
+                .and_then(|_| Kind::from_channel_type(data.get("type").unwrap_or(&Value::Null)));
+            let channel_id = kind.and(id_string(data.get("id")));
+            self.unsubscribe_others(conn, subscriptions, channel_id.as_deref())
+                .await?;
+            let (Some(kind), Some(channel_id)) = (kind, channel_id) else {
+                let mut s = self.lock();
+                if s.conn.as_ref().map(Conn::id) == Some(conn.id()) {
+                    self.clear_call(&mut s);
+                }
+                return Ok(());
+            };
+            let overtaken = {
+                let mut s = self.lock();
+                if s.conn.as_ref().map(Conn::id) != Some(conn.id()) {
+                    return Ok(());
+                }
+                self.show_call(&mut s, kind, &channel_id, &data);
+                s.roster_changes != roster_changes
+            };
+            let subscribed = self
+                .subscribe_missing(conn, subscriptions, &channel_id)
+                .await?;
+            if !subscribed && !overtaken {
+                return Ok(());
+            }
+        }
+    }
+
+    fn show_call(&self, s: &mut Shared, kind: Kind, channel_id: &str, data: &Value) {
+        if s.call.as_ref().is_none_or(|c| c.id != channel_id) {
+            s.call = None;
+            s.people.clear();
+            s.cdn.clear();
+            s.channels = None;
+        }
+        let mut seen = HashSet::new();
+        for vs in data
+            .get("voice_states")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(id) = self.upsert(s, vs) {
+                seen.insert(id);
+            }
+        }
+        s.people.retain(|p| seen.contains(&p.id));
+        let server = kind == Kind::Server;
+        s.call = Some(CallInfo {
+            id: channel_id.to_owned(),
+            kind,
+            channel: if server { text(data.get("name")) } else { None },
+            guild: if server {
+                id_string(data.get("guild_id"))
+            } else {
+                None
+            },
+        });
+        self.emit(s);
     }
 }

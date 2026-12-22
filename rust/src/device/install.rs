@@ -7,8 +7,8 @@ use tuxthing::config;
 use super::{
     DEVICE_PORT,
     adb::{Adb, COMMAND_TIMEOUT, Listing},
-    key::Secret,
-    store::{Mount, Pending, Phase, Store},
+    key::{Secret, fingerprint},
+    store::{InstallLock, Mount, Pending, Phase, Store},
 };
 
 const LOADER_HTML: &str = include_str!("../../../device/loader/index.html");
@@ -19,16 +19,16 @@ const WEBAPP: &str = "/usr/share/qt-superbird-app/webapp";
 const STAGE: &str = "/usr/share/qt-superbird-app/tuxthing-stage";
 const BACKUP: &str = "/usr/share/qt-superbird-app/tuxthing-backup";
 pub const SLEEPD_NAME: &str = "tuxthing-sleepd";
-const SLEEPD_REMOTE: &str = "/etc/tuxthing-sleepd.sh";
+pub(super) const SLEEPD_REMOTE: &str = "/etc/tuxthing-sleepd.sh";
 const SUPERVISOR_DIR: &str = "/etc/supervisor.d";
 const SLEEPD_CONF_REMOTE: &str = "/etc/supervisor.d/tuxthing-sleepd.conf";
 const SUPERVISORD_CONF: &str = "/etc/supervisord.conf";
 const PROC_MOUNTS: &str = "/proc/mounts";
-const PROC_CMDLINE: &str = "/proc/cmdline";
+pub(super) const PROC_CMDLINE: &str = "/proc/cmdline";
 const SLOT_MARK: &str = "slot=";
-const BACKLIGHT_DIR: &str = "/sys/class/backlight/aml-bl";
-const BACKLIGHT_PROGRAM: &str = "backlight";
-const BACKLIGHT_DIM: u32 = 12;
+pub(super) const BACKLIGHT_DIR: &str = "/sys/class/backlight/aml-bl";
+pub(super) const BACKLIGHT_PROGRAM: &str = "backlight";
+pub(super) const BACKLIGHT_DIM: u32 = 243;
 const SLEEPD_LOGS: [&str; 2] = [
     "/var/log/tuxthing-sleepd.log",
     "/var/log/tuxthing-sleepd.log.1",
@@ -52,6 +52,7 @@ const PROTECTED_PROGRAMS: [&str; 5] = [
 const LOADER_MARK: &str = "tuxthing loader";
 const LOADER_KEY: &str = "var KEY = '';";
 const LOADER_KEY_ID: &str = "<meta name=\"tuxthing-key\" content=\"\">";
+const SLEEPD_BUILD: &str = "SLEEPD_BUILD=''";
 const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_WRITE: &str = "mount -o remount,rw /";
 const READ_ONLY: &str = "mount -o remount,ro /";
@@ -61,6 +62,9 @@ const REMOUNT_RETRIES: [Duration; 4] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
 ];
+
+const LOCK_POLL: Duration = Duration::from_millis(250);
+const LOCK_WAIT: Duration = Duration::from_secs(180);
 
 pub const SLEEP_AFTER_S: u32 = 1800;
 pub const WAKE_FOR_S: u32 = 30;
@@ -170,8 +174,17 @@ pub fn render_loader(secret: &Secret) -> Result<String> {
     replace_once(&html, LOADER_KEY_ID, &key_id_tag(&secret.id()))
 }
 
+fn sleepd_build() -> String {
+    let source = lf(SLEEPD_SCRIPT) + &lf(SLEEPD_CONF);
+    format!("SLEEPD_BUILD='{}'", fingerprint(source.as_bytes()))
+}
+
+pub(super) fn sleepd_build_line() -> String {
+    quote(&format!("^{}$", sleepd_build()))
+}
+
 pub fn render_sleepd(timings: Timings) -> Result<String> {
-    let mut script = lf(SLEEPD_SCRIPT);
+    let mut script = replace_once(&lf(SLEEPD_SCRIPT), SLEEPD_BUILD, &sleepd_build())?;
     for (name, value) in [
         ("TUXTHING_PORT", u32::from(DEVICE_PORT)),
         ("SLEEP_AFTER", timings.sleep_after_s),
@@ -182,7 +195,7 @@ pub fn render_sleepd(timings: Timings) -> Result<String> {
     Ok(script)
 }
 
-fn quote(text: &str) -> String {
+pub(super) fn quote(text: &str) -> String {
     if !text.is_empty()
         && text
             .bytes()
@@ -207,11 +220,11 @@ impl Layout {
         }
     }
 
-    fn raw(&self, path: &str) -> String {
+    pub(super) fn raw(&self, path: &str) -> String {
         format!("{}{path}", self.root)
     }
 
-    fn at(&self, path: &str) -> String {
+    pub(super) fn at(&self, path: &str) -> String {
         quote(&self.raw(path))
     }
 
@@ -328,6 +341,14 @@ impl Layout {
         )
     }
 
+    fn start_sleepd(&self) -> String {
+        format!(
+            "if [ -f {} ] && ! supervisorctl status {SLEEPD_NAME} 2>&1 | grep -q RUNNING; then \
+             supervisorctl start {SLEEPD_NAME}; fi",
+            self.at(SLEEPD_CONF_REMOTE)
+        )
+    }
+
     fn commit(&self) -> String {
         let (b, s) = (self.at(BACKUP), self.at(STAGE));
         format!("rm -f {b}/.complete && rm -rf {b} {s} && sync")
@@ -356,9 +377,14 @@ impl Layout {
         let index = format!("{}/index.html", self.at(WEBAPP));
         let mut script = format!(
             "if grep -q {} {index} 2>/dev/null; then echo loader=1; else echo loader=0; fi; \
-             if [ -f {} ]; then echo sleepd=1; else echo sleepd=0; fi",
+             if [ -f {} ] && [ -f {script} ]; then echo sleepd=1; else echo sleepd=0; fi; \
+             sed -n 's/^SLEEP_AFTER=\"${{SLEEP_AFTER:-\\([0-9]*\\)}}\".*/sleep_after=\\1/p; \
+             s/^WAKE_FOR=\"${{WAKE_FOR:-\\([0-9]*\\)}}\".*/wake_for=\\1/p' {script} 2>/dev/null; \
+             if grep -q {} {script} 2>/dev/null; then echo build=1; else echo build=0; fi",
             quote(LOADER_MARK),
             self.at(SLEEPD_CONF_REMOTE),
+            sleepd_build_line(),
+            script = self.at(SLEEPD_REMOTE),
         );
         if let Some(id) = key_id {
             script.push_str(&format!(
@@ -449,15 +475,28 @@ pub struct Probe {
     pub loader: bool,
     pub sleepd: bool,
     pub key: bool,
+    pub timings: Option<Timings>,
+    pub current: Option<bool>,
 }
 
 pub fn parse_probe(text: &str) -> Option<Probe> {
     let mut loader = None;
     let mut sleepd = None;
     let mut key = false;
+    let mut sleep_after = None;
+    let mut wake_for = None;
+    let mut current = None;
     for line in text.lines() {
-        match line.trim() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("sleep_after=") {
+            sleep_after = value.parse().ok();
+        } else if let Some(value) = line.strip_prefix("wake_for=") {
+            wake_for = value.parse().ok();
+        }
+        match line {
             "key=1" => key = true,
+            "build=1" => current = Some(true),
+            "build=0" => current = Some(false),
             "loader=1" => loader = Some(true),
             "loader=0" => loader = Some(false),
             "sleepd=1" => sleepd = Some(true),
@@ -469,6 +508,13 @@ pub fn parse_probe(text: &str) -> Option<Probe> {
         loader: loader?,
         sleepd: sleepd?,
         key,
+        timings: sleep_after
+            .zip(wake_for)
+            .map(|(sleep_after_s, wake_for_s)| Timings {
+                sleep_after_s,
+                wake_for_s,
+            }),
+        current,
     })
 }
 
@@ -512,6 +558,7 @@ fn other_slot(recorded: Option<&str>, booted: Option<&str>) -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Recovery {
     Nothing,
+    Busy,
     Recovered,
     OtherSlot(String),
 }
@@ -612,9 +659,11 @@ struct Run<'a> {
     installer: &'a Installer,
     serial: &'a str,
     cancel: &'a watch::Receiver<bool>,
+    transport: Option<u64>,
     mount: Mount,
     slot: Option<String>,
     key_id: Option<String>,
+    enrolled: bool,
 }
 
 impl Run<'_> {
@@ -853,20 +902,31 @@ impl Run<'_> {
         .await
     }
 
-    async fn resume_sleepd(&self) {
+    async fn resume_sleepd(&self) -> bool {
         let script = self.installer.layout.resume_sleepd();
-        if let Err(error) = self
-            .always("start tuxthing-sleepd", &script, SUPERVISOR_TIMEOUT)
-            .await
-        {
-            log::warn!("Car Thing {}: {error:#}", self.serial);
+        self.attempt("start tuxthing-sleepd", &script).await
+    }
+
+    async fn attempt(&self, step: &str, script: &str) -> bool {
+        match self.always(step, script, SUPERVISOR_TIMEOUT).await {
+            Ok(_) => true,
+            Err(error) => {
+                log::warn!("Car Thing {}: {error:#}", self.serial);
+                false
+            }
         }
     }
 
-    async fn after_restore(&self, step: &str, script: &str) {
-        if let Err(error) = self.always(step, script, SUPERVISOR_TIMEOUT).await {
-            log::warn!("Car Thing {}: {error:#}", self.serial);
-        }
+    fn journal(&self, phase: Phase) -> Result<()> {
+        self.installer.store.set_pending(
+            self.serial,
+            Pending {
+                transport: self.transport,
+                mount: self.mount,
+                phase,
+                slot: self.slot.clone(),
+            },
+        )
     }
 
     async fn restore_previous(&self, reactivate: bool) -> Result<()> {
@@ -885,7 +945,7 @@ impl Run<'_> {
         .await;
         let mounted = self.restore_mount().await;
         if reactivate && restored.is_ok() {
-            self.after_restore(
+            self.attempt(
                 "supervisorctl reread/update",
                 "supervisorctl reread && supervisorctl update",
             )
@@ -893,12 +953,14 @@ impl Run<'_> {
         }
         self.resume_sleepd().await;
         if reactivate && restored.is_ok() {
-            self.after_restore("restart chromium", "supervisorctl restart chromium")
+            self.attempt("restart chromium", "supervisorctl restart chromium")
                 .await;
         }
         restored?;
-        mounted?;
-        Ok(())
+        if mounted.is_err() {
+            self.journal(Phase::Committing)?;
+        }
+        mounted
     }
 
     async fn roll_back(&self, error: anyhow::Error, reactivate: bool) -> anyhow::Error {
@@ -918,22 +980,29 @@ impl Run<'_> {
         }
     }
 
-    async fn commit(&self) -> Vec<String> {
+    async fn commit(&self, kind: Kind, secret: Option<&Secret>) -> Vec<String> {
         let store = &self.installer.store;
         let layout = &self.installer.layout;
         let mut warnings = Vec::new();
-        let journal = Pending {
-            transport: store
-                .pending(self.serial)
-                .ok()
-                .flatten()
-                .and_then(|pending| pending.transport),
-            mount: self.mount,
-            phase: Phase::Committing,
-            slot: self.slot.clone(),
-        };
-        if let Err(error) = store.set_pending(self.serial, journal) {
+        if let Err(error) = self.journal(Phase::Committing) {
             warnings.push(format!("could not record the install state: {error:#}"));
+        }
+        let recorded = match (kind, secret) {
+            (Kind::Loader(_), Some(secret)) if self.enrolled => {
+                store.renew_key(self.serial, secret).map(|kept| {
+                    if !kept {
+                        warnings.push(
+                            "it was forgotten during the install, so it stays forgotten".into(),
+                        );
+                    }
+                })
+            }
+            (Kind::Loader(_), Some(secret)) => store.enroll_with_key(self.serial, secret),
+            (Kind::Uninstall, _) => store.forget(self.serial).map(drop),
+            _ => Ok(()),
+        };
+        if let Err(error) = recorded {
+            warnings.push(format!("could not update the enrolled devices: {error:#}"));
         }
         let removed = async {
             if self.mount == Mount::Ro {
@@ -974,12 +1043,44 @@ impl Installer {
         }
     }
 
+    pub async fn lock(&self, serial: &str, cancel: &watch::Receiver<bool>) -> Result<InstallLock> {
+        let deadline = tokio::time::Instant::now() + LOCK_WAIT;
+        let mut cancel = cancel.clone();
+        loop {
+            if let Some(held) = self.store.try_lock_install(serial)? {
+                return Ok(held);
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "another TuxThing process is still installing on Car Thing {serial}; try again \
+                 in a minute"
+            );
+            tokio::select! {
+                Ok(_) = cancel.wait_for(|stop| *stop) => return Err(Cancelled.into()),
+                () = tokio::time::sleep(LOCK_POLL) => {}
+            }
+        }
+    }
+
     pub async fn run(
         &self,
         serial: &str,
         kind: Kind,
         cancel: &watch::Receiver<bool>,
     ) -> Result<Done> {
+        let held = self.lock(serial, cancel).await?;
+        let enrolled = self.store.enrolled()?.contains(serial);
+        self.run_locked(&held, kind, enrolled, cancel).await
+    }
+
+    pub async fn run_locked(
+        &self,
+        held: &InstallLock,
+        kind: Kind,
+        enrolled: bool,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<Done> {
+        let serial = held.serial();
         let secret = match kind {
             Kind::Loader(_) => Some(Secret::generate()?),
             Kind::Sleepd(_) | Kind::Uninstall => None,
@@ -1001,9 +1102,11 @@ impl Installer {
             installer: self,
             serial,
             cancel,
+            transport,
             mount: Mount::Ro,
             slot: None,
             key_id: secret.as_ref().map(Secret::id),
+            enrolled,
         };
         run.check()?;
         let boot = parse_boot(
@@ -1031,6 +1134,11 @@ impl Installer {
             .as_ref()
             .map_or(boot.mount, |pending| pending.mount);
         run.slot = boot.slot;
+        run.journal(
+            previous
+                .as_ref()
+                .map_or(Phase::Installing, |pending| pending.phase),
+        )?;
         let started = async {
             run.sh("remount / read-write", READ_WRITE, COMMAND_TIMEOUT)
                 .await?;
@@ -1046,20 +1154,15 @@ impl Installer {
                 COMMAND_TIMEOUT,
             )
             .await?;
-            self.store.set_pending(
-                serial,
-                Pending {
-                    transport,
-                    mount: run.mount,
-                    phase: Phase::Installing,
-                    slot: run.slot.clone(),
-                },
-            )
+            run.journal(Phase::Installing)
         }
         .await;
         if let Err(error) = started {
             let mounted = run.restore_mount().await;
-            run.resume_sleepd().await;
+            let resumed = run.resume_sleepd().await;
+            if previous.is_none() && mounted.is_ok() && resumed {
+                self.store.clear_pending(serial)?;
+            }
             return Err(match mounted {
                 Ok(()) => error,
                 Err(mount) => error.context(format!(
@@ -1076,19 +1179,14 @@ impl Installer {
         if let Err(error) = run.activate(kind).await {
             return Err(run.roll_back(error, true).await);
         }
-        warnings.extend(run.commit().await);
-        let recorded = match (kind, &secret) {
-            (Kind::Loader(_), Some(secret)) => self.store.enroll_with_key(serial, secret),
-            (Kind::Uninstall, _) => self.store.forget(serial).map(drop),
-            _ => Ok(()),
-        };
-        if let Err(error) = recorded {
-            warnings.push(format!("could not update the enrolled devices: {error:#}"));
-        }
+        warnings.extend(run.commit(kind, secret.as_ref()).await);
         Ok(Done { warnings })
     }
 
     pub async fn recover(&self, serial: &str) -> Result<Recovery> {
+        let Some(_held) = self.store.try_lock_install(serial)? else {
+            return Ok(Recovery::Busy);
+        };
         let Some(pending) = self.store.pending(serial)? else {
             return Ok(Recovery::Nothing);
         };
@@ -1110,9 +1208,11 @@ impl Installer {
             installer: self,
             serial,
             cancel: &never,
+            transport: pending.transport,
             mount: pending.mount,
             slot: pending.slot.clone(),
             key_id: None,
+            enrolled: false,
         };
         match pending.phase {
             Phase::Installing => run.restore_previous(true).await?,
@@ -1125,6 +1225,8 @@ impl Installer {
                 }
                 .await;
                 let mounted = run.restore_mount().await;
+                run.attempt("start tuxthing-sleepd", &self.layout.start_sleepd())
+                    .await;
                 removed?;
                 mounted?;
             }

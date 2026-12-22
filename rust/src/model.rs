@@ -125,6 +125,22 @@ pub enum AudioAction {
     ToggleMic,
 }
 
+const TOLERATED_MISSES: u8 = 3;
+
+#[derive(Debug, Default)]
+pub struct Misses(u8);
+
+impl Misses {
+    pub fn tolerate(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 <= TOLERATED_MISSES
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = 0;
+    }
+}
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -1,7 +1,9 @@
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Mutex, OnceLock, PoisonError};
+
+use crate::doctor::masked;
 
 pub const CAPACITY: usize = 1000;
 pub const DEFAULT_LINES: usize = 200;
@@ -68,6 +70,53 @@ impl Buffer {
 pub fn buffer() -> &'static Buffer {
     static BUFFER: OnceLock<Buffer> = OnceLock::new();
     BUFFER.get_or_init(|| Buffer::new(CAPACITY))
+}
+
+#[derive(Default)]
+struct Hidden(Mutex<BTreeSet<String>>);
+
+impl Hidden {
+    fn add(&self, serial: &str) {
+        if masked(serial) == serial {
+            return;
+        }
+        let mut serials = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !serials.contains(serial) {
+            serials.insert(serial.to_owned());
+        }
+    }
+
+    fn apply(&self, message: String) -> String {
+        let serials = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        serials.iter().fold(message, |text, serial| {
+            if text.contains(serial.as_str()) {
+                text.replace(serial.as_str(), &masked(serial))
+            } else {
+                text
+            }
+        })
+    }
+}
+
+fn hidden() -> &'static Hidden {
+    static HIDDEN: OnceLock<Hidden> = OnceLock::new();
+    HIDDEN.get_or_init(Hidden::default)
+}
+
+pub fn hide_serial(serial: &str) {
+    hidden().add(serial);
+}
+
+pub fn one_line(text: &str) -> String {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    text.chars().fold(String::new(), |mut line, c| {
+        if breaks(c) {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
+        }
+        line
+    })
 }
 
 fn level_name(level: Level) -> &'static str {
@@ -198,7 +247,7 @@ impl Log for Logger {
         let line = format_line(
             record.level(),
             record.target(),
-            &record.args().to_string(),
+            &hidden().apply(record.args().to_string()),
             &timestamp(),
         );
         eprintln!("{line}");
@@ -218,6 +267,18 @@ pub fn init() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seen_serials_are_shortened_everywhere_in_a_line() {
+        let hidden = Hidden::default();
+        hidden.add("ABCD1234EF");
+        hidden.add("SB1");
+        assert_eq!(
+            hidden.apply("Car Thing ABCD1234EF: adb -s ABCD1234EF shell; SB1".into()),
+            "Car Thing …34EF: adb -s …34EF shell; SB1"
+        );
+        assert_eq!(hidden.apply("nothing here".into()), "nothing here");
+    }
 
     #[test]
     fn keeps_the_newest_lines_up_to_capacity() {

@@ -1,6 +1,9 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { admin, desktopChecks, readStatus, withoutSid, type Check, type Reply } from "./status";
+  import { mdiChevronUp, mdiLink, mdiLinkOff, mdiMicrophone, mdiMicrophoneOff, mdiVolumeHigh, mdiVolumeOff } from "@mdi/js";
+  import { admin, desktopChecks, readStatus, serviceHelp, takeDevicePrompt, withoutSid, type Check, type Help, type Power, type Reply } from "./status";
+  import Copyable from "./Copyable.svelte";
+  import Icon from "./Icon.svelte";
   import Settings from "./Settings.svelte";
   import Logs from "./Logs.svelte";
 
@@ -13,10 +16,13 @@
     status?.player?.title && status.player.name,
   ].filter(Boolean).join(", "));
   let output = $derived(status?.volume.target === "player" ? status.volume.name : "System");
+  let failure = $derived(result && "message" in result ? result : null);
+  let help = $state<Help | null>(null);
   let busy = $state(false);
   let checked = $state("");
   let view = $state<"glance" | "settings" | "logs">("glance");
   let detailsOpen = $state(false);
+  let arrival = $state<"" | "back" | "down">("");
   let lyricsUnchosen = $state(false);
   let checks = $state<Reply<Check[]>>();
   let localChecks = $state<Check[]>([]);
@@ -27,11 +33,21 @@
   let settingsButton = $state<HTMLButtonElement>();
   let logsButton = $state<HTMLButtonElement>();
   let serials = $derived([...new Set([...(status?.enrolled ?? []), ...(status?.forwarding ?? [])])]);
+  let prompt = $state<{ action: Power; at: number } | null>(null);
+
+  async function readPrompt() {
+    const action = await takeDevicePrompt();
+    if (!action) return;
+    prompt = { action, at: Date.now() };
+    view = "settings";
+  }
 
   async function refresh() {
     if (busy) return;
     busy = true;
-    result = await readStatus();
+    const reply = await readStatus();
+    if ("message" in reply) help = await serviceHelp();
+    result = reply;
     checked = new Date().toLocaleTimeString();
     busy = false;
   }
@@ -50,10 +66,13 @@
 
   function toggleDetails() {
     detailsOpen = !detailsOpen;
+    arrival = "down";
     if (detailsOpen) void runChecks();
   }
 
   async function closeSettings() {
+    prompt = null;
+    arrival = "back";
     view = "glance";
     void refresh();
     void readConsent();
@@ -62,6 +81,7 @@
   }
 
   async function closeLogs() {
+    arrival = "back";
     view = "glance";
     void refresh();
     await tick();
@@ -71,6 +91,13 @@
   onMount(() => {
     void refresh();
     void readConsent();
+    void readPrompt();
+    window.addEventListener("focus", readPrompt);
+    window.addEventListener("device-prompt", readPrompt);
+    return () => {
+      window.removeEventListener("focus", readPrompt);
+      window.removeEventListener("device-prompt", readPrompt);
+    };
   });
 
   $effect(() => {
@@ -81,13 +108,14 @@
 </script>
 
 {#if view === "settings"}
-  <Settings onback={closeSettings} />
+  <Settings onback={closeSettings} {prompt} />
 {:else if view === "logs"}
   <Logs onback={closeLogs} {serials} />
 {:else}
-<main>
+<main class={arrival}>
   {#if status}
-    <header role="status">
+    <header class="connection" role="status">
+      <span class={["badge", { on: status.device }]}><Icon path={status.device ? mdiLink : mdiLinkOff} /></span>
       <h1>{status.device ? "Connected" : "Car Thing not connected"}</h1>
     </header>
 
@@ -128,13 +156,13 @@
                 {#each failing as check (check.name)}
                   <li>
                     <strong class="warn">{check.detail}</strong>
-                    {#if check.fix}<span class="fix">{check.fix}</span>{/if}
+                    {#if check.fix}<span>{check.fix}</span>{/if}
                   </li>
                 {/each}
               </ul>
             {/if}
             {#if passing.length}
-              <p class="passing"><span>{failing.length ? `${passing.length} passing` : "All passing"}</span></p>
+              <p>{failing.length ? `${passing.length} passing` : "All passing"}</p>
             {:else if checks.ok && !failing.length}
               <p>No checks reported.</p>
             {/if}
@@ -145,11 +173,13 @@
       <p class="row">Audio unavailable</p>
     {:else}
       <div class="row">
+        <Icon path={status.volume.muted ? mdiVolumeOff : mdiVolumeHigh} />
         <span>Volume <small class="line" title={output}>{output}</small></span>
         <strong class={{ warn: status.volume.muted }}>{status.volume.muted ? `Muted, ${status.volume.level}%` : `${status.volume.level}%`}</strong>
         <progress aria-label="Volume" value={status.volume.level} max="100"></progress>
       </div>
       <div class="row">
+        <Icon path={status.mic.present && !status.mic.muted ? mdiMicrophone : mdiMicrophoneOff} />
         <span>Mic {#if status.mic.present}<small class="line" title={status.mic.name}>{status.mic.name}</small>{/if}</span>
         <strong class={{ warn: status.mic.present && status.mic.muted }}>
           {!status.mic.present ? "None" : status.mic.muted ? "Muted" : "Live"}
@@ -158,18 +188,23 @@
     {/if}
 
     <nav class="bar" aria-label="Window">
-      <button type="button" class="quiet disclose" aria-expanded={detailsOpen} aria-controls="details" onclick={toggleDetails}>Details</button>
+      <button type="button" class="quiet disclose" aria-expanded={detailsOpen} aria-controls="details" onclick={toggleDetails}>Details<Icon path={mdiChevronUp} /></button>
       {#if detailsOpen}
         <button type="button" class="quiet" bind:this={logsButton} onclick={() => (view = "logs")}>Logs</button>
       {:else if lyricsUnchosen}<span class="ask">Lyrics not chosen</span>{/if}
       <button type="button" class="quiet" bind:this={settingsButton} onclick={() => (view = "settings")}>Settings</button>
     </nav>
-  {:else if result && "message" in result}
+  {:else if failure}
     <header role="alert">
       <h1>Service offline</h1>
-      <p>{result.message}</p>
+      {#if !failure.offline}<p>{failure.message}</p>{/if}
+      {#if failure.offline && help?.restarts}<p>Starts again within 30 seconds.</p>{/if}
     </header>
-    <button type="button" disabled={busy} aria-busy={busy} onclick={refresh}>{busy ? "Checking…" : "Retry"}</button>
+    {#if failure.offline && help?.start}<Copyable label="Start" text={help.start} />{/if}
+    {#each help?.logs ?? [] as log, index (log)}
+      <Copyable label={index ? "Log before restart" : "Log"} text={log} />
+    {/each}
+    <button type="button" aria-disabled={busy} aria-busy={busy} onclick={refresh}>{busy ? "Checking…" : "Retry"}</button>
   {:else}
     <header role="status"><h1>Checking…</h1></header>
   {/if}

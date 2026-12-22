@@ -25,6 +25,7 @@
 
   var VOLUME_OVERLAY_MS = 1500;
   var TOAST_MS = 2000;
+  var IMAGE_RETRY_MS = 60000;
   var TRACK_TOAST_MS = 4000;
   var MIC_TOAST_NAME_MAX = 32;
   var SEEK_THROTTLE_MS = 150;
@@ -44,6 +45,26 @@
   var DISCORD_SHEET_LOAD_MS = 8000;
   var DISCORD_CAPS = ['selfMute', 'deafen', 'leave', 'move'];
 
+  var SPORTS_TAP_CYCLES = false;
+  var SPORTS_SCORE_SLOTS = { nba: 3, wnba: 3 };
+  var SPORTS_ROLL_MS = 560;
+  var SPORTS_ROLL_STEP_MS = 120;
+  var SPORTS_ROLL_SHIFT_MS = 120;
+  var LINE_COLUMNS_MAX = 16;
+  var LINE_COLUMN_PX = 70;
+  var LINE_ROOM_PX = 616;
+  var LINE_TEAM_PX = 80;
+  var LINE_GAP_PX = 18;
+  var LINE_LABEL_MAX = 4;
+  var SPORTS_IDLE_TURN_MS = 10000;
+  var SPORTS_OFFLINE_GREY_MS = 15000;
+  var SPORTS_OFFLINE_DROP_MS = 300000;
+  var SPORTS_STATES = ['pre', 'in', 'post', 'delayed'];
+  var TINT_STRENGTH = 0.5;
+  var TINT_MIN_CONTRAST = 5.5;
+  var TINT_MIN_LUMINANCE = 0.022;
+  var TINT_NEUTRAL = '3c4048';
+
   var SWIPE_MIN_PX = 60;
   var SWIPE_MAX_MS = 600;
   var SWIPE_MAX_SLOPE = 0.6;
@@ -51,6 +72,7 @@
   var DRAG_LOCK_PX = 12;
   var DRAG_COMMIT_FRAC = 0.3;
   var STAGE_WIDTH = 800;
+  var STAGE_HEIGHT = 480;
   var LYRICS_LEAD_MS = 250;
   var SCROLL_RESUME_MS = 4000;
   var MOMENTUM_FRICTION = 0.95;
@@ -406,6 +428,152 @@
     return call.kind === 'dm' ? 'Direct call' : 'Group call';
   }
 
+  // ------------------------------------------------------------ sports helpers
+
+  function textOrNull(v) {
+    return typeof v === 'string' && v ? v : null;
+  }
+
+  function normalizeSide(s) {
+    s = s && typeof s === 'object' ? s : {};
+    return {
+      abbr: textOrNull(s.abbr) || '?',
+      score: isNum(s.score) ? s.score : null,
+      color: typeof s.color === 'string' && /^[0-9a-f]{6}$/i.test(s.color) ? s.color : TINT_NEUTRAL,
+      logoUrl: textOrNull(s.logoUrl),
+      record: textOrNull(s.record),
+      winner: s.winner === true
+    };
+  }
+
+  function normalizeSituation(s) {
+    if (!s || typeof s !== 'object') return null;
+    var bases = Array.isArray(s.bases) && s.bases.length === 3 ?
+      s.bases.map(function (b) { return b === true; }) : null;
+    var out = {
+      text: textOrNull(s.text) || '',
+      possession: s.possession === 'away' || s.possession === 'home' ? s.possession : null,
+      bases: bases,
+      outs: isNum(s.outs) ? clamp(Math.round(s.outs), 0, 3) : null
+    };
+    return out.text || out.possession || bases || out.outs !== null ? out : null;
+  }
+
+  function normalizeColumns(c) {
+    if (!c || typeof c !== 'object' || !Array.isArray(c.labels) || !c.labels.length) return null;
+    var n = c.labels.length;
+    var labels = c.labels.every(function (l) { return typeof l === 'string' && l.length > 0 && l.length <= LINE_LABEL_MAX; });
+    function row(values) {
+      return Array.isArray(values) && values.length === n && values.every(function (v) {
+        return v === null || (isNum(v) && v >= 0 && v < 1000 && Math.floor(v) === v);
+      });
+    }
+    return labels && row(c.away) && row(c.home) ?
+      { labels: c.labels.slice(), away: c.away.slice(), home: c.home.slice() } : null;
+  }
+
+  function normalizeLineScore(l) {
+    var parts = normalizeColumns(l);
+    if (!parts) return null;
+    var totals = l.totals === null || l.totals === undefined ? null : normalizeColumns(l.totals);
+    if (l.totals && !totals) return null;
+    parts.totals = totals;
+    return parts;
+  }
+
+  function lineScoreModel(l) {
+    function columns(c, total) {
+      return c.labels.map(function (label, i) {
+        return { label: label, away: c.away[i] === null ? '' : String(c.away[i]), home: c.home[i] === null ? '' : String(c.home[i]),
+          total: total };
+      });
+    }
+    var totals = l.totals ? columns(l.totals, true).slice(0, LINE_COLUMNS_MAX - 1) : [];
+    var all = columns(l, false).slice(totals.length - LINE_COLUMNS_MAX).concat(totals);
+    var columnPx = Math.min(LINE_COLUMN_PX, Math.floor(LINE_ROOM_PX / all.length));
+    return {
+      columns: all, columnPx: columnPx, teamPx: LINE_TEAM_PX, gapPx: LINE_GAP_PX,
+      widthPx: LINE_TEAM_PX + all.length * columnPx + (totals.length ? LINE_GAP_PX : 0)
+    };
+  }
+
+  function normalizeSports(msg) {
+    var list = msg && Array.isArray(msg.games) ? msg.games : [];
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < list.length; i++) {
+      var g = list[i];
+      if (!g || typeof g !== 'object' || !textOrNull(g.id) || seen['=' + g.id]) continue;
+      if (SPORTS_STATES.indexOf(g.state) < 0) continue;
+      seen['=' + g.id] = true;
+      out.push({
+        id: g.id,
+        league: textOrNull(g.league) || '',
+        state: g.state,
+        start: isNum(g.start) ? g.start : null,
+        period: textOrNull(g.period),
+        clock: textOrNull(g.clock),
+        channel: textOrNull(g.channel),
+        away: normalizeSide(g.away),
+        home: normalizeSide(g.home),
+        situation: normalizeSituation(g.situation),
+        lineScore: normalizeLineScore(g.lineScore),
+        staleSince: isNum(g.staleSince) ? g.staleSince : null
+      });
+    }
+    return out;
+  }
+
+  function luminance(rgb) {
+    var lin = rgb.map(function (v) {
+      var c = v / 255;
+      return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+  }
+
+  function whiteContrast(rgb) {
+    return 1.05 / (luminance(rgb) + 0.05);
+  }
+
+  function teamTint(hex) {
+    var n = parseInt(hex, 16);
+    var full = [n >> 16 & 255, n >> 8 & 255, n & 255];
+    function at(k) { return full.map(function (v) { return Math.round(v * k); }); }
+    var k = TINT_STRENGTH;
+    while (k > 0.1 && whiteContrast(at(k)) < TINT_MIN_CONTRAST) k -= 0.02;
+    while (k < 1 && luminance(at(k)) < TINT_MIN_LUMINANCE) k = Math.min(1, k + 0.02);
+    return at(k);
+  }
+
+  function scoreRoll(from, to, slots) {
+    if (from === to || !/^\d{1,3}$/.test(from) || !/^\d{1,3}$/.test(to)) return null;
+    var length = Math.max(from.length, to.length, slots || 0);
+    var digits = [];
+    var rolling = 0;
+    for (var i = 0; i < length; i++) {
+      var was = from.charAt(from.length - 1 - i);
+      var is = to.charAt(to.length - 1 - i);
+      digits.unshift({ from: was, to: is, delay: was === is ? null : rolling++ * SPORTS_ROLL_STEP_MS });
+    }
+    var rolled = SPORTS_ROLL_MS + (rolling - 1) * SPORTS_ROLL_STEP_MS;
+    var shrinks = to.length < from.length;
+    return {
+      up: Number(to) > Number(from),
+      digits: digits,
+      rollMs: SPORTS_ROLL_MS,
+      shift: slots || from.length === to.length ? null : {
+        short: Math.min(from.length, to.length), back: shrinks, delay: shrinks ? rolled : 0, ms: SPORTS_ROLL_SHIFT_MS
+      },
+      ms: rolled + (shrinks && !slots ? SPORTS_ROLL_SHIFT_MS : 0)
+    };
+  }
+
+  function formatAge(ms) {
+    var min = Math.floor(ms / 60000);
+    return min < 1 ? '<1 min ago' : min + ' min ago';
+  }
+
   function mergeConfig(base, extra) {
     var out = {};
     var k;
@@ -462,6 +630,8 @@
       leaveHold: null,
       sheet: null
     };
+    var tapCycles = opts.sportsTapCycles === undefined ? SPORTS_TAP_CYCLES : !!opts.sportsTapCycles;
+    var sp = { games: [], cur: null, picked: false, dir: 1, rolls: { away: null, home: null }, turns: 0 };
     var lyricsOff = false;
     var lyricsReturn = false;
     var clockAuto = resume.clockAuto === true;
@@ -608,7 +778,9 @@
     }
 
     function sendSubscription() {
-      emit({ type: 'subscribe', topics: enabledPages.indexOf('lyrics') >= 0 ? ['lyrics'] : [] });
+      var topics = enabledPages.indexOf('lyrics') >= 0 ? ['lyrics'] : [];
+      if (page === 'sports') topics.push('sports');
+      emit({ type: 'subscribe', topics: topics });
     }
 
     // ------------------------------------------------------------ lyric scroll
@@ -762,6 +934,7 @@
 
     function pageList() {
       var list = enabledPages.filter(function (n) { return n !== 'lyrics' || lyricsAvailable(); });
+      if (sp.games.length) list.push('sports');
       if (discordActive()) list.push('discord');
       return list;
     }
@@ -773,6 +946,7 @@
       if (name === page) return false;
       pageDir = dir || pageDirection(page, name, pages) || 1;
       if (name === 'discord') dc.returnTo = page;
+      var sportsTopic = name === 'sports' || page === 'sports';
       if (seek) exitSeek('keep', now);
       if (scrub) endScrub(now);
       page = name;
@@ -783,7 +957,9 @@
       resetScroll();
       if (armed) disarm(now);
       pages = pageList();
-      if (name === 'lyrics' && lyricsStatus() === 'error') sendSubscription();
+      if (name === 'sports') anchorGame();
+      clearRolls();
+      if (sportsTopic || (name === 'lyrics' && lyricsStatus() === 'error')) sendSubscription();
       return true;
     }
 
@@ -1245,6 +1421,160 @@
       };
     }
 
+    // ---------------------------------------------------------------- sports
+
+    function gameIndex() {
+      for (var i = 0; i < sp.games.length; i++) if (sp.games[i].id === sp.cur) return i;
+      return 0;
+    }
+
+    function anchorGame() {
+      var g = sp.games[sp.picked ? gameIndex() : 0];
+      sp.cur = g ? g.id : null;
+    }
+
+    function clearRolls() {
+      sp.rolls.away = null;
+      sp.rolls.home = null;
+    }
+
+    function rollIfChanged(side, before, after, now) {
+      var from = before[side].score;
+      var to = after[side].score;
+      if (from === null || to === null || from === to) return;
+      sp.rolls[side] = { at: now, turn: ++sp.turns, roll: scoreRoll(String(from), String(to), SPORTS_SCORE_SLOTS[after.league]) };
+    }
+
+    function rollModel(side, now) {
+      var r = sp.rolls[side];
+      if (!r || !r.roll || now - r.at >= r.roll.ms) return null;
+      return Object.assign({ turn: r.turn, elapsed: now - r.at }, r.roll);
+    }
+
+    function onSports(msg, now) {
+      updateOffset(msg, now);
+      var index = gameIndex();
+      var before = sp.games[index];
+      sp.games = normalizeSports(msg);
+      var kept = sp.games.some(function (g) { return g.id === sp.cur; });
+      if (!kept) sp.picked = false;
+      if (page !== 'sports' && !sp.picked) sp.cur = null;
+      else if (!kept) {
+        var next = sp.games[Math.min(index, sp.games.length - 1)];
+        sp.cur = next ? next.id : null;
+        clearRolls();
+      }
+      var after = sp.games[gameIndex()];
+      if (page === 'sports' && before && after && before.id === after.id && before.state !== 'pre' &&
+          after.state !== 'pre' && after.staleSince === null) {
+        rollIfChanged('away', before, after, now);
+        rollIfChanged('home', before, after, now);
+      }
+      rebuildPages(now);
+    }
+
+    function stepGame(dir) {
+      var n = sp.games.length;
+      if (page !== 'sports' || n < 2) return false;
+      sp.cur = sp.games[(gameIndex() + dir + n) % n].id;
+      sp.dir = dir;
+      sp.picked = true;
+      clearRolls();
+      return true;
+    }
+
+    function gameStep(dir, now) {
+      if (wakeIfNeeded(now)) return true;
+      return stepGame(dir > 0 ? 1 : -1);
+    }
+
+    function dropOfflineGames(now) {
+      if (connected || !sp.games.length || now - offlineSince < SPORTS_OFFLINE_DROP_MS) return;
+      onSports({ games: [] }, now);
+    }
+
+    function gameAge(g, now) {
+      if (!connected && now - offlineSince >= SPORTS_OFFLINE_GREY_MS) {
+        return Math.max(now - offlineSince, g.staleSince === null ? 0 : serverNow(now) - g.staleSince);
+      }
+      return g.staleSince === null ? null : Math.max(0, serverNow(now) - g.staleSince);
+    }
+
+    function sideModel(g, side, now) {
+      var t = g[side];
+      var other = g[side === 'away' ? 'home' : 'away'];
+      return {
+        abbr: t.abbr,
+        score: t.score === null || g.state === 'pre' ? '' : String(t.score),
+        tint: teamTint(t.color).join(','),
+        logoUrl: t.logoUrl,
+        record: g.state === 'pre' ? t.record || '' : '',
+        lost: g.state === 'post' && other.winner && !t.winner,
+        ball: g.state === 'in' && !!g.situation && g.situation.possession === side,
+        slots: SPORTS_SCORE_SLOTS[g.league] || 0,
+        roll: rollModel(side, now)
+      };
+    }
+
+    function gameModel(g, now) {
+      var age = gameAge(g, now);
+      var stale = age !== null;
+      var status = g.period || { pre: '', in: 'Live', post: 'Final', delayed: 'Delayed' }[g.state];
+      var top = '';
+      var main = status;
+      var sub = '';
+      var kind = 'word';
+      if (g.state === 'pre') {
+        main = g.start === null ? '' : formatClock(g.start, tzOffsetMin);
+        sub = stale ? formatAge(age) : g.channel || '';
+        kind = 'start';
+      } else if (stale) {
+        top = status;
+        main = formatAge(age);
+        kind = 'age';
+      } else if (g.state === 'in' && g.clock) {
+        top = status;
+        main = g.clock;
+        kind = 'clock';
+      }
+      var s = g.state === 'in' || g.state === 'delayed' ? g.situation : null;
+      var said = !!s && (!!s.text || !!s.bases || s.outs !== null);
+      return {
+        id: g.id, league: g.league, state: g.state, stale: stale,
+        top: top, main: main, sub: sub, kind: kind,
+        away: sideModel(g, 'away', now),
+        home: sideModel(g, 'home', now),
+        text: s ? s.text : '',
+        bases: s ? s.bases : null,
+        outs: s ? s.outs : null,
+        lineScore: g.state === 'pre' || said || !g.lineScore ? null : lineScoreModel(g.lineScore)
+      };
+    }
+
+    function idleGame(now) {
+      var shown = sp.games.filter(function (g) {
+        if (g.state === 'pre') return g.start !== null;
+        return g.state !== 'post' && g.away.score !== null && g.home.score !== null;
+      });
+      if (!shown.length) return null;
+      var turn = Math.floor(serverNow(now) / SPORTS_IDLE_TURN_MS);
+      var g = shown[turn % shown.length];
+      var m = gameModel(g, now);
+      var words = g.state === 'pre' ? [m.main, m.stale ? m.sub : ''] : [m.top, m.main];
+      return { id: m.id, away: m.away, home: m.home, stale: m.stale, text: words.filter(Boolean).join(m.stale ? ' \u00b7 ' : ' ') };
+    }
+
+    function sportsModel(now) {
+      var g = sp.games[gameIndex()];
+      return {
+        count: sp.games.length,
+        index: gameIndex(),
+        dir: sp.dir,
+        game: g ? gameModel(g, now) : null,
+        idle: idleGame(now)
+      };
+    }
+
     // ------------------------------------------------------------------ seek
 
     function canSeekNow() {
@@ -1593,6 +1923,8 @@
           lyricsDragEnd(now);
           return 'lyrics-scroll';
         }
+        var vs = page === 'sports' ? dragDecision(dy, dx, now - g.t0, STAGE_HEIGHT) : 0;
+        if (vs && stepGame(vs)) return vs > 0 ? 'game-next' : 'game-prev';
         return null;
       }
       var sw = 0;
@@ -1631,6 +1963,7 @@
         return 'tap-art';
       }
       if (currentView() === 'lyrics') return lyricTap(g, now);
+      if (tapCycles && stepGame(1)) return 'game-next';
       return null;
     }
 
@@ -1672,6 +2005,7 @@
 
       expireOptimistic(now);
       validateControls();
+      dropOfflineGames(now);
       if (dc.leaveHold && !dc.leaveHold.fired && gesture && gesture.leave &&
           now - dc.leaveHold.at >= DISCORD_LEAVE_HOLD_MS) {
         fireLeave(now);
@@ -1727,7 +2061,7 @@
 
       if (msg.mic && typeof msg.mic === 'object') {
         var nextMic = { present: !!msg.mic.present, muted: !!msg.mic.muted, name: msg.mic.name || '' };
-        if (mic && nextMic.present && mic.muted !== nextMic.muted) {
+        if (mic && mic.present && nextMic.present && mic.muted !== nextMic.muted) {
           showToast(micToastName(nextMic.name), now, nextMic.muted ? 'mic-muted' : 'mic-live');
         }
         mic = nextMic;
@@ -1835,6 +2169,7 @@
         case 'lyrics': onLyrics(msg, now); return true;
         case 'macro_result': onMacroResult(msg, now); return true;
         case 'discord': onDiscord(msg, now); return true;
+        case 'sports': onSports(msg, now); return true;
         case 'discord_channels': onChannels(msg); return true;
         case 'toast':
           if (typeof msg.text === 'string' && msg.text) showToast(msg.text, now);
@@ -1953,7 +2288,9 @@
         toast: toastOn ? toast.text : null,
         toastKind: toastOn ? toast.kind : null,
         lyrics: lyricsModel(pos, now),
-        discord: discordModel(now)
+        discord: discordModel(now),
+        sports: sportsModel(now),
+        quiet: !isPlaying() && !gesture && !toastOn && !volumeVisible(now) && (dimmed || currentView() === 'clock' || currentView() === 'sports')
       };
     }
 
@@ -1963,6 +2300,7 @@
       wheel: wheel,
       knob: knob,
       pageStep: pageStep,
+      gameStep: gameStep,
       setPage: setPage,
       pointerDown: pointerDown,
       pointerMove: pointerMove,
@@ -2001,8 +2339,34 @@
     };
   }
 
+  function steadyClock(wall, ticks) {
+    var start = wall() - ticks();
+    return function () { return Math.round(start + ticks()); };
+  }
+
+  function createFailedImages() {
+    var at = {};
+    return {
+      has: function (url) { return at[url] !== undefined; },
+      add: function (url, now) {
+        for (var u in at) if (now - at[u] > 2 * IMAGE_RETRY_MS) delete at[u];
+        at[url] = now;
+      },
+      retry: function (url, now) {
+        if (at[url] === undefined || now - at[url] < IMAGE_RETRY_MS) return false;
+        at[url] = now;
+        return true;
+      },
+      remove: function (url) { delete at[url]; },
+      clear: function () { at = {}; },
+      size: function () { return Object.keys(at).length; }
+    };
+  }
+
   return {
     createControls: createControls,
+    steadyClock: steadyClock,
+    createFailedImages: createFailedImages,
     wheelDirection: wheelDirection,
     classifySwipe: classifySwipe,
     dragDecision: dragDecision,
@@ -2048,6 +2412,17 @@
     DISCORD_LEAVE_HOLD_MS: DISCORD_LEAVE_HOLD_MS,
     DISCORD_SHEET_ROWS: DISCORD_SHEET_ROWS,
     DISCORD_SHEET_LOAD_MS: DISCORD_SHEET_LOAD_MS,
+    normalizeSports: normalizeSports,
+    teamTint: teamTint,
+    whiteContrast: whiteContrast,
+    formatAge: formatAge,
+    SPORTS_TAP_CYCLES: SPORTS_TAP_CYCLES,
+    scoreRoll: scoreRoll,
+    lineScoreModel: lineScoreModel,
+    LINE_COLUMNS_MAX: LINE_COLUMNS_MAX,
+    SPORTS_IDLE_TURN_MS: SPORTS_IDLE_TURN_MS,
+    SPORTS_OFFLINE_GREY_MS: SPORTS_OFFLINE_GREY_MS,
+    SPORTS_OFFLINE_DROP_MS: SPORTS_OFFLINE_DROP_MS,
     normalizeCaps: normalizeCaps,
     normalizeChannels: normalizeChannels,
     LYRICS_STATUS_TEXT: LYRICS_STATUS_TEXT,

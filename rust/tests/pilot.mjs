@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
-import { createConnection } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { get as httpGet, request as httpRequest } from "node:http";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -105,6 +106,7 @@ async function startService(t, { config, macros, args = ["--demo"], env: extra =
     logs: () => ({ stdout, stderr }),
     env,
     exited,
+    kill: (signal) => child.kill(signal),
   };
 }
 
@@ -427,6 +429,41 @@ test("serves the device UI and health check", async (t) => {
   }
 });
 
+test("no response can be framed by another page", async (t) => {
+  const service = await startService(t);
+  const policy = "frame-ancestors 'none'";
+  const headers = async (path, init) => {
+    const response = await fetch(`${service.base}${path}`, init);
+    await response.arrayBuffer();
+    const { headers: h, status } = response;
+    return [status, h.get("x-frame-options"), h.get("content-security-policy")];
+  };
+  for (const path of ["/", "/?device=1", "/static/app.js", "/status", "/health"]) {
+    assert.deepEqual(await headers(path), [200, "DENY", policy], path);
+  }
+  for (const path of ["/art?u=x", "/icon/x", "/nothing", `/ownership-probe/${"0".repeat(64)}`]) {
+    assert.deepEqual(await headers(path), [404, "DENY", policy], path);
+  }
+  assert.deepEqual(await headers("/", { headers: { Origin: "http://evil.example" } }), [403, "DENY", policy]);
+});
+
+test("shutdown doesn't wait for a request that never ends", { skip: process.platform === "win32" }, async (t) => {
+  const service = await startService(t);
+  await waitForFile(service.socket);
+  const socket = createConnection({ host: "127.0.0.1", port: service.port });
+  t.after(() => socket.destroy());
+  socket.on("error", () => {});
+  await new Promise((done) => socket.once("connect", done));
+  socket.write("GET / HTTP/1.1\r\nHost: ");
+  await new Promise((done) => setTimeout(done, 300));
+  const started = Date.now();
+  service.kill("SIGTERM");
+  const code = await Promise.race([service.exited, new Promise((done) => setTimeout(() => done("still running"), 4_000))]);
+  assert.equal(code, 0);
+  assert.ok(Date.now() - started >= 1_000, "a request in progress gets time to finish");
+  await assert.rejects(stat(service.socket), "the normal cleanup removes the admin socket");
+});
+
 test("rejects foreign Host headers except on the health check", async (t) => {
   const service = await startService(t);
   const request = (path, headers) =>
@@ -538,14 +575,14 @@ async function silent(client, type, ms = 800) {
   );
 }
 
-function adminCall(path, op, args) {
+function adminCall(path, op, args, ms = WAIT_MS) {
   return new Promise((done, fail) => {
     const socket = createConnection(path);
     let buffer = "";
     const timer = setTimeout(() => {
       socket.destroy();
       fail(new Error(`admin ${op} timed out`));
-    }, WAIT_MS);
+    }, ms);
     socket.setEncoding("utf8");
     socket.on("connect", () => socket.write(JSON.stringify({ id: 1, op, args }) + "\n"));
     socket.on("data", (chunk) => {
@@ -714,7 +751,7 @@ test("artwork is served with safe headers and unknown keys 404", async (t) => {
   assert.equal(response.headers.get("content-type"), "image/svg+xml");
   assert.equal(response.headers.get("cache-control"), "max-age=86400");
   assert.equal(response.headers.get("x-content-type-options"), "nosniff");
-  assert.equal(response.headers.get("content-security-policy"), "sandbox");
+  assert.equal(response.headers.get("content-security-policy"), "sandbox, frame-ancestors 'none'");
   assert.match(await response.text(), /^<svg /);
 
   client.send({ type: "next" });
@@ -768,7 +805,7 @@ test("player icons come from the icon theme with safe headers", { skip: process.
   assert.equal(response.headers.get("content-type"), "image/png");
   assert.equal(response.headers.get("cache-control"), "max-age=3600");
   assert.equal(response.headers.get("x-content-type-options"), "nosniff");
-  assert.equal(response.headers.get("content-security-policy"), "sandbox");
+  assert.equal(response.headers.get("content-security-policy"), "sandbox, frame-ancestors 'none'");
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), png);
 
   for (const probe of ["/icon/unknown", "/icon/..%2F..%2Fetc%2Fpasswd", "/icon/"]) {
@@ -876,6 +913,37 @@ test("an installed binary replaced on disk exits with 75 for a restart", { skip:
   const code = await Promise.race([service.exited, sleep(20_000).then(() => "timeout")]);
   assert.equal(code, 75, service.logs().stderr);
   assert.match(service.logs().stderr, /was replaced on disk; exiting with 75/);
+});
+
+test("an unanswered keyring prompt doesn't hold up the exit", { skip: process.platform !== "linux" }, async (t) => {
+  const service = await startService(t, {
+    args: [],
+    config: '[discord]\nenabled = true\nclient_id = "1234567890"\n',
+    path: (home) => join(home, "tools"),
+    prepare: async (home) => {
+      await mkdir(join(home, "tools"));
+      await writeFile(join(home, "tools", "secret-tool"), '#!/bin/sh\necho $$ > "$HOME/prompt"\nexec sleep 30\n');
+      await chmod(join(home, "tools", "secret-tool"), 0o755);
+    },
+  });
+  await waitForFile(join(service.home, "prompt"));
+  await sleep(100);
+  const prompt = Number(await readFile(join(service.home, "prompt"), "utf8"));
+  service.kill("SIGTERM");
+  const code = await Promise.race([service.exited, sleep(2_500).then(() => "timeout")]);
+  assert.equal(code, 0, service.logs().stderr);
+  await sleep(200);
+  assert.throws(() => process.kill(prompt, 0), { code: "ESRCH" }, "the prompt goes with the service");
+});
+
+test("a service that cannot start says why and exits with 1", async (t) => {
+  const service = await startService(t);
+  const second = spawn(BINARY, ["--demo", "--port", String(service.port)], { env: service.env, stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = "";
+  second.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+  const code = await new Promise((done) => second.once("close", done));
+  assert.equal(code, 1);
+  assert.match(stderr, /^Error: .*in use/m);
 });
 
 test("admin channel serves status and settings to this user", { skip: process.platform !== "linux" }, async (t) => {
@@ -1190,6 +1258,313 @@ test("admin channel connects and forgets the Discord login", { skip: process.pla
   await discord(watcher.client, (m) => m.status === "off", "off after demo ends");
 });
 
+const SPORTS_WAIT_MS = 10_000;
+const LEAGUES = ["nfl", "nba", "mlb", "nhl", "mls", "wnba"];
+
+function sports(client, homes, label = `games ${homes}`) {
+  const match = (m) => m.type === "sports" && m.games.map((g) => g.home.abbr).join() === homes.join();
+  return client.next(match, label, SPORTS_WAIT_MS);
+}
+
+function foreignStatus(service, path, headers) {
+  return new Promise((done, fail) => {
+    const req = httpGet({ host: "127.0.0.1", port: service.port, path, headers }, (response) => {
+      response.resume();
+      response.on("end", () => done(response.statusCode));
+    });
+    req.on("error", fail);
+  });
+}
+
+function checkGame(game) {
+  assert.deepEqual(Object.keys(game).sort(), [
+    "away", "channel", "clock", "home", "id", "league", "lineScore", "period", "situation", "staleSince", "start", "state",
+  ]);
+  assert.ok(game.id.startsWith(`${game.league}:`), game.id);
+  assert.ok(LEAGUES.includes(game.league));
+  assert.ok(["pre", "in", "post", "delayed"].includes(game.state));
+  assert.equal(typeof game.start, "number");
+  for (const name of ["period", "clock", "channel"]) {
+    assert.ok(game[name] === null || typeof game[name] === "string", name);
+  }
+  assert.equal(game.staleSince, null);
+  for (const side of [game.away, game.home]) {
+    assert.deepEqual(Object.keys(side).sort(), ["abbr", "color", "logoUrl", "record", "score", "winner"]);
+    assert.match(side.abbr, /^[A-Z]{2,4}$/);
+    assert.match(side.color, /^[0-9a-f]{6}$/);
+    assert.match(side.logoUrl, new RegExp(`^/sports/logo/${game.league}/[a-z]+$`));
+    assert.ok(side.record === null || typeof side.record === "string");
+    assert.equal(typeof side.winner, "boolean");
+    assert.equal(side.score === null, game.state === "pre", `${game.state} ${side.score}`);
+  }
+  checkLineScore(game);
+  if (game.situation === null) return;
+  assert.deepEqual(Object.keys(game.situation).sort(), ["balls", "bases", "outs", "possession", "strikes", "text"]);
+  assert.ok(game.situation.text.length <= 80);
+  assert.ok([null, "away", "home"].includes(game.situation.possession));
+  assert.ok(game.situation.bases === null || game.situation.bases.length === 3);
+}
+
+function checkLineScore({ lineScore, state, league, away, home }) {
+  assert.equal(lineScore === null, state === "pre", `${league} ${state}`);
+  if (lineScore === null) return;
+  assert.deepEqual(Object.keys(lineScore).sort(), ["away", "home", "labels", "totals"]);
+  assert.ok(lineScore.labels.length >= { nfl: 4, mlb: 9, mls: 2 }[league]);
+  for (const [name, side] of Object.entries({ away, home })) {
+    assert.equal(lineScore[name].length, lineScore.labels.length);
+    assert.equal(lineScore[name].reduce((sum, points) => sum + (points ?? 0), 0), side.score);
+    if (league === "mlb") assert.equal(lineScore.totals[name][0], side.score);
+  }
+  if (league === "mlb") assert.deepEqual(lineScore.totals.labels, ["R", "H", "E"]);
+  else assert.equal(lineScore.totals, null);
+}
+
+test("the sports fixtures are the invented ones", async () => {
+  const script = resolve(import.meta.dirname, "../../scripts/sports-fixtures.mjs");
+  const child = spawn(process.execPath, [script, "--check"], { stdio: ["ignore", "ignore", "pipe"] });
+  let complaint = "";
+  child.stderr.on("data", (data) => (complaint += data));
+  const [code] = await once(child, "close");
+  assert.equal(code, 0, complaint);
+});
+
+test("the sports message follows hello and carries the demo games", async (t) => {
+  const service = await startService(t);
+  const client = await Client.open(t, service);
+  const first = [];
+  for (let i = 0; i < 4; i++) first.push(await client.next(() => true, `message ${i}`));
+  assert.deepEqual(first.map((m) => m.type), ["hello", "discord", "state", "sports"]);
+  assert.ok(Array.isArray(first[3].games));
+  assert.ok(!first[0].config.pages.includes("sports"));
+
+  const message = first[3].games.length === 3 ? first[3] : await sports(client, ["HAR", "CED", "FOX"]);
+  assert.deepEqual(Object.keys(message).sort(), ["games", "serverTime", "type"]);
+  assert.ok(Math.abs(message.serverTime - Date.now()) < 60_000);
+  message.games.forEach(checkGame);
+  assert.deepEqual(message.games.map((g) => g.league), ["nfl", "mlb", "mls"]);
+
+  const later = await Client.open(t, service);
+  assert.equal((await later.next(() => true, "hello")).type, "hello");
+  await sports(later, ["HAR", "CED", "FOX"], "the games at once for a new client");
+});
+
+test("subscribe takes sports next to lyrics and replaces the whole set", async (t) => {
+  const service = await startService(t, {
+    args: ["--demo", "--read-only"],
+    config: "[features]\nlyrics = true\n",
+    env: { RUST_LOG: "debug" },
+  });
+  const audience = () => service.logs().stderr.match(/audience is \w+/g)?.at(-1);
+  const becomes = (who) => eventually(() => audience() === `audience is ${who}`, `audience ${who}`);
+  const { client } = await connect(t, service);
+  await becomes("Connected");
+  client.send({ type: "subscribe", topics: ["lyrics"] });
+  await lyrics(client, (m) => m.status === "ok", "lyrics ok");
+
+  client.send({ type: "subscribe", topics: ["lyrics", "sports"] });
+  await becomes("Viewing");
+  client.send({ type: "subscribe", topics: ["lyrics"] });
+  await becomes("Connected");
+  await silent(client, "lyrics", 300);
+  client.send({ type: "next" });
+  await lyrics(client, (m) => m.status === "ok", "still subscribed to lyrics");
+
+  client.send({ type: "subscribe", topics: ["sports"] });
+  await becomes("Viewing");
+  client.send({ type: "next" });
+  await client.state(() => true, "state after next");
+  await silent(client, "lyrics", 500);
+  client.send({ type: "subscribe", topics: "sports" });
+  client.socket.close();
+  await becomes("Nobody");
+  assert.ok(client.inbox.every((m) => m.type !== "toast"));
+});
+
+async function watchedProxy(t) {
+  const asked = [];
+  const proxy = createServer((socket) => {
+    socket.on("error", () => {});
+    socket.once("data", (data) => asked.push(String(data).split("\r\n")[0]));
+    t.after(() => socket.destroy());
+  });
+  await new Promise((done) => proxy.listen(0, "127.0.0.1", done));
+  t.after(() => proxy.close());
+  const url = `http://127.0.0.1:${proxy.address().port}`;
+  return { asked, env: { HTTPS_PROXY: url, https_proxy: url, NO_PROXY: "", no_proxy: "" } };
+}
+
+test("the demo serves its own team logos with the guards of artwork and never asks ESPN", async (t) => {
+  const { asked, env } = await watchedProxy(t);
+  const service = await startService(t, { env });
+  const { client } = await connect(t, service);
+  const { games } = await sports(client, ["HAR", "CED", "FOX"]);
+  const paths = games.flatMap((game) => [game.away.logoUrl, game.home.logoUrl]);
+  assert.deepEqual(paths.map((path) => path.replace("/sports/logo/", "")), [
+    "nfl/pin", "nfl/har", "mlb/lin", "mlb/ced", "mls/marb", "mls/fox",
+  ]);
+  for (const path of paths) {
+    const response = await fetch(`${service.base}${path}`);
+    assert.equal(response.status, 200, path);
+    assert.equal(response.headers.get("content-type"), "image/png", path);
+    assert.equal(response.headers.get("cache-control"), "max-age=86400", path);
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff", path);
+    assert.equal(response.headers.get("content-security-policy"), "sandbox, frame-ancestors 'none'", path);
+    const image = Buffer.from(await response.arrayBuffer());
+    assert.equal(image.subarray(0, 8).toString("latin1"), "\x89PNG\r\n\x1a\n", path);
+  }
+  const path = paths[0];
+  for (const probe of ["/sports/logo/nfl/gra", "/sports/logo/nfl/zzz", "/sports/logo/epl/ars", "/sports/logo/nfl/..%2F..%2Fx", "/sports/logo/nfl"]) {
+    const response = await fetch(`${service.base}${probe}`);
+    await response.arrayBuffer();
+    assert.equal(response.status, 404, probe);
+    assert.equal(response.headers.get("cache-control"), "no-store", probe);
+    assert.equal(response.headers.get("x-frame-options"), "DENY", probe);
+  }
+  assert.deepEqual(asked, []);
+  for (const guarded of [path, "/art?u=x"]) {
+    const statuses = [
+      await foreignStatus(service, guarded, { Host: `evil.example:${service.port}` }),
+      await foreignStatus(service, guarded, { Host: "127.0.0.1:8780" }),
+      await foreignStatus(service, guarded, { Host: `127.0.0.1:${service.port}`, Origin: "http://evil.example" }),
+    ];
+    assert.deepEqual(statuses, [403, 403, 403], guarded);
+  }
+});
+
+test("sports is switched and ordered live, by config.set and by hand", { skip: process.platform !== "linux" }, async (t) => {
+  const service = await startService(t);
+  await waitForFile(service.socket);
+  const { client } = await connect(t, service);
+  await sports(client, ["HAR", "CED", "FOX"]);
+  const config = (await adminCall(service.socket, "config.get", null)).result;
+  assert.equal(config.features.sports, null);
+  assert.deepEqual(config.sports, { teams: "" });
+
+  const on = (await adminCall(service.socket, "sports.status", null)).result;
+  assert.deepEqual(Object.keys(on).sort(), ["enabled", "error", "games", "since", "source"]);
+  assert.deepEqual([on.enabled, on.source, on.error], [true, "ok", null]);
+  assert.equal(typeof on.since, "number");
+  on.games.forEach(checkGame);
+
+  const set = async (patch) => {
+    const reply = await adminCall(service.socket, "config.set", patch);
+    assert.equal(reply.ok, true);
+    assert.deepEqual(reply.result.warnings, []);
+    return reply.result.config;
+  };
+  const teams = "mlb/ced, nfl/zzz, junk, nfl/har";
+  assert.equal((await set({ sports: { teams } })).sports.teams, teams);
+  await sports(client, ["CED", "HAR"]);
+  await eventually(() => /ESPN lists no such teams: nfl\/zzz/.test(service.logs().stderr), "the unknown team logged");
+  assert.equal(service.logs().stderr.match(/ignored teams: junk/g).length, 1);
+  const checks = async () => (await adminCall(service.socket, "doctor", null, 15_000)).result.checks;
+  const source = (await checks()).find((c) => c.name === "sports_source");
+  assert.deepEqual(source, { name: "sports_source", ok: true, detail: "ESPN's scores answering", fix: null });
+
+  client.inbox.length = 0;
+  assert.equal((await set({ features: { sports: false } })).features.sports, false);
+  assert.equal((await client.next((m) => m.type === "hello", "hello after config.set")).type, "hello");
+  await sports(client, [], "no games after that hello");
+  assert.deepEqual((await adminCall(service.socket, "sports.status", null)).result, {
+    enabled: false, source: "off", since: null, error: null, games: [],
+  });
+  const refused = await adminCall(service.socket, "sports.teams", { league: "nfl" });
+  assert.deepEqual([refused.ok, refused.error], [false, "Sports is off"]);
+  assert.equal((await checks()).some((c) => c.name === "sports_source"), false);
+
+  await writeFile(service.configFile, '[features]\nsports = true\n[sports]\nteams = "mls/fox"\n');
+  const later = new Date(Date.now() + 5_000);
+  await utimes(service.configFile, later, later);
+  await sports(client, ["FOX"], "the game after a hand edit");
+});
+
+test("a line break in the followed teams can't forge a log line", { skip: process.platform !== "linux" }, async (t) => {
+  const service = await startService(t, { config: '[sports]\nteams = "junk\\nforged one, nfl/har"\n' });
+  await waitForFile(service.socket);
+  const teams = "nfl/har, x\r\nforged two\u001b[2J";
+  const set = await adminCall(service.socket, "config.set", { sports: { teams } });
+  assert.deepEqual([set.result.config.sports.teams, set.result.warnings], [teams, []]);
+  const wrong = await adminCall(service.socket, "sports.teams", { league: "x\nforged three" });
+  assert.equal(wrong.error, "Unknown league");
+  const { lines } = (await adminCall(service.socket, "logs", null)).result;
+  const ignored = lines.filter((line) => line.includes("ignored teams"));
+  assert.deepEqual(ignored.map((line) => line.split("teams: ")[1]), ["junk\\nforged one", "x\\r\\nforged two\\u{1b}[2J"]);
+  assert.doesNotMatch(service.logs().stderr, /^forged/m);
+});
+
+test("six team lists at once answer from the demo", { skip: process.platform !== "linux" }, async (t) => {
+  const service = await startService(t);
+  await waitForFile(service.socket);
+  const lists = LEAGUES.map((league) => adminCall(service.socket, "sports.teams", { league }));
+  const others = Array.from({ length: 6 }, () => adminCall(service.socket, "config.get", null));
+  const replies = await Promise.all(lists);
+  assert.ok((await Promise.all(others)).every((reply) => reply.ok));
+  assert.deepEqual(replies[0].result, {
+    league: "nfl",
+    teams: [
+      { key: "nfl/har", abbr: "HAR", name: "Harbor City Herons" },
+      { key: "nfl/pin", abbr: "PIN", name: "Pine Valley Pioneers" },
+    ],
+  });
+  LEAGUES.forEach((league, i) => {
+    const has = ["nfl", "mlb", "mls"].includes(league);
+    assert.equal(replies[i].ok, has, league);
+    if (!has) assert.equal(replies[i].error, "ESPN's team list didn't load");
+  });
+});
+
+test("ESPN is contacted only once sports is on, and a silent ESPN holds nothing up", { skip: process.platform !== "linux" }, async (t) => {
+  const { asked, env } = await watchedProxy(t);
+  const service = await startService(t, {
+    args: ["--read-only"],
+    config: '[sports]\nteams = "nfl/har"\n',
+    env,
+  });
+  await waitForFile(service.socket);
+  const { client } = await connect(t, service);
+  client.send({ type: "subscribe", topics: ["sports"] });
+  const set = (sports) => adminCall(service.socket, "config.set", { features: { sports } });
+  const quiet = async () => {
+    const refused = await Promise.all(LEAGUES.map((league) => adminCall(service.socket, "sports.teams", { league })));
+    assert.ok(refused.every((reply) => reply.error === "Sports is off"));
+    assert.equal((await fetch(`${service.base}/sports/logo/nfl/har`)).status, 404);
+    await sleep(2_500);
+  };
+  await quiet();
+  await set(false);
+  await quiet();
+  assert.deepEqual(asked, []);
+
+  assert.deepEqual((await set(true)).result.warnings, []);
+  await eventually(() => asked.length >= 2, "the requests of the driver");
+  const started = Date.now();
+  const twice = [...LEAGUES, ...LEAGUES];
+  const lists = Promise.all(twice.map((league) => adminCall(service.socket, "sports.teams", { league }, 12_000)));
+  await eventually(() => asked.length >= 8, "every team list requested");
+  await sleep(300);
+  assert.equal(asked.length, 8, "two by the driver and one for each league");
+  const probe = Date.now();
+  assert.equal((await adminCall(service.socket, "status", null)).ok, true);
+  await connect(t, service);
+  assert.ok(Date.now() - probe < 1_000, "the service stays responsive");
+  for (const reply of await lists) assert.equal(reply.error, "ESPN's team list didn't load");
+  assert.ok(Date.now() - started < 12_000);
+  assert.ok(asked.every((line) => line === "CONNECT site.api.espn.com:443 HTTP/1.1"), asked.join("\n"));
+  const status = (await adminCall(service.socket, "sports.status", null)).result;
+  assert.deepEqual([status.source, status.games], ["failing", []]);
+
+  await set(false);
+  await sleep(200);
+  const before = asked.length;
+  await quiet();
+  assert.equal(asked.length, before);
+  await set(true);
+  await eventually(() => asked.length > before, "a request under way");
+  service.kill("SIGTERM");
+  const code = await Promise.race([service.exited, sleep(4_000).then(() => "still running")]);
+  assert.equal(code, 0);
+});
+
 const FAKE_ADB = `#!/bin/sh
 echo "$*" >> "$ADB_LOG"
 case "$1" in
@@ -1249,8 +1624,17 @@ function rawDeviceSocket(service, host) {
       },
     });
     req.on("upgrade", (_, socket) => {
-      socket.on("data", () => {});
+      let closed = false;
+      let bytes = 0;
+      socket.on("data", (chunk) => {
+        bytes += chunk.length;
+      });
+      socket.on("error", () => {});
+      socket.on("end", () => (closed = true));
+      socket.on("close", () => (closed = true));
       done({
+        closed: () => closed,
+        received: () => bytes,
         send(message) {
           const payload = Buffer.from(JSON.stringify(message));
           assert.ok(payload.length < 126);
@@ -1262,6 +1646,18 @@ function rawDeviceSocket(service, host) {
       });
     });
     req.on("response", (response) => fail(new Error(`upgrade refused: ${response.statusCode}`)));
+    req.on("error", fail);
+    req.end();
+  });
+}
+
+function devicePort(service, method, path) {
+  return new Promise((done, fail) => {
+    const options = { host: "127.0.0.1", port: service.port, method, path, headers: { Host: "127.0.0.1:8780" } };
+    const req = httpRequest(options, (response) => {
+      response.resume();
+      response.on("end", () => done(response.statusCode));
+    });
     req.on("error", fail);
     req.end();
   });
@@ -1313,12 +1709,87 @@ test("the device counts as connected only once its page connects through the dev
   await eventually(async () => (await getJson(`${service.base}/status`)).device === true, "device connected");
   device.send({ type: "backlight", on: false });
   await eventually(async () => (await readFile(log, "utf8")).includes("stop backlight"), "backlight");
+  assert.equal(await devicePort(service, "HEAD", "/?device=1"), 200, "the page may reload to recover");
   device.close();
   await eventually(async () => (await getJson(`${service.base}/status`)).device === false, "device gone");
 
   const list = await adminCall(service.socket, "device.list", {});
   assert.equal(list.ok, true);
   assert.deepEqual(list.result.devices, [{ serial: "SB1", enrolled: false, forwarding: true, needsReinstall: false }]);
+});
+
+test("a dimmed Car Thing slows the scores and an unknown page counts for nothing", { skip: process.platform !== "linux" }, async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), "tuxthing-adb-"));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  await writeFile(join(bin, "adb"), FAKE_ADB);
+  await chmod(join(bin, "adb"), 0o755);
+  const key = randomBytes(32).toString("hex");
+  const service = await startService(t, {
+    config: "[device]\nauto_repair = false\n",
+    path: () => bin,
+    env: { ADB_LOG: join(bin, "adb.log"), ADB_ROOT: bin, RUST_LOG: "debug" },
+    prepare: async (home) => {
+      const state = join(home, "state", "tuxthing");
+      await mkdir(state, { recursive: true, mode: 0o700 });
+      await writeFile(join(state, "enrolled-devices.json"), JSON.stringify({ version: 2, serials: ["SB1"], keys: { SB1: key } }));
+    },
+  });
+  await eventually(async () => (await getJson(`${service.base}/status`)).forwarding.length === 1, "forwarding");
+  const audiences = () => service.logs().stderr.match(/audience is \w+/g) ?? [];
+  const becomes = (who) => eventually(() => audiences().at(-1) === `audience is ${who}`, `audience ${who}`);
+
+  const stranger = await rawDeviceSocket(service, "127.0.0.1:8780");
+  stranger.send({ type: "hello", device: true, key: "0".repeat(64) });
+  stranger.send({ type: "subscribe", topics: ["sports"] });
+  await eventually(() => stranger.closed(), "the stranger refused");
+  assert.deepEqual([stranger.received(), audiences()], [0, []]);
+  const device = await rawDeviceSocket(service, "127.0.0.1:8780");
+  device.send({ type: "hello", device: true, key });
+  await becomes("Connected");
+  device.send({ type: "subscribe", topics: ["sports"] });
+  await becomes("Viewing");
+  device.send({ type: "backlight", on: false });
+  await becomes("Connected");
+  device.send({ type: "backlight", on: true });
+  await becomes("Viewing");
+  device.close();
+  await becomes("Nobody");
+
+  const { client } = await connect(t, service);
+  client.send({ type: "subscribe", topics: ["sports"] });
+  await becomes("Viewing");
+  client.send({ type: "backlight", on: false });
+  await client.fresh(() => true, "state after backlight");
+  assert.equal(audiences().at(-1), "audience is Viewing", "only the device has a backlight");
+});
+
+test("HTTP status shows only the end of a serial, the admin channel all of it", { skip: process.platform !== "linux" }, async (t) => {
+  const serial = "8550SERIAL1234";
+  const bin = await mkdtemp(join(tmpdir(), "tuxthing-adb-"));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  await writeFile(join(bin, "adb"), FAKE_ADB.replaceAll("SB1", serial));
+  await chmod(join(bin, "adb"), 0o755);
+  const service = await startService(t, {
+    args: ["--demo", "--device", serial],
+    config: "[device]\nauto_repair = false\n",
+    path: () => bin,
+    env: { ADB_LOG: join(bin, "adb.log"), ADB_ROOT: bin },
+    prepare: async (home) => {
+      const state = join(home, "state", "tuxthing");
+      await mkdir(state, { recursive: true, mode: 0o700 });
+      await writeFile(join(state, "enrolled-devices.json"), JSON.stringify({ version: 1, serials: [serial] }));
+    },
+  });
+  await waitForFile(service.socket);
+  const lists = ({ forwarding, enrolled, named }) => [forwarding, enrolled, named];
+  const full = await eventually(async () => {
+    const reply = await adminCall(service.socket, "status", null);
+    return reply.result.forwarding.length === 1 && reply.result;
+  }, "forwarding");
+  assert.deepEqual(lists(full), [[serial], [serial], [serial]]);
+  const http = await getJson(`${service.base}/status`);
+  assert.deepEqual(lists(http), [["…1234"], ["…1234"], ["…1234"]]);
+  assert.ok(!JSON.stringify(http).includes(serial));
 });
 
 test("doctor looks inside the forwarded Car Thing with one adb shell per run", { skip: process.platform !== "linux" }, async (t) => {
@@ -1443,8 +1914,9 @@ test("only the enrolled device key gets device rights and forgetting revokes the
     socket.send({ type: "backlight", on: false });
   }
   await new Promise((done) => setTimeout(done, 300));
+  for (const socket of strangers) assert.deepEqual([socket.closed(), socket.received()], [true, 0]);
   assert.equal((await getJson(`${service.base}/status`)).device, false);
-  assert.doesNotMatch(await readFile(log, "utf8"), /backlight/);
+  assert.doesNotMatch(await readFile(log, "utf8"), /(stop|start) backlight|echo 12 >/);
 
   const device = await rawDeviceSocket(service, "127.0.0.1:8780");
   device.send({ type: "hello", device: true, key });
@@ -1454,18 +1926,69 @@ test("only the enrolled device key gets device rights and forgetting revokes the
 
   const forgot = await adminCall(service.socket, "device.forget", { serial: "SB1" });
   assert.equal(forgot.ok, true);
+  await eventually(() => device.closed(), "the forgotten page's socket closing");
   assert.equal((await getJson(`${service.base}/status`)).device, false);
   device.send({ type: "backlight", on: true });
   await new Promise((done) => setTimeout(done, 300));
   assert.doesNotMatch(await readFile(log, "utf8"), /start backlight/);
   const list = await adminCall(service.socket, "device.list", {});
   assert.deepEqual(list.result.devices, [{ serial: "SB1", enrolled: false, forwarding: true, needsReinstall: false }]);
+  for (const method of ["HEAD", "GET"]) assert.equal(await devicePort(service, method, "/?device=1"), 403);
+  assert.equal(await devicePort(service, "GET", "/health"), 200);
   device.close();
   for (const socket of strangers) socket.close();
+
+  const again = await adminCall(service.socket, "device.install", { serial: "SB1" });
+  assert.equal(again.ok, true, JSON.stringify(again));
+  await eventually(async () => (await devicePort(service, "HEAD", "/?device=1")) === 200, "the page after enrolling again");
 
   const calls = await readFile(log, "utf8");
   assert.doesNotMatch(calls, /reverse --(list|remove)/);
   assert.ok(!calls.includes(key), "the key never appears on an adb command line");
   const { stdout, stderr } = service.logs();
   assert.ok(!stdout.includes(key) && !stderr.includes(key), "the key never appears in the service log");
+});
+
+test("a forgotten Car Thing loses control at once while another keeps it", { skip: process.platform !== "linux" }, async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), "tuxthing-adb-"));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  await writeFile(join(bin, "adb"), FAKE_ADB);
+  await chmod(join(bin, "adb"), 0o755);
+  const keys = { SB1: randomBytes(32).toString("hex"), SB2: randomBytes(32).toString("hex") };
+  const service = await startService(t, {
+    args: [],
+    config: "[device]\nauto_repair = false\n",
+    macros: '[macros.1]\ncommand = "echo ran >> one"\n\n[macros.3]\ncommand = "echo ran >> three"\n',
+    path: () => bin,
+    env: { ADB_LOG: join(bin, "adb.log"), ADB_ROOT: bin },
+    prepare: async (home) => {
+      const state = join(home, "state", "tuxthing");
+      await mkdir(state, { recursive: true, mode: 0o700 });
+      await writeFile(join(state, "enrolled-devices.json"), JSON.stringify({ version: 2, serials: ["SB1", "SB2"], keys }));
+    },
+  });
+  await waitForFile(service.socket);
+  await eventually(async () => (await getJson(`${service.base}/status`)).enrolled.length === 2, "enrolled");
+  const open = async (key) => {
+    const socket = await rawDeviceSocket(service, "127.0.0.1:8780");
+    socket.send({ type: "hello", device: true, key });
+    return socket;
+  };
+  const forgotten = await open(keys.SB1);
+  const kept = await open(keys.SB2);
+  forgotten.send({ type: "macro", slot: 1 });
+  await waitForFile(join(service.home, "one"));
+
+  assert.equal((await adminCall(service.socket, "device.forget", { serial: "SB1" })).ok, true);
+  forgotten.send({ type: "macro", slot: 3 });
+  await eventually(() => forgotten.closed(), "the forgotten page's socket closing");
+  const again = await open(keys.SB1);
+  again.send({ type: "macro", slot: 3 });
+  await eventually(() => again.closed(), "the refused reconnection");
+  assert.equal(again.received(), 0, "no titles or state for it either");
+  await assert.rejects(stat(join(service.home, "three")));
+  assert.equal(kept.closed(), false);
+  kept.send({ type: "macro", slot: 3 });
+  await waitForFile(join(service.home, "three"));
+  kept.close();
 });

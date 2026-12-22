@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -39,8 +39,13 @@ pub struct State {
     pub calls: Vec<Vec<String>>,
     pub fail: Option<(usize, Fail)>,
     pub unplug_on_fail: bool,
+    pub hang: Option<(usize, Fail)>,
+    pub hung: bool,
+    pub list_failures: usize,
     pub count: usize,
     pub restarted: bool,
+    pub unlisted: BTreeSet<String>,
+    pub restart_helps: bool,
     pub reverse_error: Option<String>,
     pub shell_delay: Duration,
     pub hook: Option<Hook>,
@@ -58,7 +63,7 @@ pub struct Fake {
     state: Mutex<State>,
 }
 
-const STUBS: [(&str, &str); 3] = [
+const STUBS: [(&str, &str); 6] = [
     (
         "mount",
         "#!/bin/sh\ncase \"$*\" in\n*remount,rw*) mode=rw ;;\n*remount,ro*) mode=ro ;;\n*) exit 1 ;;\nesac\n\
@@ -73,8 +78,24 @@ const STUBS: [(&str, &str); 3] = [
          echo \"/dev/root / ext4 $mode,relatime 0 0\" > \"$ROOT/proc/mounts\"\n",
     ),
     ("supervisorctl", SUPERVISORCTL),
+    ("grep", OLD_GREP),
     ("sync", "#!/bin/sh\nexit 0\n"),
+    ("reboot", "#!/bin/sh\necho reboot >> \"$ROOT/power.log\"\n"),
+    (
+        "poweroff",
+        "#!/bin/sh\necho poweroff >> \"$ROOT/power.log\"\n",
+    ),
 ];
+
+const OLD_GREP: &str = r#"#!/bin/sh
+case "$1" in
+  -*x*) echo "grep: invalid option -- 'x'" >&2; exit 2 ;;
+esac
+if [ -f "$ROOT/grep-blind" ]; then
+  case "$*" in *SLEEPD_BUILD*) exit 1 ;; esac
+fi
+exec /bin/grep "$@"
+"#;
 
 const SUPERVISORCTL: &str = r#"#!/bin/sh
 echo "$*" >> "$ROOT/supervisorctl.log"
@@ -155,6 +176,7 @@ impl Fake {
             _scratch: scratch,
             state: Mutex::new(State {
                 run_shell: true,
+                restart_helps: true,
                 next_transport: 1,
                 ..State::default()
             }),
@@ -179,6 +201,24 @@ impl Fake {
             "[program:other]\n",
         );
         write(&self.path("/tmp/.keep"), "");
+        write(
+            &self.path("/etc/superbird/version"),
+            "VERSION v8.9.2-release-406d0eb SHORT_VERSION v8.9.2-release GIT_HASH 406d0eb\n",
+        );
+        write(&self.path("/sys/class/efuse/usid"), "ABCD1234EF\n");
+        write(
+            &self.path("/sys/class/efuse/mac_bt"),
+            "\n0x00: aa bb cc dd ee ff \n",
+        );
+        write(
+            &self.path("/sys/class/backlight/aml-bl/brightness"),
+            "108\n",
+        );
+        write(
+            &self.path("/sys/class/backlight/aml-bl/max_brightness"),
+            "255\n",
+        );
+        write(&self.path("/sys/class/backlight/aml-bl/bl_power"), "0\n");
         for program in [
             "superbird",
             "swupdate",
@@ -361,6 +401,9 @@ impl Fake {
     fn listing(state: &State) -> String {
         let mut text = String::from("List of devices attached\n");
         for device in &state.devices {
+            if state.unlisted.contains(&device.serial) {
+                continue;
+            }
             let hint = if device.car_thing {
                 "product:spotify-car-thing model:Car_Thing"
             } else {
@@ -377,18 +420,22 @@ impl Fake {
     async fn device_call(&self, args: &[String]) -> io::Result<Output> {
         let fail = failed;
         let serial = &args[1];
-        let (injected, delay, hooked, run_shell) = {
+        let (injected, hang, delay, hooked, run_shell) = {
             let mut state = self.state();
             if !state.devices.iter().any(|d| &d.serial == serial) {
                 return Ok(fail(&format!("error: device '{serial}' not found")));
             }
             let mut injected = None;
+            let mut hang = None;
             if matches!(args[2].as_str(), "shell" | "push") {
                 if state.fail.is_some_and(|(at, _)| at == state.count) {
                     injected = state.fail.map(|(_, mode)| mode);
                     if state.unplug_on_fail {
                         state.devices.retain(|d| &d.serial != serial);
                     }
+                }
+                if state.hang.is_some_and(|(at, _)| at == state.count) {
+                    hang = state.hang.map(|(_, mode)| mode);
                 }
                 state.count += 1;
             }
@@ -403,8 +450,11 @@ impl Fake {
                 "push" => state.push_delay,
                 _ => state.shell_delay,
             };
-            (injected, delay, hooked, state.run_shell)
+            (injected, hang, delay, hooked, state.run_shell)
         };
+        if hang == Some(Fail::Before) {
+            return self.never().await;
+        }
         if injected == Some(Fail::Before) {
             return Ok(fail("error: injected failure"));
         }
@@ -437,10 +487,18 @@ impl Fake {
             }
             other => fail(&format!("unexpected adb command {other}")),
         };
+        if hang.is_some() {
+            return self.never().await;
+        }
         Ok(match injected {
             Some(_) => fail("error: injected failure"),
             None => output,
         })
+    }
+
+    async fn never(&self) -> io::Result<Output> {
+        self.state().hung = true;
+        std::future::pending().await
     }
 
     async fn dash(&self, script: &str) -> io::Result<Output> {
@@ -516,8 +574,23 @@ impl Runner for Fake {
                     success: true,
                     ..Output::default()
                 }),
+                ["kill-server"] => {
+                    let mut state = self.state();
+                    state.mappings.clear();
+                    if state.restart_helps {
+                        state.unlisted.clear();
+                    }
+                    Ok(Output {
+                        success: true,
+                        ..Output::default()
+                    })
+                }
                 ["devices", "-l"] => {
                     let mut state = self.state();
+                    if state.list_failures > 0 {
+                        state.list_failures -= 1;
+                        return Ok(failed("timed out after 5 s"));
+                    }
                     if state.restarted {
                         state.mappings.clear();
                     }

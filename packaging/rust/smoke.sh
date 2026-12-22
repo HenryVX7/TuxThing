@@ -26,9 +26,9 @@ done
 echo "health ok"
 
 host=(-H "Host: 127.0.0.1:$port")
-curl -fsS "${host[@]}" "http://127.0.0.1:$port/status" | grep -q '"mode":"demo"' || die "status is not demo"
-curl -fsS "${host[@]}" "http://127.0.0.1:$port/static/app.js" | grep -q . || die "embedded web assets missing"
-curl -fsS "${host[@]}" "http://127.0.0.1:$port/" | grep -qi '<html' || die "index page missing"
+curl -fsS "${host[@]}" "http://127.0.0.1:$port/status" | grep '"mode":"demo"' >/dev/null || die "status is not demo"
+curl -fsS "${host[@]}" "http://127.0.0.1:$port/static/app.js" | grep . >/dev/null || die "embedded web assets missing"
+curl -fsS "${host[@]}" "http://127.0.0.1:$port/" | grep -i '<html' >/dev/null || die "index page missing"
 echo "status, index and embedded web assets ok"
 
 socket="$root/run/tuxthing/admin.sock"

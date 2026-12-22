@@ -1,5 +1,5 @@
 use super::{PREFIX, Session, bus_call};
-use crate::model::{Artwork, MediaAction, Player, now_ms};
+use crate::model::{Artwork, MediaAction, Misses, Player, now_ms};
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
 use zbus::{
@@ -14,24 +14,29 @@ const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 type Props = HashMap<String, OwnedValue>;
 
 #[derive(Default)]
-pub struct Media(Session);
+pub struct Media {
+    session: Session,
+    known: HashMap<String, (Player, Misses)>,
+}
 
 impl Media {
     pub fn players(&mut self) -> Result<Vec<Player>> {
-        self.0.with(|bus| {
+        let known = &mut self.known;
+        self.session.with(|bus| {
             let mut names: Vec<String> = bus_call(bus, "ListNames", &())?;
             names.retain(|name| name.starts_with(PREFIX));
             names.sort_unstable();
+            known.retain(|id, _| names.contains(id));
             Ok(names
                 .into_iter()
-                .filter_map(|id| read_player(bus, id).ok())
+                .filter_map(|id| latest(known, &id, read_player(bus, id.clone())))
                 .collect())
         })
     }
 
     pub fn control(&mut self, id: &str, action: MediaAction) -> Result<()> {
         ensure!(id.starts_with(PREFIX), "invalid MPRIS destination");
-        self.0.with(|bus| {
+        self.session.with(|bus| {
             let method = match action {
                 MediaAction::PlayPause => "PlayPause",
                 MediaAction::Next => "Next",
@@ -42,6 +47,23 @@ impl Media {
             Ok(())
         })
     }
+}
+
+fn latest(
+    known: &mut HashMap<String, (Player, Misses)>,
+    id: &str,
+    read: Result<Player>,
+) -> Option<Player> {
+    if let Ok(player) = read {
+        known.insert(id.to_owned(), (player.clone(), Misses::default()));
+        return Some(player);
+    }
+    let (player, misses) = known.get_mut(id)?;
+    if misses.tolerate() {
+        return Some(player.clone());
+    }
+    known.remove(id);
+    None
 }
 
 fn properties(bus: &Connection, id: &str) -> Result<Props> {
@@ -200,6 +222,26 @@ fn seek(bus: &Connection, id: &str, ms: u64) -> Result<()> {
 mod tests {
     use super::*;
     use zbus::zvariant::{Str, Value};
+
+    #[test]
+    fn a_silent_player_is_kept_for_three_reads() {
+        let mut known = HashMap::new();
+        let player = Player {
+            id: "a".into(),
+            ..Player::default()
+        };
+        let silent = || Err(anyhow::anyhow!("timed out"));
+        assert_eq!(latest(&mut known, "a", silent()), None);
+        for _ in 0..2 {
+            assert!(latest(&mut known, "a", Ok(player.clone())).is_some());
+            for _ in 0..3 {
+                assert_eq!(latest(&mut known, "a", silent()), Some(player.clone()));
+            }
+        }
+        for _ in 0..2 {
+            assert_eq!(latest(&mut known, "a", silent()), None);
+        }
+    }
 
     #[test]
     fn reads_mpris_variants_and_converts_microseconds() {

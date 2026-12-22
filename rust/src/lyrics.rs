@@ -1,6 +1,9 @@
 use crate::model::Player;
-use anyhow::anyhow;
-use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
+use anyhow::{anyhow, ensure};
+use futures_util::{
+    StreamExt,
+    future::{BoxFuture, FutureExt, Shared, WeakShared},
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -12,6 +15,7 @@ use tokio::task::JoinHandle;
 pub const API: &str = "https://lrclib.net/api";
 pub const TIMEOUT: Duration = Duration::from_secs(8);
 pub const CACHE_MAX: usize = 100;
+const MAX_REPLY: usize = 2 * 1024 * 1024;
 pub const DEBOUNCE: Duration = Duration::from_millis(300);
 pub const USER_AGENT: &str = "tuxthing";
 
@@ -460,7 +464,16 @@ impl Fetch for HttpFetch {
             if status != 200 {
                 return Ok((status, Value::Null));
             }
-            let body = response.bytes().await?;
+            let mut body = Vec::new();
+            let mut chunks = response.bytes_stream();
+            while let Some(chunk) = chunks.next().await {
+                let chunk = chunk?;
+                ensure!(
+                    body.len() + chunk.len() <= MAX_REPLY,
+                    "the reply is too large"
+                );
+                body.extend_from_slice(&chunk);
+            }
             if body.trim_ascii().is_empty() {
                 return Ok((status, Value::Null));
             }
@@ -1380,6 +1393,34 @@ mod tests {
         let requests = server.await.unwrap();
         assert!(requests[0].starts_with("get /api/get?track_name=a+b&duration=3 http/1.1"));
         assert!(requests[0].contains("user-agent: tuxthing\r\n"));
+    }
+
+    #[tokio::test]
+    async fn oversized_replies_are_cut_off_as_errors() {
+        use axum::{Router, body::Body};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counted = sent.clone();
+        let app = Router::new().fallback(move || {
+            let counted = counted.clone();
+            async move {
+                let head =
+                    futures_util::stream::iter(["{\"syncedLyrics\":\"[00:01]x\"}".to_owned()]);
+                let padding = futures_util::stream::iter((0..2048).map(move |_| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    " ".repeat(16 * 1024)
+                }));
+                Body::from_stream(head.chain(padding).map(Ok::<_, std::io::Error>))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}/api", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let fetch = Arc::new(HttpFetch::new(TIMEOUT).unwrap());
+        let lyrics = Lyrics::with_fetch(fetch, &api, CACHE_MAX, TIMEOUT);
+        let found = lyrics.get(&meta("T", "A", "B", Some(100.0))).await;
+        assert_eq!(found.status, Status::Error);
+        assert!(sent.load(Ordering::SeqCst) < 2 * 2048);
     }
 
     const STEP: Duration = Duration::from_millis(20);

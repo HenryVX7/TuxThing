@@ -1,5 +1,5 @@
 %bcond check 1
-%global tag 1.0.0-alpha.2
+%global tag 1.0.0-alpha.3
 
 Name:           tuxthing
 Version:        %{lua: print((rpm.expand("%{tag}"):gsub("-", "~")))}
@@ -105,6 +105,9 @@ udevadm control --reload >/dev/null 2>&1 || :
 
 
 %changelog
+* Tue Dec 22 2026 Henry <github@henrythephan.com> - 1.0.0~alpha.3-1
+- Release 1.0.0-alpha.3
+
 * Sun Dec 20 2026 Henry <github@henrythephan.com> - 1.0.0~alpha.2-1
 - Rename tuxthing-rs to tuxthing; replaces tuxthing-rs and the Python tuxthing
 
