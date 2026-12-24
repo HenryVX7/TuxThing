@@ -4,15 +4,6 @@
 # Runs on the device under supervisord (/etc/supervisor.d/tuxthing-sleepd.conf).
 # POSIX / BusyBox ash only.
 #
-# States:
-#   awake  PC reachable, or unreachable for < SLEEP_AFTER s. When the PC is
-#          reachable we never touch the backlight (the PC dims it itself).
-#   sleep  PC unreachable for >= SLEEP_AFTER s: auto-brightness stopped,
-#          brightness=0 (backlight off).
-#   temp   asleep + input: backlight on for WAKE_FOR s (each input extends it),
-#          then back to sleep.
-#   PC reachable again (from sleep or temp) -> full wake: backlight on, timer reset.
-#
 # Clock: the Car Thing has no battery-backed clock (every power-up starts at
 # 2015-01-01 UTC). Every CLOCK_SAVE_EVERY s the time goes to CLOCK_FILE on the
 # persistent /var; at start, a clock behind the saved value is set to it. The PC
@@ -23,21 +14,25 @@
 # the other system slot when none are left, unless a boot is marked as good. The
 # stock app did that; with it off, this marks each boot once Chromium is up.
 #
+# USB: adbd can exit some minutes after the PC goes away. The kernel then unbinds
+# the USB gadget, and the firmware starts adbd only at boot, so the PC would not
+# see the Car Thing again until a replug. This starts adbd again and binds the
+# gadget. Never unbind a gadget whose adbd runs: that can crash the Car Thing.
+#
 # Every setting can be overridden from the environment (used by host tests).
 
 TUXTHING_PORT="${TUXTHING_PORT:-8780}"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:$TUXTHING_PORT/health}"
 CHECK_EVERY="${CHECK_EVERY:-30}"      # s between PC health checks
 SLEEP_AFTER="${SLEEP_AFTER:-1800}"    # s of PC unreachable before sleeping (0 = never)
+DIM_AFTER="${DIM_AFTER:-600}"
 WAKE_FOR="${WAKE_FOR:-30}"            # s a temporary (input) wake lasts
 TICK="${TICK:-1}"                     # main loop period, s
 WGET_TIMEOUT="${WGET_TIMEOUT:-3}"
 BACKLIGHT_DIR="${BACKLIGHT_DIR:-/sys/class/backlight/aml-bl}"
 INPUT_GLOB="${INPUT_GLOB:-/dev/input/event0 /dev/input/event1 /dev/input/event2 /dev/input/event3}"
-# Bytes per read. evdev rejects reads smaller than one event (EINVAL) and returns
-# as soon as >= 1 event is queued. The Car Thing kernel is aarch64 but userspace is
-# 32-bit, so events are 16 bytes (not 24). 48 is a multiple of both.
-EVENT_SIZE="${EVENT_SIZE:-48}"
+INPUT_QUEUE_BYTES="${INPUT_QUEUE_BYTES:-16384}"
+INPUT_REST="${INPUT_REST:-1}"
 STATE_DIR="${STATE_DIR:-/tmp}"
 BACKLIGHT_PROGRAM="${BACKLIGHT_PROGRAM:-backlight}"   # supervisord ALS program
 CLOCK_FILE="${CLOCK_FILE:-/var/lib/tuxthing/clock}"   # persistent (ext4 /var)
@@ -54,6 +49,12 @@ SLEEPD_BUILD=''
 BOOT_GOOD_AFTER="${BOOT_GOOD_AFTER:-60}"      # s of uptime before a boot counts as good
 MISC_DEVICE="${MISC_DEVICE:-/dev/misc}"       # partition with the A/B slot data
 UPTIME_FILE="${UPTIME_FILE:-/proc/uptime}"
+
+ADBD="${ADBD:-/usr/bin/adbd}"
+ADB_CHECK_EVERY="${ADB_CHECK_EVERY:-15}"      # s between checks that adbd runs
+ADB_ENDPOINTS="${ADB_ENDPOINTS:-/dev/usb-ffs/adb}"
+GADGET_UDC="${GADGET_UDC:-/sys/kernel/config/usb_gadget/g1/UDC}"
+UDC_DIR="${UDC_DIR:-/sys/class/udc}"
 
 INPUT_FLAG="$STATE_DIR/tuxthing-sleepd.input"
 READERS=""
@@ -80,12 +81,17 @@ chosen_level() {
     echo "$v"
 }
 
-dimmed() {
-    v=$(head -c 8 "$BACKLIGHT_DIR/brightness" 2>/dev/null | tr -d ' \n\r')
+dim_or_darker() {
+    v=""
+    { read -r v rest < "$BACKLIGHT_DIR/brightness"; } 2>/dev/null
     case "$v" in
         ''|*[!0-9]*) return 1 ;;
     esac
-    { [ "$v" -ge "$BACKLIGHT_DIM" ] || [ "$v" -eq 0 ]; } && [ "$v" != "$(chosen_level)" ]
+    [ "$v" -ge "$BACKLIGHT_DIM" ] || [ "$v" -eq 0 ]
+}
+
+dimmed() {
+    dim_or_darker && [ "$v" != "$(chosen_level)" ]
 }
 
 bl_on() {
@@ -97,6 +103,12 @@ bl_on() {
         supervisorctl start "$BACKLIGHT_PROGRAM" >/dev/null 2>&1
     fi
     rm -f "$DARK_FLAG"
+}
+
+bl_dim() {
+    supervisorctl stop "$BACKLIGHT_PROGRAM" >/dev/null 2>&1
+    echo 0 > "$BACKLIGHT_DIR/bl_power" 2>/dev/null
+    echo "$BACKLIGHT_DIM" > "$BACKLIGHT_DIR/brightness" 2>/dev/null
 }
 
 bl_off() {
@@ -141,9 +153,15 @@ clock_restore() {
 
 BOOT_FLAG="$STATE_DIR/tuxthing-sleepd.boot-good"   # /tmp is a tmpfs: gone after a reboot
 
+read_uptime() {
+    up=""
+    { read -r up rest < "$UPTIME_FILE"; } 2>/dev/null
+    up=${up%%.*}
+    case "$up" in ''|*[!0-9]*) return 1 ;; esac
+}
+
 mark_boot_good() {
-    up=$(cut -d. -f1 "$UPTIME_FILE" 2>/dev/null)
-    case "$up" in ''|*[!0-9]*) return 0 ;; esac
+    read_uptime || return 0
     [ "$up" -ge "$boot_try_at" ] || return 0
     boot_try_at=$((up + 60))
     supervisorctl status chromium 2>/dev/null | grep -q RUNNING || return 0
@@ -153,6 +171,32 @@ mark_boot_good() {
         log "boot marked as good"
     else
         log "marking the boot as good failed"
+    fi
+}
+
+keep_usb() {
+    read_uptime || return 0
+    [ "$up" -ge "$adb_check_at" ] || return 0
+    adb_check_at=$((up + ADB_CHECK_EVERY))
+    [ -e "$GADGET_UDC" ] || return 0
+    if ! pidof "${ADBD##*/}" >/dev/null 2>&1; then
+        log "adbd is gone; starting it again"
+        # Its own session: supervisord stops this script's whole process group.
+        setsid "$ADBD" </dev/null >/dev/null 2>&1 &
+        tries=0
+        while [ ! -e "$ADB_ENDPOINTS/ep1" ] && [ "$tries" -lt 5 ]; do
+            sleep 1
+            tries=$((tries + 1))
+        done
+    fi
+    # Binding works only once adbd has set up its endpoints.
+    [ -z "$(cat "$GADGET_UDC" 2>/dev/null)" ] && [ -e "$ADB_ENDPOINTS/ep1" ] || return 0
+    udc=$(ls "$UDC_DIR" 2>/dev/null | head -n 1)
+    [ -n "$udc" ] || return 0
+    if (echo "$udc" > "$GADGET_UDC") 2>/dev/null; then
+        log "USB connected again"
+    else
+        log "connecting USB failed"
     fi
 }
 
@@ -171,20 +215,21 @@ cleanup() {
     log "exit: backlight restored"
 }
 
-# One background reader per input device; each event appends to INPUT_FLAG.
 start_reader() {
     (
         dpid=""
         trap '[ -n "$dpid" ] && kill "$dpid" 2>/dev/null; exit 0' TERM INT HUP
         while :; do
-            dd if="$1" bs="$EVENT_SIZE" count=1 of=/dev/null 2>/dev/null &
-            dpid=$!
-            if wait "$dpid"; then
+            while :; do
+                dd bs="$INPUT_QUEUE_BYTES" count=1 of=/dev/null 2>/dev/null <&3 &
+                dpid=$!
+                wait "$dpid" || break
+                dpid=""
                 echo x >> "$INPUT_FLAG"
-            else
-                sleep 5    # device missing / unreadable: don't spin
-            fi
+                sleep "$INPUT_REST"
+            done 2>/dev/null 3< "$1"
             dpid=""
+            sleep 5
         done
     ) &
     READERS="$READERS $!"
@@ -214,11 +259,12 @@ fi
 clock_restore
 
 follow_clock() {
-    t=$(now)
+    t=$(date +%s)
     step=$((t - prev_t))
     if [ "$step" -lt 0 ] || [ "$step" -gt "$CLOCK_JUMP" ]; then
         log "clock stepped by ${step}s"
         last_ok=$((last_ok + step))
+        idle_since=$((idle_since + step))
         [ "$last_check" -gt 0 ] && last_check=$((last_check + step))
         wake_until=$((wake_until + step))
         clock_save
@@ -229,17 +275,20 @@ follow_clock() {
 
 state=awake
 relit=0
+dimmed_here=0
 boot_done=0
 boot_try_at=$BOOT_GOOD_AFTER
 if [ -e "$BOOT_FLAG" ] || ! command -v phb >/dev/null 2>&1; then
     boot_done=1
 fi
+adb_check_at=0
 last_ok=$(now)          # boot counts as "PC seen": sleep only after SLEEP_AFTER
+idle_since=$last_ok
 last_check=0
 wake_until=0
 prev_t=$last_ok
 last_save=$last_ok
-log "started (url=$HEALTH_URL check=${CHECK_EVERY}s sleep_after=${SLEEP_AFTER}s wake_for=${WAKE_FOR}s)"
+log "started (url=$HEALTH_URL check=${CHECK_EVERY}s sleep_after=${SLEEP_AFTER}s dim_after=${DIM_AFTER}s wake_for=${WAKE_FOR}s)"
 
 while :; do
     follow_clock
@@ -250,6 +299,7 @@ while :; do
     fi
 
     [ "$boot_done" = 1 ] || mark_boot_good
+    keep_usb
 
     got_input=0
     if [ -s "$INPUT_FLAG" ]; then
@@ -258,12 +308,20 @@ while :; do
     fi
 
     touched_dim=0
-    if [ "$got_input" = 1 ] && [ "$state" = awake ] && [ "$relit" = 0 ] && dimmed; then
-        touched_dim=1
+    dim_due=0
+    if [ "$got_input" = 1 ]; then
+        idle_since=$t
+        if [ "$state" = awake ] && [ "$relit" = 0 ] && dimmed; then
+            touched_dim=1
+        fi
+    elif [ "$state" = awake ] && [ "$DIM_AFTER" -gt 0 ] && [ $((t - idle_since)) -ge "$DIM_AFTER" ] \
+         && ! dim_or_darker; then
+        dim_due=1
     fi
 
     pc_up=""
-    if [ $((t - last_check)) -ge "$CHECK_EVERY" ] || [ "$touched_dim" = 1 ]; then
+    if [ $((t - last_check)) -ge "$CHECK_EVERY" ] || [ "$dim_due" = 1 ] \
+       || { [ "$touched_dim" = 1 ] && [ "$dimmed_here" = 0 ]; }; then
         last_check=$t
         if pc_reachable; then pc_up=1; else pc_up=0; fi
         follow_clock
@@ -271,10 +329,16 @@ while :; do
 
     if [ "$pc_up" = 1 ]; then
         last_ok=$t
+        idle_since=$t
         relit=0
+        dimmed_here=0
         if [ "$state" != awake ]; then
             log "PC reachable: full wake"
-            bl_on
+            if dim_or_darker && [ "$v" -ne 0 ]; then
+                rm -f "$DARK_FLAG"
+            else
+                bl_on
+            fi
             state=awake
         fi
     elif [ "$state" = awake ]; then
@@ -282,10 +346,18 @@ while :; do
             log "PC unreachable for $((t - last_ok))s: sleeping"
             bl_off
             state=sleep
+            dimmed_here=0
         elif [ "$touched_dim" = 1 ]; then
             log "input: screen on, PC unreachable"
             bl_on
             relit=1
+            dimmed_here=0
+        elif [ "$dim_due" = 1 ] && [ ! -s "$INPUT_FLAG" ]; then
+            log "PC unreachable and no input for $((t - idle_since))s: dimming"
+            bl_dim
+            relit=0
+            dimmed_here=1
+            idle_since=$t
         fi
     elif [ "$state" = sleep ]; then
         if [ "$got_input" = 1 ]; then

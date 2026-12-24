@@ -46,7 +46,7 @@ export type Teams = { league: string; teams: Team[] };
 
 export type Slot = { label: string; command: string };
 
-export type Macros = { slots: Record<string, Slot>; shell: "sh" | "powershell"; path: string };
+export type Macros = { slots: Record<string, Slot>; shell: "sh" | "powershell"; path: string; error?: string; warnings?: string[] };
 
 export type MacroRun = { phase: "started" } | { phase: "failed"; code: number };
 

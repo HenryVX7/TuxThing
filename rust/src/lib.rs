@@ -9,6 +9,8 @@ pub mod lyrics;
 pub mod macros;
 pub mod model;
 pub mod sports;
+#[cfg(any(windows, test))]
+pub mod spotify;
 pub mod upgrade;
 
 #[cfg(target_os = "linux")]

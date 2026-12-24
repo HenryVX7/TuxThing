@@ -1,7 +1,7 @@
 # Maintainer: tuxthing contributors
 
 pkgname=tuxthing-desktop
-_tag=1.0.0-alpha.3
+_tag=1.0.0-alpha.6
 pkgver=${_tag//-/}
 pkgrel=1
 pkgdesc="Status window for the TuxThing Car Thing service (Tauri, WebKitGTK)"

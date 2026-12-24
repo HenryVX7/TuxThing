@@ -56,6 +56,7 @@ pub struct Pass {
     pub listing: Listing,
     pub attached: Vec<String>,
     pub errors: Vec<anyhow::Error>,
+    pub settled: bool,
 }
 
 fn not_ours(serial: &str) -> anyhow::Error {
@@ -95,6 +96,7 @@ pub async fn reconcile(
         .retain(|serial, transport| wanted.contains(serial) && current(serial, transport));
     let mut attached = Vec::new();
     let mut errors = Vec::new();
+    let mut settled = true;
     for serial in wanted {
         if links.bound.contains_key(serial) {
             continue;
@@ -142,11 +144,13 @@ pub async fn reconcile(
                     false
                 }
                 Err(error) => {
+                    settled = false;
                     errors.push(error.context(not_ours(serial)));
                     false
                 }
             },
             Err(error) => {
+                settled = false;
                 errors.push(error);
                 false
             }
@@ -162,6 +166,7 @@ pub async fn reconcile(
         listing,
         attached,
         errors,
+        settled,
     })
 }
 

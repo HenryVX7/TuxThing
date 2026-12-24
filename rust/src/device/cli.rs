@@ -46,7 +46,7 @@ impl Out {
 
 fn timings() -> Timings {
     match config::Settings::load(config::config_path()) {
-        Ok(settings) => Timings::from_settings(&settings.values().device),
+        Ok(settings) => Timings::from_settings(&settings.values().car_thing()),
         Err(_) => Timings::default(),
     }
 }

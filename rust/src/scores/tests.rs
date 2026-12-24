@@ -734,3 +734,22 @@ async fn the_demo_is_on_until_switched_off_and_brings_its_own_logos() {
     choose(Some(true), "");
     games(&mut seat, &["HAR", "CED", "FOX"]).await;
 }
+
+#[tokio::test]
+async fn a_logo_is_twice_its_size_on_the_page_at_most() {
+    let art = Art::with_limits(logo_limits());
+    let mut logo = Vec::new();
+    let mut encoder = png::Encoder::new(&mut logo, 500, 500);
+    encoder.set_color(png::ColorType::Rgba);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&[90; 500 * 500 * 4]).unwrap();
+    writer.finish().unwrap();
+    let image = tuxthing::model::Artwork::inline(logo.into());
+    let key = image.key();
+    art.publish(&tuxthing::model::Player {
+        art: Some(image),
+        ..Default::default()
+    });
+    let (logo, _) = art.get(&key).await.unwrap();
+    assert_eq!(tuxthing::art::dimensions(&logo), Some((300, 300)));
+}

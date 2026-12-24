@@ -10,6 +10,7 @@
   var QUIET_TICK_MS = 1000;
   var LY_CENTER_Y = 185;
   var PAGE_W = 800;
+  var BAR_PX = 300;
   var SLIDE_MS = 320;
   var SLIDE_EASE = 'cubic-bezier(0.215, 0.61, 0.355, 1)';
 
@@ -101,8 +102,8 @@
     last[key] = val;
     node.setAttribute(name, val);
   }
-  function setScale(key, node, frac) {
-    var v = Math.round(frac * 1000) / 1000;
+  function setScale(key, node, frac, steps) {
+    var v = Math.round(frac * steps) / steps;
     if (last[key] === v) return;
     last[key] = v;
     node.style.transform = 'scaleX(' + v + ')';
@@ -211,7 +212,7 @@
     setText('album', el.album, p.album);
     setText('playerName', el.playerName, p.name);
     setClass('np', el.np, 'view st-' + String(p.status).toLowerCase());
-    setScale('bar', el.barFill, m.progress);
+    setScale('bar', el.barFill, m.progress, BAR_PX);
     setText('elapsed', el.elapsed, m.elapsedText);
     setText('total', el.total, m.totalText);
   }
@@ -513,7 +514,7 @@
     setClass('dcPanel', el.dcPanel, s ? (s.localMute ? 'show lmuted' : 'show') : '');
     if (s) {
       setText('dcPName', el.dcPName, s.name);
-      setScale('dcPFill', el.dcPFill, s.frac);
+      setScale('dcPFill', el.dcPFill, s.frac, 1000);
       setText('dcPPct', el.dcPPct, s.percentText);
     }
     renderDiscordControls(d.controls, d.sheet);
@@ -594,13 +595,12 @@
     var row = document.createElement('span');
     row.className = 'sp-row';
     if (r.shift) {
-      row.className += ' shift-' + r.shift.short + '-' + r.digits.length + (r.shift.back ? ' back' : '');
+      row.className += ' shift-' + r.shift.short + '-' + r.digits.length + (r.shift.sameSize ? ' same-size' : '') + (r.shift.back ? ' back' : '');
       runOnce(row, r.shift.ms, r.shift.delay - r.elapsed);
     }
     r.digits.forEach(function (d) {
       if (d.delay === null) {
-        var still = addSpan(row, 'sp-digit', d.to);
-        if (!d.to) addSpan(still, 'sp-room', '0');
+        addSpan(row, 'sp-digit', d.to);
         return;
       }
       var slot = addSpan(row, 'sp-digit');
@@ -616,15 +616,13 @@
 
   function renderScore(key, node, t) {
     var r = t.roll;
-    var digits = r ? r.digits.length : Math.max(t.score.length, t.slots);
-    setClass(key + 'ScoreCls', node, digits > 2 ? 'sp-score wide' : 'sp-score');
-    var shown = r ? 'roll ' + r.turn : t.slots + ' ' + t.score;
+    var digits = r ? r.digits.length : t.score.length;
+    setClass(key + 'ScoreCls', node, t.wide || digits > 2 ? 'sp-score wide' : 'sp-score');
+    var shown = r ? 'roll ' + r.turn : t.score;
     if (last[key + 'Score'] === shown) return;
     last[key + 'Score'] = shown;
     if (!r) {
-      node.textContent = '';
-      if (t.score && t.slots > t.score.length) addSpan(node, 'sp-room', '000'.slice(t.score.length));
-      node.appendChild(document.createTextNode(t.score));
+      node.textContent = t.score;
       return;
     }
     buildRoll(node, r);
@@ -837,10 +835,11 @@
     }
     var wasDragging = pg.dragging;
     pg.dragging = false;
-    if (m.page !== pg.shown) {
-      if (pg.anim && pg.anim.to === m.page) return;
+    var to = m.clockAuto ? 'nowplaying' : m.page;
+    if (to !== pg.shown) {
+      if (pg.anim && pg.anim.to === to) return;
       if (pg.anim) finishSlide();
-      if (m.page !== pg.shown) startSlide(m.page, m.pageDir || CTP.pageDirection(pg.shown, m.page, m.pages) || 1);
+      if (to !== pg.shown) startSlide(to, m.pageDir || CTP.pageDirection(pg.shown, to, m.pages) || 1);
     } else if (wasDragging && !pg.anim) {
       if (pg.x !== 0) startSnapBack();
       else if (pg.incoming) { hidePage(pg.incoming); pg.incoming = null; }
@@ -920,7 +919,7 @@
     setClass('vol', el.vol, (v.visible ? 'show' : '') + (v.muted ? ' muted' : ''));
     if (v.visible || last.volLevel === undefined) {
       renderVolSource(v);
-      setScale('volFill', el.volFill, v.level / 100);
+      setScale('volFill', el.volFill, v.level / 100, 100);
       setText('volPct', el.volPct, v.level + '%');
       last.volLevel = v.level;
     }
@@ -945,6 +944,7 @@
   var backoff = 1000;
   var reconnectTimer = null;
   var lastSavedOffset = null;
+  var build = null;
 
   function saveOffset() {
     var off = ctl.getOffset() + nowMs() - Date.now();
@@ -970,9 +970,14 @@
     if (msg.type === 'hello') {
       backoff = 1000;
       failed.clear();
+      if (isDevice && build && msg.build && msg.build !== build) {
+        reloadPage();
+        return;
+      }
+      build = msg.build || build;
     }
     if (!ctl.onMessage(msg, nowMs())) return;
-    if (msg.type === 'hello' || msg.type === 'state') saveOffset();
+    if (msg.type === 'hello' || msg.type === 'state' || msg.type === 'alive') saveOffset();
     flush();
     renderNow();
   }
@@ -1018,6 +1023,13 @@
     };
   }
 
+  function reloadPage() {
+    try {
+      sessionStorage.setItem('ctp.recovery', JSON.stringify(ctl.recoveryState()));
+    } catch (e) {   }
+    location.reload();
+  }
+
   // Probes the page itself, not /health: a forgotten Car Thing gets 403 for it, and
   // reloading would replace the offline page with Chromium's error page.
   function recover() {
@@ -1026,12 +1038,7 @@
     probe.open('HEAD', location.pathname + location.search);
     probe.timeout = 3000;
     probe.onload = function () {
-      if (probe.status === 200 && ctl.recoveryDue(nowMs())) {
-        try {
-          sessionStorage.setItem('ctp.recovery', JSON.stringify(ctl.recoveryState()));
-        } catch (e) {   }
-        location.reload();
-      }
+      if (probe.status === 200 && ctl.recoveryDue(nowMs())) reloadPage();
     };
     probe.send();
   }

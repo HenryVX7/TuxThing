@@ -1366,6 +1366,25 @@ async fn forget_reports_a_keyring_that_kept_the_login() {
 }
 
 #[tokio::test]
+async fn the_status_says_when_the_login_is_not_saved() {
+    let fake = Fake::new().await;
+    let keys = Keys::holding(&good_token(86400.0), false);
+    let h = Harness::with_store(fake.path.clone(), None, GRACE, keys.store())
+        .await
+        .started();
+    until("connected", || h.state() == State::Connected).await;
+    assert_eq!(h.client.status().error, None);
+    keys.lock(true);
+    h.store.set(&good_token(86400.0)).await;
+    let status = h.client.status();
+    assert_eq!(status.state, State::Connected);
+    assert!(status.error.unwrap().contains("could not be saved"));
+    keys.lock(false);
+    h.store.set(&good_token(86400.0)).await;
+    assert_eq!(h.client.status().error, None);
+}
+
+#[tokio::test]
 async fn no_socket_is_no_client() {
     let fake = Fake::new().await;
     let h = Harness::with_store(
@@ -2169,7 +2188,10 @@ mod hub {
     async fn avatars_go_through_the_art_allow_list() {
         let fake = Fake::new().await;
         fake.set(|s| s.channel = default_channel());
-        let art = Art::new();
+        let art = Art::with_limits(crate::art::Limits {
+            allow_max: 4,
+            ..Default::default()
+        });
         let allowed = art.clone();
         let path = fake.path.clone();
         let factory: Factory = Arc::new(move |want, _, avatar| {
@@ -2191,7 +2213,7 @@ mod hub {
         let hub = Hub::new(
             factory,
             no_stores(),
-            Arc::new(move |url| allowed.allow(url)),
+            Arc::new(move |url| allowed.allow_avatar(url)),
             false,
         );
         tokio::task::yield_now().await;
@@ -2204,6 +2226,11 @@ mod hub {
             hub.message()["call"]["participants"][0]["avatarUrl"],
             json!(crate::art::art_path(&url))
         );
+        for track in 0..10 {
+            art.allow(&format!("https://covers.test/{track}")).unwrap();
+        }
+        assert!(art.is_allowed(&url), "still there after many covers");
+        assert!(!art.is_allowed("https://covers.test/0"));
         hub.stop();
     }
 

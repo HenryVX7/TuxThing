@@ -51,7 +51,7 @@ The hub never talks to the OS directly. It depends on four ports, and `__main__.
 
 ## Hardware facts (verified)
 
-- Car Thing browser: **Chromium 69.0.3497.128**, aarch64, 800×480 landscape. JS must be **ES2018 max**: NO `?.`, NO `??`, NO class fields / private fields, NO `globalThis`, NO top-level await, NO ES modules needed (plain `<script>` tags are fine; `type="module"` works in 69 but keep it simple). CSS: no `backdrop-filter`, no `gap` for flexbox (grid `gap` is OK), no `aspect-ratio`, no `inset`. `filter: blur()` is fine.
+- Car Thing browser: **Chromium 69.0.3497.128**, aarch64, 800×480 landscape. JS must be **ES2018 max**: NO `?.`, NO `??`, NO class fields / private fields, NO `globalThis`, NO top-level await, NO ES modules needed (plain `<script>` tags are fine; `type="module"` works in 69 but keep it simple). CSS: no `backdrop-filter`, no `gap` for flexbox (grid `gap` is OK), no `aspect-ratio`, no `inset`. `filter: blur()` is fine. `scripts/check-es2018.js` checks this (v13).
 - Device clock is wrong (shows 2015). Always use server time: client offset = `serverTime - Date.now()` at receipt.
 - Inputs arrive as DOM events:
   - Knob turn → `wheel` events. Direction rule (same as DeskThing's client): if `|deltaX| > |deltaY|`: `deltaX > 0` → UP else DOWN; otherwise `deltaY > 0` → DOWN else UP. One wheel event = one detent = one step. (Exact clockwise sign to be confirmed on hardware; keep the mapping in one place so it can be flipped.)
@@ -87,10 +87,10 @@ The hub never talks to the OS directly. It depends on four ports, and `__main__.
 - **Seek mode**: each knob detent seeks ±5 s **live** (client computes target from extrapolated position, clamps to [0, length], sends `seek_to`, throttled/trailing ~150 ms). Knob press = exit keeping position. Back = revert to the position at entry, then exit. 5 s without turning = exit keeping position. While in seek mode: "Seek" badge, progress bar highlighted. Ignore seek mode if `canSeek` false or no length.
 - **Player selection** (server): follow whichever player most recently entered `Playing`. Button 4 pins the next player in the list (stable order); pin sticks until that player disappears from the bus. Players with no title AND no artist are ignored.
 - **Clock**: full-screen clock view automatically after 30 s with the current player paused/stopped or no player; returns to now-playing when playback starts. M toggles anytime. Small 12-hour clock also shown on now-playing view. 12-hour format, e.g. `3:07 PM`.
-- **Dim**: after 10 min with nothing playing, the device client sends `backlight: dim`; any input or playback starting sends `backlight: on`.
+- **Dim**: after 10 min with nothing playing, the device client sends `backlight: dim`; any input or playback starting sends `backlight: on`. Without the PC the sleep daemon dims the screen (v13).
 - **Wake-only**: when the clock view was shown automatically or the screen is dimmed, the FIRST button press/knob turn only wakes (restore backlight, go to now-playing if auto-clock) and performs no action.
 - **No album art**: show player icon (`/icon/<id>`) on a dark tile; if no icon, the player's name in large text on a dark tile.
-- **Disconnected** (WebSocket down): keep clock running (using last known offset, persisted in localStorage), show a "Waiting for PC" badge, reconnect with backoff (1 s → 5 s max).
+- **Disconnected** (WebSocket down): keep the clock running (last known offset, persisted in localStorage), show a "Disconnected" badge, reconnect with backoff (1 s → 5 s max). A song on Now Playing gives way to the clock (v13).
 - Layout 800×480: big square album art left (~400px), right column: title (large, 2 lines max, ellipsis), artist, album, progress bar with elapsed/total, play/pause icon, player name, small clock in a corner. Background: same album art, `filter: blur(40px) brightness(0.35)`, scaled to cover. Volume overlay (bar + percentage, muted icon) appears while turning and fades out ~1.5 s after the last detent.
 
 ## WebSocket protocol (`/ws`, JSON text frames)
@@ -121,7 +121,7 @@ Rust service (`rust/src/web.rs`):
 
 ### Server → client
 ```jsonc
-{"type": "hello", "serverTime": 1797444437563,
+{"type": "hello", "build": "<16 hex>", "serverTime": 1797444437563,   // build: v13, sign of life
  "config": {"volumeStep": 2, "seekStepMs": 5000, "longPressMs": 600,
             "autoClockMs": 30000, "dimMs": 600000, "seekIdleMs": 5000}}
 
@@ -140,13 +140,17 @@ Rust service (`rust/src/web.rs`):
    "lengthMs": 239314 | null,
    "positionMs": 175631, "positionAt": 1797444437563, "rate": 1.0,  // extrapolate when Playing
    "canSeek": true, "canGoNext": true, "canGoPrevious": true, "canPlayPause": true
- }}
+ },
+ "audioAvailable": true}                  // false: the volume is not known (v13)
+
+{"type": "alive", "serverTime": 1797444437563, "tzOffsetMinutes": 60}  // no `state` for 10 s (v13)
 ```
-- Server sends `state` on: connect (after hello), any MPRIS change (metadata, status, Seeked, player added/removed), any volume change (from `pactl subscribe` sink/server events or our own steps), pin change. Debounce bursts ~50 ms. Also a periodic `state` every 5 s (refreshes position).
+- Server sends `state` after `hello` and when something in it changed: player, pin, volume, microphone, icon. v13 lists the exceptions. Player positions don't count as a change while they run as expected.
+- A player's name, title, artist and album are cut at 300 characters, with "…" after the cut.
 - **Volume correctness**: server processes `volume_step` messages strictly in order (single asyncio queue), runs `wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ N%+|-` (and `wpctl set-mute @DEFAULT_AUDIO_SINK@ 0` when stepping up while muted), re-reads the level, then sends `state` with the updated `volumeAck` for that connection. Client display = `state.volume.level + sum(steps of pending ids > volumeAck) * volumeStep`, clamped 0..100. Pending entries with id ≤ volumeAck are dropped. This makes the knob drift-free.
 - Seeking: MPRIS `SetPosition(trackid, pos_us)` (trackid from `mpris:trackid`); fall back to `Seek(offset_us)` if no trackid. The new position is applied optimistically; a `Seeked` signal, if the player sends one, corrects it.
 - MPRIS position: `Position` never emits `PropertiesChanged`, so the watcher re-reads it whenever `PlaybackStatus`, `Metadata` or `Rate` changes. Before applying a status or rate change it extrapolates the old position up to now, so the new base stays right. MPRIS has no `CanPlayPause`: `canPlayPause` is true when the player can play or pause.
-- `/art?u=` only serves URLs equal to an artUrl currently/previously (LRU ~50) reported by a player (no open proxy / arbitrary file read). Supports `http(s)://` (fetch, cache in memory, LRU) and `file://`.
+- `/art?u=` only serves URLs equal to an artUrl currently/previously (LRU ~50) reported by a player (no open proxy / arbitrary file read). Supports `http(s)://` (fetch, cache in memory, LRU) and `file://`. Discord avatars have their own list of 200. JPEG and PNG images with a side over 800 px are handed out as PNGs of 800 px on the longer side; other formats, CMYK JPEGs, animated PNGs and images that can't be decoded go out unchanged.
 - `/icon/<id>`: resolve MPRIS `DesktopEntry` → `<entry>.desktop` in XDG data dirs (incl. flatpak exports) → `Icon=` → absolute path, or icon-theme lookup (hicolor + current theme, prefer largest png ≤ 512 or scalable svg; also `/usr/share/pixmaps`). 404 if none.
 
 ## Module ownership (parallel work — only touch your files)
@@ -196,13 +200,15 @@ CLI (A's `__main__`): `python -m tuxthing` (serve) · `python -m tuxthing instal
   command = "discord"
   ```
   Slots "1", "3", "4". Reload when mtime changes (check on each macro request + every 5 s).
+  A file that can't be read leaves the macros loaded before it in use, and `macros.get` returns the `error`. A save then
+  first keeps that file as `macros.toml.bak`; if the copy fails, nothing is saved.
 - Client → `{"type":"macro","slot":1}`. Server runs `sh -c <command>` detached (own process group, stdin/stdout/stderr to DEVNULL, cwd $HOME), replies to that conn `{"type":"macro_result","slot":1,"label":"Open Discord","phase":"started"}`; if it exits non-zero within 10 s → `{"type":"macro_result",...,"phase":"failed","code":N}`. Unconfigured slot → `{"type":"toast","text":"Macro 1 not set"}`. UI toasts "▶ label" / "✗ label failed".
 
 ### Subscriptions (on-demand data)
 - Client → `{"type":"subscribe","topics":["lyrics"]}` (replaces that connection's topic set; sent after every hello, `[]` when the lyrics page is turned off). Topic: `"lyrics"`. Subscribing again retries a failed lookup; the client does that when the page is opened after an error.
 
 ### Lyrics (only fetched while some connection subscribes to "lyrics")
-- Source: `GET https://lrclib.net/api/get?track_name=&artist_name=&album_name=&duration=<s>` (User-Agent `tuxthing`), fallback `GET https://lrclib.net/api/search?track_name=&artist_name=` picking the best match with `syncedLyrics`. **Synced only** (`syncedLyrics` LRC → parse `[mm:ss.xx]` tags, multiple tags per line allowed, skip empty/metadata lines). In-memory LRU cache (~100 tracks, including "none" results). No disk cache. Timeouts 8 s.
+- Source: `GET https://lrclib.net/api/get?track_name=&artist_name=&album_name=&duration=<s>` (User-Agent `tuxthing`), fallback `GET https://lrclib.net/api/search?track_name=&artist_name=` picking the best match with `syncedLyrics`. **Synced only** (`syncedLyrics` LRC → parse `[mm:ss.xx]` tags, multiple tags per line allowed, skip empty/metadata lines). In-memory LRU cache (~100 tracks, including "none" results). No disk cache. Timeouts 8 s. Lyrics over a limit count as an error and are not cached: 500 times on one line, 1000 characters per line, 5000 lines, or 256 KB of text with repeated lines counted each time.
 - Server → subscribed conns, on subscribe and on current-track change while subscribed:
   `{"type":"lyrics","trackKey":"<player id>|<title>|<artist>","status":"loading"|"ok"|"none"|"error","lines":[{"t":12340,"text":"..."}]}` (`lines` only when ok; `t` = ms). Client picks the current line from the extrapolated position (same as progress bar).
 - The lyrics page is only in the carousel while the current track has synced lyrics (or the lookup failed, so it can be retried). While loading it stays if it is on screen and is hidden otherwise. When it goes away under the user, Now Playing is shown, and lyrics come back with the next track that has them unless the user changed page or is seeking.
@@ -255,7 +261,7 @@ step_s = 5               # knob seek mode step (1..30)
 idle_s = 5
 [idle]
 auto_clock_s = 30        # 0 = never
-dim_min = 10             # 0 = never
+dim_min = 10             # 0 = never; the sleep daemon uses it too while the PC is away (v13)
 [device]
 sleep_after_min = 30     # PC unreachable → backlight off (device-side ctp sleep daemon)
 wake_for_s = 30
@@ -265,7 +271,7 @@ match = ""               # "" = system default input; else substring of the sour
 lyrics = true            # false = lyrics page hidden, never contacts lrclib
 ```
 - Live apply: changes take effect without restart. Device clients get the new client config by a fresh
-  `hello` (server re-sends hello to all conns). Changing `[device]` values re-pushes the sleep daemon
+  `hello` (server re-sends hello to all conns). Changing `dim_min`, `sleep_after_min` or `wake_for_s` re-pushes the sleep daemon
   (agent B's `device.install_sleepd(port, sleep_after_s, wake_for_s)`).
 - `hello.config` gains `pages` (e.g. `["nowplaying","lyrics"]` minus disabled features).
 - First start: if config.toml doesn't exist, write it with defaults (`[mic] match = ""`, the system default input).
@@ -390,7 +396,8 @@ maps a CDN URL to what the Car Thing loads (Hub passes one that allows it in Art
 ```
 `channel` is only set for `kind: "server"` (never show private chat titles). Participant order is
 join order and stable. `status: "off"` whenever the feature is disabled or not connected. Speaking
-updates must leave the server immediately (no broadcast debounce); target ≤ 250 ms end to end.
+updates leave the server at once when nothing was sent in the last 50 ms; changes within those 50 ms
+go out together at their end. Target ≤ 250 ms end to end.
 
 ### Car Thing page (owner: agent C)
 - Page `discord` is appended to the swipe order only while `call` is non-null or `status` is
@@ -418,7 +425,7 @@ updates must leave the server immediately (no broadcast debounce); target ≤ 25
 - More than 6 people: tiles keep their slots; touch arrows (3/4 down the screen, clear of the knob) page the roster (the group slides out toward the arrow and the next slides in); a strip names speakers
   who are on another roster page.
 - `reconnecting`: clear names, show "Reconnecting to Discord…".
-- While the Discord page is shown during a call: no auto-dim. Other pages keep their timers.
+- While the Discord page is shown during a call: no auto-dim (until the PC goes away, v13). Other pages keep their timers.
 - Song changes (new title, artist or player) while the Discord page is shown: a Discord-dark pill
   "♫ Title · Artist" for 4 s. It drops in from the top edge (over the call header, clear of the
   clock) and slides back up when it leaves. Never on other pages.
@@ -526,7 +533,7 @@ firmware: no loader, no sleep daemon, superbird/swupdate/bluetoothd running.
   (it may have switched system slots); TuxThing reinstalled it". A failure logs the error class and
   waits for the next attach. Unknown serials are never installed on.
 - `[device] auto_repair = true` (bool) turns it off; Settings shows it under Clock & dimming. Changing
-  it doesn't re-push the sleep daemon (only `sleep_after_min` / `wake_for_s` do).
+  it doesn't re-push the sleep daemon (only `dim_min`, `sleep_after_min` and `wake_for_s` do).
 - `tuxthing doctor`: loader missing + a stock daemon running → "The Car Thing is running its stock
   Spotify software again (system slot _b)" with the fix (`tuxthing setup --device-only` or
   Settings → System → Reinstall loader). The slot comes from `/proc/cmdline` (`_a` / `_b` only).
@@ -563,6 +570,10 @@ The Car Thing has no battery-backed clock: every power-up starts at 2015-01-01 0
 
 The bootloader (`spsgsb/uboot`, `common/cmd_bootctl_avb.c`) takes one try and clears the success mark on every boot, and fails over to the other system slot, with 7 new tries, once none are left. The stock app marked each boot as successful. TuxThing turns that app off, so `tuxthing-sleepd` runs `phb -r 1 /dev/misc` once per boot, after 60 s of uptime and only while `chromium` is RUNNING. A boot that never gets there still counts against the slot. `phb` leaves the CRC of the slot data stale; that bootloader doesn't check it and writes a new one on the next boot.
 
+### USB after a long time without a PC
+
+On a hub that stays powered, `adbd` on the Car Thing exited about 20 minutes after its last contact with the PC (measured twice on 2026-12-22: 1219 s and 1221 s; why is not known). The kernel then unbinds the USB gadget, and the firmware starts `adbd` only at boot, so the PC saw nothing until a replug. `tuxthing-sleepd` checks every 15 s of uptime, starts a missing `adbd` in its own session, waits for its endpoints (`/dev/usb-ffs/adb/ep1`) and writes the controller name to the gadget's `UDC`. It never unbinds a gadget: binding without `adbd` fails with ENODEV, and unbinding under a running `adbd` was followed by a crash of the Car Thing.
+
 ## v12: sports page (user-approved)
 
 Live scores for followed teams in the NFL, NBA, MLB, NHL, MLS and WNBA, from ESPN's public scoreboards. Off until chosen (`[features] sports`, like lyrics); while off, ESPN is never contacted. The service side is in `docs/plans/rust-pilot.md`, Sports.
@@ -572,12 +583,13 @@ Live scores for followed teams in the NFL, NBA, MLB, NHL, MLS and WNBA, from ESP
 - Only games of followed teams (`[sports] teams`, for example `"nfl/kc, nba/lal"`, most important first, 30 at most) appear, preseason and exhibition games included.
 - A game is in its window from 30 minutes before its start until 15 minutes after the service saw it final. A delayed, postponed or suspended game stays for up to an hour with that status, then leaves until play resumes. The service stops looking 36 hours after the original start.
 - When the source fails, the last score stays with `staleSince` set, and the game leaves after 5 minutes. A score counts as current only if ESPN was asked for it at most 90 s ago (30 s while the source is failing), measured by the longer of the PC clock and the machine's uptime, so a clock that is set back or jumps ahead never keeps an old score up as live.
+- While a league's scoreboards fail during a game, ESPN is asked for them at growing intervals, up to 60 seconds, so a score is back within about a minute of the end of an outage. Only when ESPN refuses (it answers 403 or 429) or names a wait itself can the interval grow to 5 minutes.
 - The page is in the carousel (`nowplaying`, `lyrics`, `sports`, `discord`) exactly while the last `sports` message has a game. The screen never switches to it by itself, and no other page shows a banner. When it leaves while on screen, Now Playing shows.
 - One game fills the page; a vertical swipe moves to the next or previous game in followed order and wraps. `SPORTS_TAP_CYCLES` in `web/controls.js` (off) makes a tap do the same. The knob and buttons keep their meaning.
 - Away team left, home team right. Each side's colour glows in from its edge, darkened by the page so white text reads. Scores sit beside the logos; both look the same during play, and after a final with a winner the loser's dims. When a score changes while its game is on screen, the digits that change roll like a mechanical scoreboard: the old digit scrolls up out of a window one digit tall and the new one scrolls in from below, units first, 120 ms apart, in under a second. A correction downward rolls down. Nothing rolls when the page opens, the game changes or a score is refreshed unchanged.
 - One situation line: NFL down, distance and spot with a possession marker; MLB count and last play with a bases diamond and outs; elsewhere the last play, or the last goal or card in MLS.
 - Line score: when a game has no situation line to show (halftime, between periods, a delay, after the final), a small table takes its place with each side's points per quarter, period, inning or half, and runs, hits and errors for MLB. The columns cover the regulation length from the start, with blanks for parts not played yet; overtime, a shootout and extra innings are added as they happen, and with more than 16 columns the first ones are dropped. The service sends `lineScore` only when its columns add up to the score, so a line score never contradicts the score above it. MLS has no values per half from ESPN; they are counted from the goal list.
-- NBA and WNBA scores always stand in three fixed places, so a score passing 99 rolls a new digit in without moving the others.
+- NBA and WNBA scores always use the three-digit size, centred in their space, so a score passing 99 moves over by half a digit without shrinking.
 - Pregame: the start time in the format of the idle clock, each team's record and the channel.
 - Idle clock: one line under the date for a followed game. In play or delayed with a score on both sides, it shows both logos and scores, the period and the clock; before the start, both logos and the start time. Several such games take turns every 10 seconds. Dimming and sleep are unchanged.
 - When the page loses the PC, scores grey after 15 s and games leave after 5 minutes.
@@ -613,3 +625,43 @@ Live scores for followed teams in the NFL, NBA, MLB, NHL, MLS and WNBA, from ESP
 ### HTTP
 
 `GET /sports/logo/<league>/<abbr>` serves a team's logo from ESPN, kept in memory, with the guards and headers of `/art`. It answers 404 for a team that is in no current game and no loaded team list, for an opponent ESPN's team list doesn't contain (that side has `logoUrl: null`), and while sports is off. In demo mode it serves the fictional logos of the demo's own teams and answers 404 for every other team.
+
+## v13: sign of life, unknown audio, and the PC going away
+
+Owner decisions: the clock after a lost connection and the stepped blink of the Disconnected dot (2026-12-23), and dimming while the PC is away (2026-12-24).
+
+### Sign of life
+
+- The service sends an `alive` on a connection that had no `state` and no `alive` for 10 s. Other messages, such as Discord updates, don't count. When the last `state` is a minute old it sends a `state` instead. Both carry the PC's clock and time zone, and the page takes its time from each, so a message it handled late puts the clock, the position and the lyrics off for about 10 s at most.
+- On the Car Thing, the page reloads itself after 30 s without a `hello`, `state` or `alive`, or when the connection has been down for 15 s. It first checks that the page would load.
+- `hello` carries `build`, a hash of the page's files in the service. When a later `hello` has another one, the service was updated, and the page on the Car Thing reloads itself.
+- A position gets a new `positionAt` only when it is more than 100 ms from the expected one, or when the status, rate or length changed.
+- While the user seeks and for 1.5 s after the last `seek_to`, the page shows its own position. It remembers the last position the service reported and shows that one a second later, so a seek the player refused, or that landed elsewhere, is corrected without another `state`, and a player that answers within 2.5 s never takes the bar back first.
+- A `state` without a change comes as the answer to a `hello` and to a `volume_step`, and once a minute as above. A player that says Playing while its position stands still gets one every second.
+
+### Unknown audio
+
+- The service keeps the last volume through three failed reads in a row. After the next one it sends `audioAvailable: false`. It also does so between a change of player and the first read of the new player's volume, and from the moment the first page connects until the volume is read again: nobody read it while no page was there. The first `state` waits up to 1 s for that read.
+- With `audioAvailable: false`, `volume` and `mic` hold the last known values. If no volume was ever read, `volume` has `muted: false` and `null` in every other field.
+- When the volume can be read but the microphone fails more than three times in a row, `mic.present` turns false.
+- On `audioAvailable: false` the page keeps the volume it last showed and doesn't open the overlay. `mic` still counts. The overlay stays closed until a volume was read, also when the knob turns, and the first volume after a connection doesn't open it by itself.
+
+### When the PC goes away
+
+- 15 s after the connection drops, a playing song counts as stopped and its position stands still. On Now Playing the clock follows after the usual 30 s (`auto_clock_s`), so about 45 s after the loss. If the connection returns within 15 s, the song plays on. The next `state` shows the real player again.
+- A Discord call gives way to the clock after the same 45 s. A touch, button or turn shows it again for 30 s. If the service reports the call within a minute of the new connection, it is on screen again, also after the page has reloaded itself, unless the user chose another page.
+- Lyrics stay on screen. Sports keeps its own rule (v12).
+- The page can't dim the backlight without the PC, because the service does that over adb. `tuxthing-sleepd` does it instead, see below. When the PC is back, the page sets the backlight.
+- The Disconnected dot blinks in three steps over 4 s, on the page and on the loader page. A smooth fade is drawn 60 times a second for as long as the PC is gone.
+
+### Sleep daemon
+
+- Awake: the PC answers, or it has been away for less than `sleep_after_min`. After `dim_min` without the PC and without input, the daemon stops the light sensor and sets the dim level. It checks for the PC right before that, and leaves a screen alone that is as dark or darker already.
+- Input brightens the dimmed screen and starts the `dim_min` again.
+- Asleep: the backlight is off, `sleep_after_min` after the last contact with the PC, with or without input in between. Input lights the screen for `wake_for_s`, and more input extends that. When the PC answers again, the screen goes on, unless the page has dimmed it by then because nothing plays.
+- The page sets the backlight on every new connection, and also when the service speaks again after 30 s of silence on the same one, because the daemon may have dimmed the screen in between.
+- The daemon looks at each input device at most once a second, so it can see a touch that follows another one up to a second late.
+
+### Page check
+
+`scripts/check-es2018.js` parses the scripts in `web/` and the loader as ES2018 with acorn (`npm ci --prefix scripts`). It also refuses interfaces and CSS that Chromium 69 lacks: properties, functions, units, selectors, at-rules, nested rules, and `gap` outside a grid. It reports the first syntax error of each script, wants `display: grid` in a rule with the same selector as the `gap`, and doesn't see an interface reached through a variable or destructuring.

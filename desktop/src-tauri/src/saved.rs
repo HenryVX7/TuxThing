@@ -7,11 +7,12 @@ use std::{
 #[cfg(windows)]
 pub const DELETE: &str = "--delete-data";
 const LOGIN: &str = "TuxThing Discord login (";
-const CONFIG_FILES: [&str; 5] = [
+const CONFIG_FILES: [&str; 6] = [
     "config.toml",
     "config.toml.bak",
     "config.toml.tmp",
     "macros.toml",
+    "macros.toml.bak",
     "macros.toml.tmp",
 ];
 const STATE_FILES: [&str; 5] = [
@@ -173,6 +174,7 @@ mod tests {
             "Roaming/tuxthing/config.toml",
             "Roaming/tuxthing/config.toml.bak",
             "Roaming/tuxthing/macros.toml",
+            "Roaming/tuxthing/macros.toml.bak",
             "Local/tuxthing/enrolled-devices.json",
             "Local/tuxthing/pending-installs.json",
             "Local/tuxthing/state.lock",

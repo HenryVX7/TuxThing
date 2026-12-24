@@ -14,13 +14,13 @@ A version with a suffix (`1.0.0-alpha.2`) becomes a GitHub pre-release; a plain 
    git push --atomic origin main vX.Y.Z-alpha.N
    ```
 
-   `--tag` scans the tree, bumps the version, commits and tags. It needs the public identity and `.release-denylist` from [One-time setup](#one-time-setup), steps 3 and 4, and nothing else from that list.
+   `--tag` scans the tree, checks the dependencies for advisories and licences, bumps the version, commits and tags. When the check finds something it stops before the tag, so the version stays free. It needs the public identity and `.release-denylist` from [One-time setup](#one-time-setup), steps 3 and 4, and `cargo` and `npm`. `cargo-deny` is downloaded to `~/.cache/tuxthing` the first time, unless the version in `ci/cargo-deny.sh` is installed.
 
 2. Wait for the tag's pipeline. It runs every check and builds the Linux files, the Arch and Fedora packages and the signed Windows installer. `gitlab-release` puts them on the GitLab release, so you can install them before anyone else does.
 
 3. Start `github-release` in that pipeline. It checks and scans the files, commits the tag's tree onto GitHub's `main` and creates the GitHub release. `copr` follows by itself and builds both Fedora packages.
 
-If `github-release` or `copr` fails, fix the cause and retry the job. It continues where it stopped.
+If `github-release` or `copr` fails, fix the cause and retry the job. It continues where it stopped. When the cause is in the repository, retrying does not help, because the tag keeps its commit: fix it on `main` and release the next version.
 
 `github-release` stops when someone edited GitHub's `main` directly and `main` here never had that edit, because publishing would undo it. It prints the edit. Commit it to `main` as it is, and release again. You can reword it in a later commit.
 
@@ -61,13 +61,15 @@ What runs when:
 | Pipeline | Jobs |
 |---|---|
 | Merge request | The checks below. Each one is skipped only when nothing it builds from has changed. |
-| Push to `main`, or a pipeline started from the web UI or the API | Every check |
+| Push to `main` that changes more than docs | Every check |
+| Push to `main` that only changes docs: `docs/`, or a file at the top such as `README.md` | Nothing |
+| Started from the web UI or the API | Every check |
 | Tag `vX.Y.Z` or `vX.Y.Z-pre` | Every check, then the release jobs |
 | Branch push without a merge request, or any other tag | Nothing |
 
 Checks:
 
-- `web`: the `web/` Node tests and `scripts/check-es2018.js`.
+- `web`: `npm ci --prefix scripts`, the `web/` Node tests and `scripts/check-es2018.js`.
 - `rust`: `cargo fmt --check`, `clippy -D warnings`, `cargo test` and `cargo build` in `rust/`.
 - `rust-e2e`: `rust/tests/pilot.mjs` and `mpris.mjs` against the binary from `rust`, with `dbus-daemon`. It fails if a real `adb` is on `PATH`.
 - `desktop-web`: `npm ci`, `npm run check` and `npm run build` in `desktop/`.
@@ -75,24 +77,41 @@ Checks:
 - `release-script`: `ci/release.test.mjs` runs `scripts/release.sh` against local repositories with fake `gh`, `curl`, build and signing tools. It covers a publish, each refusal and each partial failure, and contacts no real remote.
 - `desktop-tauri`: fmt, clippy and `cargo test` in `desktop/src-tauri`, with the WebKitGTK 4.1 and gtk-layer-shell dev packages. It uses `desktop/dist` from `desktop-web`.
 - `windows-cross`: `clippy -D warnings` for `x86_64-pc-windows-gnu` on both crates, with mingw-w64.
+- `cargo-deny`: `cargo deny check advisories licenses` for both `Cargo.lock` files, with the licences `deny.toml` allows.
+- `npm-audit`: `npm audit --omit=dev` in `desktop/`.
 
-The desktop jobs also run when `rust/` changes, because the desktop crate compiles `rust/src/admin.rs`. The Rust jobs also run when `web/` or `device/` changes, because the binary embeds those files. A merge request that changes `scripts/release.sh`, `packaging/` or `ci/` also runs `release-script` and `release-artefacts`. When it changes `packaging/`, it gets the Arch and Fedora package jobs as manual jobs.
+`cargo-deny` and `npm-audit` only warn on merge requests and `main`. On a tag they must pass, so `scripts/release.sh` runs both before it tags. When one reports something, update the package. If there is no fixed version and the problem does not reach TuxThing, add the advisory's ID with a reason to `ignore` under `[advisories]` in `deny.toml`. Allow a new licence there only after reading what it asks of a shipped binary.
+
+The desktop jobs also run when `rust/` changes, because the desktop crate compiles `rust/src/admin.rs`. The Rust jobs also run when `web/` or `device/` changes, because the binary embeds those files. `desktop-ui` runs only for `desktop/` and `.gitlab-ci.yml`. A merge request that changes `scripts/release.sh`, `packaging/` or `ci/` also runs `release-script`; `release-artefacts` runs for `scripts/release.sh`, `packaging/` and the scripts in `ci/` that it or the package jobs call. When it changes `packaging/`, it gets the Arch and Fedora package jobs as manual jobs.
 
 Release jobs, on a tag:
 
 - `release-artefacts`: `scripts/release.sh --artefacts` builds the source tarball, the vendored crates, the Linux binary tarball and `SHA256SUMS`, and runs `smoke.sh`. First, `ci/release-version.sh` checks that the tag matches the version in `rust/Cargo.toml`, `desktop/` and the package files.
-- `arch-packages`: builds `tuxthing` and `tuxthing-desktop` with `makepkg` in `archlinux:latest`, running `check()`. It then installs both and runs namcap, which only reports.
-- `fedora-packages`: builds both RPMs with `rpmbuild` in `fedora:latest`. The service builds from the vendored tarball and the desktop package downloads what it needs. The job then installs both with `dnf` and runs rpmlint, which only reports.
+- `rust-e2e-release`: the `rust-e2e` tests again, against the binary in that Linux tarball.
+- `arch-packages`: builds `tuxthing` and `tuxthing-desktop` with `makepkg` on Arch Linux, running `check()`. It then installs both and runs namcap, which only reports.
+- `fedora-packages`: builds both RPMs with `rpmbuild` on Fedora. The service builds from the vendored tarball and the desktop package downloads what it needs. The job then installs both with `dnf` and runs rpmlint, which only reports.
 - Both package jobs run `systemd-analyze --user verify` on the installed units.
 - `windows-build`: compiles the service and the desktop app for Windows on Linux, with `cargo-xwin` (Microsoft's SDK libraries and LLVM's linker).
-- `windows-installer`: bundles those two programs with NSIS and signs every program, plugin and the installer with `osslsigncode`. On a tag it fails without the key, or with a key other than the documented one. Anywhere else the result is unsigned, named `-unsigned.exe`, for testing.
+- `windows-installer`: bundles those two programs with NSIS. On a tag it signs every program, plugin and the installer with `osslsigncode`, and fails without the key or with a key other than the documented one. Anywhere else the result is unsigned, named `-unsigned.exe`, for testing.
 - `gitlab-release`: runs after every other job has passed. It uploads the artefacts, the packages, the installer and `PACKAGES.SHA256SUMS` to the generic package `tuxthing/X.Y.Z` in the GitLab package registry, then creates the GitLab release for the tag with links to those files. GitLab has no pre-release flag, so a suffixed version is named "TuxThing vX.Y.Z-pre (pre-release)". If the job is run again after the release exists, it fails. Delete the release first.
 - `github-release`: started by hand. `ci/github-release.sh` prepares the clone and runs `scripts/release.sh --publish --in-ci`.
 - `copr`: runs after `github-release`. `ci/copr.sh` points both COPR packages at the tag and builds them.
 
 A merge request that changes the installer scripts or settings also runs the two Windows jobs. On any other merge request that touches the apps, start `windows-build` by hand to get an unsigned installer to test.
 
-To try the release jobs without a tag, start a pipeline on a branch with the variable `RELEASE_TEST=true`, from *Build › Pipelines › New pipeline* or the API. `gitlab-release` then only prints what it would upload and release.
+To try the release jobs without a tag, start a pipeline on a branch with the variable `RELEASE_TEST=true`, from *Build › Pipelines › New pipeline* or the API. The installer is unsigned, and `gitlab-release` only prints what it would upload and release.
+
+### Images and tools
+
+`.gitlab-ci.yml` names every image with its version, most of them under `variables`. Nothing updates them by itself: change the version in a merge request, and for `ARCH_IMAGE` or `FEDORA_IMAGE` start the manual package jobs in it or a `RELEASE_TEST` pipeline before the next tag.
+
+- `FEDORA_IMAGE` decides which Fedora the RPMs on the GitLab release are for. Move it when a new Fedora is out. `dnf` still installs that Fedora's current updates.
+- `ARCH_IMAGE` is only the starting point: `pacman -Syu` brings it up to date in the job, because packages for Arch must be built against its current libraries. So the compiler there can still change between two releases. Move the image when `pacman` no longer trusts new signatures, or every few months.
+- `ci/cargo-deny.sh` and `ci/windows-build.sh` name the versions of `cargo-deny` and `cargo-xwin`. The first also has the download's SHA-256.
+
+### Caches
+
+Merge requests only read the job caches (`CACHE_POLICY: pull`); pipelines for `main` and tags write them. A merge request that changes a lock file therefore compiles from nothing until it is merged. `windows-build` reads no cache on a tag, because its result gets signed, nor in a `RELEASE_TEST` pipeline on `main`, which tries the same build. It writes a new one for merge requests. The release files and the Linux packages use no cache at all.
 
 ### RELEASE_DENYLIST
 

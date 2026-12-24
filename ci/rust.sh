@@ -4,6 +4,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 if ((EUID == 0)); then
   rustup component add rustfmt clippy
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends busybox >/dev/null
   exec ci/as-builder.sh "$0" "$@"
 fi
 

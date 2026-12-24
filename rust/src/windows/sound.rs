@@ -1,9 +1,9 @@
 use super::{Apartment, Owned, stem};
-use crate::model::{Audio, AudioAction, AudioPrefs, Input, Player};
-use anyhow::{Context, Result};
+use crate::model::{AudioAction, AudioPrefs, Input, Mic, Output, Player, Reading, reads_mic};
+use anyhow::Result;
 use std::ptr::null;
 use windows::Win32::{
-    Foundation::{PROPERTYKEY, S_OK},
+    Foundation::{ERROR_NOT_FOUND, PROPERTYKEY, S_OK},
     Media::Audio::{
         AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE,
         Endpoints::IAudioEndpointVolume, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
@@ -62,28 +62,31 @@ fn captures(devices: &IMMDeviceEnumerator) -> Result<Vec<IMMDevice>> {
     }
 }
 
-fn chosen_capture(devices: &IMMDeviceEnumerator, prefs: &AudioPrefs) -> Result<IMMDevice> {
+fn chosen_capture(devices: &IMMDeviceEnumerator, prefs: &AudioPrefs) -> Result<Option<IMMDevice>> {
     if prefs.mic_match.trim().is_empty() {
-        return Ok(unsafe { devices.GetDefaultAudioEndpoint(eCapture, eConsole)? });
+        return match unsafe { devices.GetDefaultAudioEndpoint(eCapture, eConsole) } {
+            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => Ok(None),
+            device => Ok(Some(device?)),
+        };
     }
-    captures(devices)?
+    Ok(captures(devices)?
         .into_iter()
-        .find(|device| prefs.mic_matches([friendly_name(device).as_str()]))
-        .context("selected input unavailable")
+        .find(|device| prefs.mic_matches([friendly_name(device).as_str()])))
 }
 
-fn microphone(
-    devices: &IMMDeviceEnumerator,
-    prefs: &AudioPrefs,
-    toggle: bool,
-) -> Result<(String, bool)> {
-    let device = chosen_capture(devices, prefs)?;
+fn microphone(devices: &IMMDeviceEnumerator, prefs: &AudioPrefs, toggle: bool) -> Result<Mic> {
+    let Some(device) = chosen_capture(devices, prefs)? else {
+        return Ok(Mic::missing(prefs));
+    };
     unsafe {
         let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
         if toggle {
             volume.SetMute(!volume.GetMute()?.as_bool(), null())?;
         }
-        Ok((friendly_name(&device), volume.GetMute()?.as_bool()))
+        Ok(Mic::found(
+            friendly_name(&device),
+            volume.GetMute()?.as_bool(),
+        ))
     }
 }
 
@@ -212,7 +215,7 @@ fn output(
     device: &IMMDevice,
     player: Option<&Player>,
     action: Option<AudioAction>,
-) -> Result<Audio> {
+) -> Result<Output> {
     if let Some(player) = player {
         let volumes = app_volumes(device, player)?;
         if let Some(primary) = volumes.first() {
@@ -236,11 +239,10 @@ fn output(
                     }
                     _ => {}
                 }
-                return Ok(Audio {
+                return Ok(Output {
                     level: percent(primary.GetMasterVolume()?),
                     muted: primary.GetMute()?.as_bool(),
                     player_id: Some(player.id.clone()),
-                    ..Default::default()
                 });
             }
         }
@@ -262,10 +264,10 @@ fn output(
             }
             _ => {}
         }
-        Ok(Audio {
+        Ok(Output {
             level: percent(volume.GetMasterVolumeLevelScalar()?),
             muted: volume.GetMute()?.as_bool(),
-            ..Default::default()
+            player_id: None,
         })
     }
 }
@@ -281,29 +283,24 @@ impl Sound {
         player: Option<&Player>,
         action: Option<AudioAction>,
         prefs: &AudioPrefs,
-    ) -> Result<Audio> {
-        let devices = self.devices()?;
+    ) -> Reading {
         let toggle = action == Some(AudioAction::ToggleMic);
-        let mic = microphone(&devices, prefs, toggle);
-        let render = unsafe { devices.GetDefaultAudioEndpoint(eRender, eMultimedia) };
-        let mut audio = match render {
-            Ok(device) => match output(&device, prefs.knob_player(player), action) {
-                Err(_) if toggle => Audio::default(),
-                result => result?,
-            },
-            Err(_) if toggle || action.is_none() => Audio::default(),
-            Err(error) => return Err(error.into()),
+        let read = |devices: &IMMDeviceEnumerator| Reading {
+            mic: reads_mic(action).then(|| match microphone(devices, prefs, toggle) {
+                Err(_) if toggle => microphone(devices, prefs, false),
+                read => read,
+            }),
+            output: unsafe { devices.GetDefaultAudioEndpoint(eRender, eMultimedia) }
+                .map_err(Into::into)
+                .and_then(|device| output(&device, prefs.knob_player(player), action)),
         };
-        match mic {
-            Ok((name, muted)) => {
-                audio.mic_present = true;
-                audio.mic_name = name;
-                audio.mic_muted = muted;
-            }
-            Err(error) if toggle => return Err(error).context("microphone unavailable"),
-            Err(_) => audio.mic_name = prefs.mic_match.trim().to_owned(),
+        match self.devices() {
+            Ok(devices) => read(&devices),
+            Err(error) => Reading {
+                mic: reads_mic(action).then(|| Err(anyhow::anyhow!("{error}"))),
+                output: Err(error),
+            },
         }
-        Ok(audio)
     }
 
     pub fn inputs(&mut self) -> Result<Vec<Input>> {

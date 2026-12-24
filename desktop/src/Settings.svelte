@@ -209,7 +209,7 @@
     const inputs = await admin.mics();
     if (inputs.ok) mics = inputs.value;
     if (!discord || discord.ok || !discord.unsupported) await readDiscord();
-    if (macros && !macros.ok && !macros.unsupported) await readMacros();
+    if (macros && (macros.ok ? macros.value.error : !macros.unsupported)) await readMacros();
     if (job && !ownJob) await collectJob();
     if (!document.hidden && !deviceBusy && (!devices || devices.ok || !devices.unsupported)) await readDevices();
     await tick();
@@ -421,7 +421,9 @@
   }
 
   async function readMacros() {
+    const seen = macros;
     const reply = await admin.macros();
+    if (savingMacro || macros !== seen) return;
     const before = new Map(SLOTS.map((slot) => [slot, savedSlot(slot)]));
     macros = reply;
     if (reply.ok) for (const slot of SLOTS) settle(slot, before.get(slot)!);
@@ -434,6 +436,11 @@
       label: draft.label === before.label ? saved.label : draft.label,
       command: draft.command === before.command ? saved.command : draft.command,
     };
+  }
+
+  function brief(error: string) {
+    const lines = error.trim().split("\n");
+    return lines.length > 1 ? `${lines[0]}: ${lines.at(-1)}` : lines[0];
   }
 
   async function saveMacro(slot: number) {
@@ -454,7 +461,9 @@
     }
     macros = reply;
     settle(slot, draft);
-    say(draft.command.trim() ? "Saved" : `Button ${slot} cleared`);
+    const warnings = reply.value.warnings ?? [];
+    const done = draft.command.trim() ? "Saved" : `Button ${slot} cleared`;
+    say(warnings.length ? `${done}. ${warnings.join(" ")}` : done, warnings.length > 0);
   }
 
   async function testMacro(slot: number) {
@@ -1129,6 +1138,10 @@
             <strong>{!gate ? "Unknown" : gate.macros ? "Can run them" : "Cannot run them"}</strong>
           </p>
           {#if gate && !gate.macros}{@render offHint()}{/if}
+          {#if macros.value.error}
+            <p class="hint" id="macros-error"><span class="warn">macros.toml can't be read</span></p>
+            <p class="hint">{brief(macros.value.error)}. Saving a button here replaces the file and keeps yours as macros.toml.bak.</p>
+          {/if}
           {#each SLOTS as slot (slot)}
             {#if drafts[slot]}
               <fieldset class="slot" aria-busy={testing === slot}>

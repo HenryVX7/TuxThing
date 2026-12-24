@@ -134,8 +134,11 @@ function sheet(css) {
 function openPage() {
   const css = sheet(read('style.css'));
   const document = parse(read('index.html'), new Node('#document'));
+  const opened = Date.now();
   let ticks = 0;
+  let reloads = 0;
   let timers = [];
+  class PageDate extends Date { static now() { return opened + ticks; } }
   const later = (run, ms, every) => { timers.push({ run, at: ticks + (ms || 0), every }); return timers[timers.length - 1]; };
   const window = {
     localStorage: { getItem: () => null, setItem() {} },
@@ -151,9 +154,9 @@ function openPage() {
     createDocumentFragment: () => new Node('#fragment')
   });
   const context = vm.createContext({
-    window, document, location: { search: '?device=1', hash: '', protocol: 'http:', host: 'page', pathname: '/' },
+    window, document, Date: PageDate, location: { search: '?device=1', hash: '', protocol: 'http:', host: 'page', pathname: '/', reload: () => { reloads++; } },
     sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} }, performance: { now: () => ticks },
-    WebSocket: function () {}, Image: function () { return new Node('img'); },
+    WebSocket: function () {}, XMLHttpRequest: function () { this.open = this.send = function () {}; }, Image: function () { return new Node('img'); },
     setTimeout: (run, ms) => later(run, ms), clearTimeout: (t) => { timers = timers.filter((x) => x !== t); },
     setInterval: (run, ms) => later(run, ms, ms)
   });
@@ -186,6 +189,8 @@ function openPage() {
     px: (node, property) => parseFloat(value(node, property) || 0),
     keyframes: css.keyframes,
     now: () => ticks,
+    reloads: () => reloads,
+    clock: () => opened + ticks,
     pass(ms) {
       const end = ticks + ms;
       for (;;) {

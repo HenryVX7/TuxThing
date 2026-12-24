@@ -18,28 +18,29 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
 use tuxthing::{
     art::{Art, Image},
-    config::{self, Device, Settings},
+    config::{self, CarThing, Settings, Values},
     discord, doctor,
     icons::Icons,
     lyrics::{self, Coordinator, Lyrics, Track, View},
     macros::{Macros, Reports},
-    model::{Audio, AudioAction, MediaAction, now_ms},
+    model::{AudioAction, MediaAction, Mic, Output, now_ms},
 };
 
 pub const SETTINGS_POLL: Duration = Duration::from_secs(2);
 
 pub struct Live {
     settings: Mutex<Settings>,
+    values: Mutex<Values>,
     config: watch::Sender<Value>,
-    device: watch::Sender<Device>,
+    device: watch::Sender<CarThing>,
     lyrics: Coordinator,
     subscribers: Mutex<usize>,
     messages: watch::Sender<Option<lyrics::Message>>,
@@ -55,7 +56,8 @@ impl Live {
         let messages = watch::Sender::new(None);
         let live = Arc::new(Self {
             config: watch::Sender::new(settings.client_config()),
-            device: watch::Sender::new(settings.values().device.clone()),
+            device: watch::Sender::new(settings.values().car_thing()),
+            values: Mutex::new(settings.values().clone()),
             settings: Mutex::new(settings),
             lyrics: coordinator,
             subscribers: Mutex::new(0),
@@ -92,7 +94,7 @@ impl Live {
     }
 
     fn lyrics_enabled(&self) -> bool {
-        lock(&self.settings).values().lyrics_enabled()
+        lock(&self.values).lyrics_enabled()
     }
 
     fn check(&self, runtime: &Runtime) {
@@ -124,6 +126,7 @@ impl Live {
                 for warning in settings.load_warnings() {
                     log::warn!("Settings: {warning}");
                 }
+                *lock(&self.values) = settings.values().clone();
                 Some(previous)
             }
             Ok(false) => None,
@@ -138,6 +141,7 @@ impl Live {
         let mut settings = lock(&self.settings);
         let previous = settings.values().lyrics_enabled();
         let changed = settings.apply_patch(patch)?;
+        *lock(&self.values) = settings.values().clone();
         let result = json!({
             "changed": changed.changed,
             "warnings": changed.warnings,
@@ -148,13 +152,12 @@ impl Live {
 
     fn changed(&self, runtime: &Runtime, previously_enabled: bool) {
         let (config, enabled, prefs, device) = {
-            let settings = lock(&self.settings);
-            let values = settings.values();
+            let values = lock(&self.values);
             (
-                settings.client_config(),
+                values.client_config(),
                 values.lyrics_enabled(),
                 values.audio_prefs(),
-                values.device.clone(),
+                values.car_thing(),
             )
         };
         self.config.send_replace(config);
@@ -170,21 +173,20 @@ impl Live {
         }
     }
 
-    pub fn device_settings(&self) -> watch::Receiver<Device> {
+    pub fn device_settings(&self) -> watch::Receiver<CarThing> {
         self.device.subscribe()
     }
 
     pub fn config_json(&self) -> Value {
-        lock(&self.settings).to_json()
+        lock(&self.values).to_json()
     }
 
     pub fn discord_settings(&self) -> config::Discord {
-        lock(&self.settings).values().discord.clone()
+        lock(&self.values).discord.clone()
     }
 
     fn sports_choice(&self) -> Choice {
-        let settings = lock(&self.settings);
-        let values = settings.values();
+        let values = lock(&self.values);
         Choice {
             enabled: values.features.sports,
             teams: values.sports.teams.clone(),
@@ -192,7 +194,7 @@ impl Live {
     }
 
     fn volume_step(&self) -> i32 {
-        lock(&self.settings).values().knob.volume_step as i32
+        lock(&self.values).knob.volume_step as i32
     }
 
     pub fn close(&self) {
@@ -242,12 +244,39 @@ fn offset() -> i16 {
     time::UtcOffset::current_local_offset().map_or(0, |o| o.whole_minutes())
 }
 
+const INDEX: &str = include_str!("../../web/index.html");
+const STYLE: &str = include_str!("../../web/style.css");
+const CONTROLS: &str = include_str!("../../web/controls.js");
+const APP: &str = include_str!("../../web/app.js");
+
+static PAGE_BUILD: LazyLock<String> = LazyLock::new(|| {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    for file in [INDEX, STYLE, CONTROLS, APP] {
+        hash.update(file.as_bytes());
+    }
+    let digest = hash.finish();
+    digest.as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+});
+
 fn hello(config: Value) -> Value {
-    json!({"type":"hello","serverTime":now_ms(),"tzOffsetMinutes":offset(),"config":config})
+    json!({"type":"hello","build":*PAGE_BUILD,"serverTime":now_ms(),"tzOffsetMinutes":offset(),"config":config})
 }
 
-fn volume(audio: Option<&Audio>, selection: &Selection, icon: Option<&str>) -> Value {
-    let owner = audio.and_then(|a| a.player_id.as_deref());
+fn alive() -> Value {
+    json!({"type":"alive","serverTime":now_ms(),"tzOffsetMinutes":offset()})
+}
+
+fn volume(output: Option<&Output>, selection: &Selection, icon: Option<&str>) -> Value {
+    let Some(output) = output else {
+        return json!({
+            "level": null, "muted": false, "target": null,
+            "name": null, "playerId": null, "iconUrl": null,
+        });
+    };
+    let owner = output.player_id.as_deref();
     let name = owner.map_or("System", |id| {
         let mut listed = selection.listed();
         listed
@@ -256,12 +285,20 @@ fn volume(audio: Option<&Audio>, selection: &Selection, icon: Option<&str>) -> V
     });
     let current = selection.current().map(|p| p.id.as_str());
     json!({
-        "level": audio.map_or(0, |a| a.level),
-        "muted": audio.is_some_and(|a| a.muted),
+        "level": output.level,
+        "muted": output.muted,
         "target": if owner.is_some() { "player" } else { "system" },
         "name": name,
         "playerId": owner,
         "iconUrl": icon.filter(|_| owner.is_some() && owner == current),
+    })
+}
+
+fn microphone(mic: Option<&Mic>) -> Value {
+    json!({
+        "present": mic.is_some_and(|m| m.present),
+        "muted": mic.is_some_and(|m| m.muted),
+        "name": mic.map_or("Microphone", |m| m.name.as_str()),
     })
 }
 
@@ -283,20 +320,18 @@ impl Service {
             .listed()
             .map(|p| json!({"id":p.id,"name":p.name}))
             .collect();
-        let audio = s.audio.as_ref();
-        let known = audio.or(s.held_audio.as_ref());
         json!({
             "type":"state","serverTime":now_ms(),"tzOffsetMinutes":offset(),
             "player":player,"players":players,"pinned":s.selection.pinned,
             "volumeAck":ack.load(Ordering::Relaxed),
-            "volume":volume(known, &s.selection, icon.as_deref()),
-            "mic":{"present":known.is_some_and(|a|a.mic_present),"muted":known.is_some_and(|a|a.mic_muted),
-                "name":known.map_or("Microphone",|a|a.mic_name.as_str())},
-            "audioAvailable":audio.is_some(),"mediaAvailable":s.media_ok
+            "volume":volume(s.audio.output.as_ref(), &s.selection, icon.as_deref()),
+            "mic":microphone(s.audio.mic.as_ref()),
+            "audioAvailable":s.audio.known,"mediaAvailable":s.media_ok
         })
     }
 
     pub fn status(&self) -> Value {
+        self.runtime.looked_at();
         let mut status = self.snapshot(&Ack::default());
         status["version"] = json!(env!("CARGO_PKG_VERSION"));
         status["mode"] = json!(if self.demo { "demo" } else { "native" });
@@ -458,6 +493,8 @@ async fn send(socket: &mut WebSocket, value: Value) -> bool {
 
 static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
 
+const ALIVE_AFTER: Duration = Duration::from_secs(10);
+const STATE_AGAIN_AFTER: Duration = Duration::from_secs(60);
 const DEVICE_HELLO: Duration = Duration::from_secs(5);
 
 async fn admitted(socket: &mut WebSocket, gate: &mut Gate) -> bool {
@@ -504,7 +541,6 @@ async fn session(mut socket: WebSocket, mut service: Service, device_host: bool)
         tx: outbox,
     };
     let mut updates = service.runtime.state.clone();
-    updates.mark_unchanged();
     let mut hellos = service.live.config.subscribe();
     let mut published = service.live.messages.subscribe();
     let (reports, mut results) = mpsc::unbounded_channel();
@@ -517,9 +553,12 @@ async fn session(mut socket: WebSocket, mut service: Service, device_host: bool)
     let mut scores = service.scores.seat();
     let greeting = hello(hellos.borrow_and_update().clone());
     let call = discord.borrow_and_update().clone();
-    if !send(&mut socket, greeting).await
-        || !send(&mut socket, call).await
-        || !send(&mut socket, service.snapshot(&ack)).await
+    if !send(&mut socket, greeting).await || !send(&mut socket, call).await {
+        return;
+    }
+    let _listener = service.runtime.listen().await;
+    updates.mark_unchanged();
+    if !send(&mut socket, service.snapshot(&ack)).await
         || !send(&mut socket, scores.message()).await
     {
         return;
@@ -527,6 +566,9 @@ async fn session(mut socket: WebSocket, mut service: Service, device_host: bool)
     let mut ping = tokio::time::interval(Duration::from_secs(20));
     ping.tick().await;
     let mut awaiting_pong = false;
+    let quiet = tokio::time::sleep(ALIVE_AFTER);
+    tokio::pin!(quiet);
+    let mut told = Instant::now();
     loop {
         let mut follow = Vec::new();
         let value = tokio::select! {
@@ -540,6 +582,13 @@ async fn session(mut socket: WebSocket, mut service: Service, device_host: bool)
                 if awaiting_pong || !matches!(tokio::time::timeout(Duration::from_secs(3),socket.send(Message::Ping(Default::default()))).await,Ok(Ok(()))) {break;}
                 awaiting_pong=true;
                 continue;
+            }
+            () = &mut quiet => {
+                if told.elapsed() < STATE_AGAIN_AFTER {
+                    alive()
+                } else {
+                    service.snapshot(&ack)
+                }
             }
             update = updates.changed() => {
                 if update.is_err() {break;}
@@ -630,6 +679,8 @@ async fn session(mut socket: WebSocket, mut service: Service, device_host: bool)
                 }
             }
         };
+        let state = value["type"] == "state";
+        let alive = state || value["type"] == "alive";
         if !send(&mut socket, value).await {
             break;
         }
@@ -637,6 +688,14 @@ async fn session(mut socket: WebSocket, mut service: Service, device_host: bool)
             if !send(&mut socket, message).await {
                 return;
             }
+        }
+        if state {
+            told = Instant::now();
+        }
+        if alive {
+            quiet
+                .as_mut()
+                .reset(tokio::time::Instant::now() + ALIVE_AFTER);
         }
     }
 }
@@ -765,7 +824,7 @@ async fn index(State(service): State<Service>) -> axum::response::Html<String> {
         (_, true) => "Controls enabled",
         _ => "Read-only",
     };
-    let html = include_str!("../../web/index.html");
+    let html = INDEX;
     let preview = html
         .split_once("<a href=\"/settings\">")
         .and_then(|(before, rest)| {
@@ -794,21 +853,13 @@ pub fn router(service: Service) -> Router {
         .route("/", get(index))
         .route(
             "/static/style.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css")],
-                    include_str!("../../web/style.css"),
-                )
-            }),
+            get(|| async { ([(header::CONTENT_TYPE, "text/css")], STYLE) }),
         )
         .route(
             "/static/controls.js",
-            get(move || async move { (js, include_str!("../../web/controls.js")) }),
+            get(move || async move { (js, CONTROLS) }),
         )
-        .route(
-            "/static/app.js",
-            get(move || async move { (js, include_str!("../../web/app.js")) }),
-        )
+        .route("/static/app.js", get(move || async move { (js, APP) }))
         .route("/ws", get(ws))
         .route("/status", get(status))
         .route("/art", get(art))
@@ -885,6 +936,68 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_save_waiting_for_the_disk_does_not_hold_up_the_service() {
+        use std::{
+            fs::{self, File},
+            io::Write,
+            os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+            sync::mpsc,
+        };
+        let dir = std::env::temp_dir().join(format!("tuxthing-live-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let workers = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = workers.enter();
+        let settings = Settings::new(&path);
+        let runtime = Runtime::start(true, settings.values().audio_prefs()).unwrap();
+        let live = Live::start(settings, Lyrics::new().unwrap(), &runtime);
+        let saver = live.clone();
+        let patch = json!({"knob": {"volume_step": 7}});
+        let saving = std::thread::spawn(move || saver.patch(patch).unwrap());
+        let mut slow_disk = loop {
+            let mut options = File::options();
+            options.write(true).custom_flags(libc::O_NONBLOCK);
+            match options.open(&path) {
+                Ok(file) => break file,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => std::thread::yield_now(),
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let (answers, answered) = mpsc::channel();
+        let (answer, knob) = (answers.clone(), live.clone());
+        workers.spawn(async move { answer.send(json!(knob.volume_step())) });
+        let (answer, watcher) = (answers.clone(), live.clone());
+        workers.spawn(async move {
+            watcher.check(&runtime);
+            answer.send(watcher.config_json()["knob"]["volume_step"].clone())
+        });
+        workers.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            answers.send(json!("timer"))
+        });
+        let limit = Duration::from_secs(60);
+        let mut seen: Vec<_> = (0..3)
+            .map_while(|_| answered.recv_timeout(limit).ok())
+            .collect();
+        slow_disk.write_all(b"[seek]\nstep_s = 7\n").unwrap();
+        drop(slow_disk);
+        let (saved, _) = saving.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        seen.sort_by_key(Value::to_string);
+        assert_eq!(seen, [json!("timer"), json!(2), json!(2)]);
+        assert_eq!(saved["config"]["seek"]["step_s"], 7);
+        assert_eq!(live.volume_step(), 7);
+    }
+
     #[test]
     fn a_closed_players_level_is_not_reported_as_the_systems() {
         let player = |id: &str| Player {
@@ -895,10 +1008,10 @@ mod tests {
         };
         let mut selection = Selection::default();
         selection.update(vec![player("a")]);
-        let mut audio = Audio {
+        let mut audio = Output {
             level: 40,
+            muted: false,
             player_id: Some("a".into()),
-            ..Audio::default()
         };
         let open = volume(Some(&audio), &selection, Some("/icon/a"));
         assert_eq!(open["name"], "Spotify");
@@ -916,6 +1029,10 @@ mod tests {
             (&system["target"], &system["level"]),
             (&json!("system"), &json!(100))
         );
-        assert_eq!(volume(None, &selection, None)["target"], "system");
+        let unread = volume(None, &selection, None);
+        assert_eq!(
+            (&unread["target"], &unread["level"]),
+            (&Value::Null, &Value::Null)
+        );
     }
 }

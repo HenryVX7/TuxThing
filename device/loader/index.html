@@ -31,9 +31,9 @@
   #dot {
     display: inline-block; width: 10px; height: 10px; border-radius: 5px;
     background: #d9822b; margin-right: 10px; vertical-align: 1px;
-    animation: pulse 1.6s ease-in-out infinite;
+    animation: blink 4s steps(1, end) infinite;
   }
-  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+  @keyframes blink { 0% { opacity: 1; } 50% { opacity: 0.6; } 75% { opacity: 0.25; } }
 </style>
 </head>
 <body>
@@ -101,6 +101,13 @@
     }
   }
 
+  var shown = {};
+  function setText(key, node, text) {
+    if (shown[key] === text) return;
+    shown[key] = text;
+    node.textContent = text;
+  }
+
   function render() {
     var tz = readTz();
     var d = new Date(Date.now() + readOffset() + (tz === null ? 0 : tz * 60000));
@@ -109,10 +116,10 @@
     var m = utc ? d.getUTCMinutes() : d.getMinutes();
     var ampm = h < 12 ? 'AM' : 'PM';
     var h12 = h % 12 === 0 ? 12 : h % 12;
-    elTime.textContent = h12 + ':' + (m < 10 ? '0' : '') + m;
-    elAmpm.textContent = ampm;
-    elDate.textContent = DAYS[utc ? d.getUTCDay() : d.getDay()] + ', ' +
-      MONTHS[utc ? d.getUTCMonth() : d.getMonth()] + ' ' + (utc ? d.getUTCDate() : d.getDate());
+    setText('time', elTime, h12 + ':' + (m < 10 ? '0' : '') + m);
+    setText('ampm', elAmpm, ampm);
+    setText('date', elDate, DAYS[utc ? d.getUTCDay() : d.getDay()] + ', ' +
+      MONTHS[utc ? d.getUTCMonth() : d.getMonth()] + ' ' + (utc ? d.getUTCDate() : d.getDate()));
   }
 
   function tick() {

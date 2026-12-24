@@ -11,12 +11,12 @@ scripts/release.sh --publish [--yes] [--notes FILE] [--dry-run] [--out DIR]
 scripts/release.sh --publish --from-ci [--yes] [--notes FILE] [--dry-run] [--out DIR]
 scripts/release.sh --artefacts [--unscanned] [--out DIR]
 
---tag: checks, personal-data scan, version bump, a local commit and tag
+--tag: checks, personal-data scan, dependency check, version bump, a local commit and tag
 vX.Y.Z, and nothing else. Pushing that tag makes the GitLab pipeline test and
 build everything, the signed Windows installer included, and offer the publish
 as a manual job (RELEASING.md). The other modes do the same work on this PC.
 
-Release: checks, personal-data scan, tests, version bump in rust/Cargo.toml,
+Release: checks, personal-data scan, dependency check, tests, version bump in rust/Cargo.toml,
 desktop/ and packaging/rust/, a local commit and tag vX.Y.Z, Linux artefacts
 from that tag and their scan. Without --publish nothing is pushed.
 X.Y.Z --publish also pushes the branch and the tag to origin, then stops
@@ -53,6 +53,10 @@ artefacts the tag pipeline uploaded to the GitLab package registry instead of
 rebuilding them, checks them against their SHA256SUMS, checks that the source
 tarball is exactly the tag's git archive, scans them and runs smoke.sh on
 the binary.
+
+The dependency check runs ci/cargo-deny.sh and npm audit, which the tag
+pipeline must pass too, so that a new advisory does not cost a version. A
+dry run includes it. It needs cargo, npm and the network.
 
 Every --publish except a dry run needs GITLAB_TOKEN (read_api) for origin's
 GitLab, exported in the environment and not typed on a command line. The API
@@ -266,6 +270,14 @@ newer_than() {
   [[ "$a" != "$b" && "$(printf '%s\n%s\n' "$b" "$a" | sort -V | tail -n1)" == "$a" ]]
 }
 
+check_dependencies() {
+  local failed=""
+  say "Advisories and licences of the dependencies"
+  ci/cargo-deny.sh || failed="ci/cargo-deny.sh"
+  (cd desktop && npm audit --omit=dev) || failed="${failed:+$failed and }npm audit"
+  [[ -z "$failed" ]] || die "$failed failed, and would fail the pipeline of $TAG too; nothing was tagged. RELEASING.md, CI, says what to do about a finding"
+}
+
 run_tests() {
   say "Tests"
   (
@@ -275,6 +287,7 @@ run_tests() {
     cargo test --locked
     cargo build --locked
   )
+  npm ci --prefix scripts --no-audit --no-fund
   "$NODE" --test web/test/*.test.js
   "$NODE" scripts/check-es2018.js
   TUXTHING_BINARY="$TARGET_DIR/debug/tuxthing" "$NODE" --test rust/tests/pilot.mjs
@@ -788,6 +801,7 @@ echo "   $BRANCH: $LAST -> $TAG (pacman $PACMAN_VERSION, rpm $RPM_VERSION)"
 
 say "Personal-data scan of HEAD"
 scan HEAD
+check_dependencies
 
 if ((DRY && TAG_ONLY)); then
   say "Dry run: would bump to $VERSION, commit and tag $TAG"

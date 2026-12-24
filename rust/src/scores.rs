@@ -55,11 +55,14 @@ impl Logos for Art {
     }
 }
 
+const LOGO_SIDE: u32 = 300;
+
 fn logo_limits() -> Limits {
     Limits {
         max_bytes: 1024 * 1024,
         budget: 8 * 1024 * 1024,
         allow_max: 128,
+        side: LOGO_SIDE,
         fetches: 4,
         timeout: Duration::from_secs(5),
         ..Limits::default()

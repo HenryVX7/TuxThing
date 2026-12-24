@@ -11,7 +11,9 @@ import { dirname, join, resolve } from "node:path";
 
 const BINARY = process.env.TUXTHING_BINARY ?? resolve(import.meta.dirname, "..", "target", "debug", "tuxthing");
 const LISTENING = /Listening on http:\/\/127\.0\.0\.1:(\d+)/;
-const STARTUP_MS = 15_000;
+const WAIT_FACTOR = Number(process.env.TUXTHING_TEST_WAIT_FACTOR || 1);
+const patient = (ms) => ms * WAIT_FACTOR;
+const STARTUP_MS = patient(15_000);
 const WAIT_MS = 5_000;
 
 const running = new Set();
@@ -175,7 +177,7 @@ class Client {
       const timer = setTimeout(() => {
         const seen = this.inbox.map((m) => m.type).join(", ");
         waiter.reject(new Error(`timed out waiting for ${label}; unread: [${seen}]`));
-      }, ms);
+      }, patient(ms));
       this.waiters.push(waiter);
       this.flush();
     });
@@ -219,6 +221,8 @@ test("first messages are hello then a full state", async (t) => {
   assert.equal(typeof hello.serverTime, "number");
   assert.ok(Math.abs(hello.serverTime - Date.now()) < 60_000);
   assert.equal(typeof hello.tzOffsetMinutes, "number");
+  assert.match(hello.build, /^[0-9a-f]{16}$/);
+  assert.equal((await connect(t, await startService(t))).hello.build, hello.build);
   assert.equal(typeof hello.config, "object");
   assert.notEqual(hello.config, null);
 
@@ -299,6 +303,18 @@ test("play, pause, skip and seek drive the demo player", async (t) => {
   const cycled = await client.fresh(() => true, "state after cycle");
   assert.equal(cycled.pinned, null);
   assert.equal(cycled.player.id, "demo");
+});
+
+test("a song that plays on sends no state, only a sign of life", async (t) => {
+  const service = await startService(t);
+  const { client, state } = await connect(t, service);
+  const sign = await client.next((m) => m.type === "alive", "ten seconds without a state", 20_000);
+  assert.ok(Math.abs(sign.serverTime - Date.now()) < 60_000, JSON.stringify(sign));
+  assert.equal(sign.tzOffsetMinutes, state.tzOffsetMinutes);
+  const later = await client.fresh(() => true, "state on request");
+  assert.equal(later.player.positionAt, state.player.positionAt);
+  const drift = positionNow(later.player, Date.now()) - positionNow(state.player, Date.now());
+  assert.ok(Math.abs(drift) < 200, `${drift} ms off`);
 });
 
 test("volume acknowledgements are per connection", async (t) => {
@@ -458,7 +474,7 @@ test("shutdown doesn't wait for a request that never ends", { skip: process.plat
   await new Promise((done) => setTimeout(done, 300));
   const started = Date.now();
   service.kill("SIGTERM");
-  const code = await Promise.race([service.exited, new Promise((done) => setTimeout(() => done("still running"), 4_000))]);
+  const code = await Promise.race([service.exited, new Promise((done) => setTimeout(() => done("still running"), patient(4_000)))]);
   assert.equal(code, 0);
   assert.ok(Date.now() - started >= 1_000, "a request in progress gets time to finish");
   await assert.rejects(stat(service.socket), "the normal cleanup removes the admin socket");
@@ -582,7 +598,7 @@ function adminCall(path, op, args, ms = WAIT_MS) {
     const timer = setTimeout(() => {
       socket.destroy();
       fail(new Error(`admin ${op} timed out`));
-    }, ms);
+    }, patient(ms));
     socket.setEncoding("utf8");
     socket.on("connect", () => socket.write(JSON.stringify({ id: 1, op, args }) + "\n"));
     socket.on("data", (chunk) => {
@@ -601,7 +617,7 @@ function adminCall(path, op, args, ms = WAIT_MS) {
 }
 
 async function waitForFile(path) {
-  const deadline = Date.now() + WAIT_MS;
+  const deadline = Date.now() + patient(WAIT_MS);
   for (;;) {
     try {
       return await stat(path);
@@ -855,7 +871,7 @@ function runDoctor(service) {
     child.stdout.setEncoding("utf8").on("data", (chunk) => {
       stdout += chunk;
     });
-    const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+    const timer = setTimeout(() => child.kill("SIGKILL"), patient(20_000));
     child.once("error", fail);
     child.once("exit", (code) => {
       clearTimeout(timer);
@@ -910,7 +926,7 @@ test("an installed binary replaced on disk exits with 75 for a restart", { skip:
   await sleep(500);
   await copyFile(BINARY, `${installed}.new`);
   await rename(`${installed}.new`, installed);
-  const code = await Promise.race([service.exited, sleep(20_000).then(() => "timeout")]);
+  const code = await Promise.race([service.exited, sleep(patient(20_000)).then(() => "timeout")]);
   assert.equal(code, 75, service.logs().stderr);
   assert.match(service.logs().stderr, /was replaced on disk; exiting with 75/);
 });
@@ -930,7 +946,7 @@ test("an unanswered keyring prompt doesn't hold up the exit", { skip: process.pl
   await sleep(100);
   const prompt = Number(await readFile(join(service.home, "prompt"), "utf8"));
   service.kill("SIGTERM");
-  const code = await Promise.race([service.exited, sleep(2_500).then(() => "timeout")]);
+  const code = await Promise.race([service.exited, sleep(patient(2_500)).then(() => "timeout")]);
   assert.equal(code, 0, service.logs().stderr);
   await sleep(200);
   assert.throws(() => process.kill(prompt, 0), { code: "ESRCH" }, "the prompt goes with the service");
@@ -1546,9 +1562,9 @@ test("ESPN is contacted only once sports is on, and a silent ESPN holds nothing 
   const probe = Date.now();
   assert.equal((await adminCall(service.socket, "status", null)).ok, true);
   await connect(t, service);
-  assert.ok(Date.now() - probe < 1_000, "the service stays responsive");
+  assert.ok(Date.now() - probe < patient(1_000), "the service stays responsive");
   for (const reply of await lists) assert.equal(reply.error, "ESPN's team list didn't load");
-  assert.ok(Date.now() - started < 12_000);
+  assert.ok(Date.now() - started < patient(12_000));
   assert.ok(asked.every((line) => line === "CONNECT site.api.espn.com:443 HTTP/1.1"), asked.join("\n"));
   const status = (await adminCall(service.socket, "sports.status", null)).result;
   assert.deepEqual([status.source, status.games], ["failing", []]);
@@ -1561,7 +1577,7 @@ test("ESPN is contacted only once sports is on, and a silent ESPN holds nothing 
   await set(true);
   await eventually(() => asked.length > before, "a request under way");
   service.kill("SIGTERM");
-  const code = await Promise.race([service.exited, sleep(4_000).then(() => "still running")]);
+  const code = await Promise.race([service.exited, sleep(patient(4_000)).then(() => "still running")]);
   assert.equal(code, 0);
 });
 
@@ -1664,12 +1680,13 @@ function devicePort(service, method, path) {
 }
 
 async function eventually(check, label) {
-  for (let i = 0; i < 100; i += 1) {
+  const deadline = Date.now() + patient(WAIT_MS);
+  for (;;) {
     const value = await check();
     if (value) return value;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
     await new Promise((done) => setTimeout(done, 50));
   }
-  throw new Error(`timed out waiting for ${label}`);
 }
 
 test("the device counts as connected only once its page connects through the device port", { skip: process.platform !== "linux" }, async (t) => {

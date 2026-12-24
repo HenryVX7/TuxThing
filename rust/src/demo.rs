@@ -3,7 +3,7 @@ use futures_util::future::{BoxFuture, FutureExt};
 use serde_json::json;
 use tuxthing::lyrics::{Fetch, Params, Reply};
 use tuxthing::model::{
-    Artwork, Audio, AudioAction, AudioPrefs, Input, MediaAction, Player, now_ms,
+    Artwork, AudioAction, AudioPrefs, Input, MediaAction, Mic, Output, Player, Reading, now_ms,
 };
 
 const TITLES: [&str; 3] = ["First Light", "Side Street", "After Hours"];
@@ -142,7 +142,7 @@ impl Sound {
         player: Option<&Player>,
         action: Option<AudioAction>,
         prefs: &AudioPrefs,
-    ) -> Audio {
+    ) -> Reading {
         let player = prefs.knob_player(player);
         let output = if player.is_some() {
             &mut self.player
@@ -150,12 +150,10 @@ impl Sound {
             &mut self.system
         };
         output.apply(action);
-        let mut audio = Audio {
+        let output = Output {
             level: output.level,
             muted: output.muted,
             player_id: player.map(|p| p.id.clone()),
-            mic_name: prefs.mic_match.trim().to_owned(),
-            ..Default::default()
         };
         let mic = if prefs.mic_match.trim().is_empty() {
             self.inputs.iter_mut().find(|i| i.is_default)
@@ -164,15 +162,17 @@ impl Sound {
                 .iter_mut()
                 .find(|i| prefs.mic_matches([i.description.as_str()]))
         };
-        if let Some(mic) = mic {
-            if action == Some(AudioAction::ToggleMic) {
-                mic.muted = !mic.muted;
-            }
-            audio.mic_present = true;
-            audio.mic_muted = mic.muted;
-            audio.mic_name = mic.description.clone();
+        let mic = mic.map_or_else(
+            || Mic::missing(prefs),
+            |mic| {
+                mic.muted ^= action == Some(AudioAction::ToggleMic);
+                Mic::found(mic.description.clone(), mic.muted)
+            },
+        );
+        Reading {
+            output: Ok(output),
+            mic: Some(Ok(mic)),
         }
-        audio
     }
 
     pub fn inputs(&self) -> Vec<Input> {

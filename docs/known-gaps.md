@@ -5,15 +5,19 @@ The Python service was removed in 1.0.0-alpha.2 without the parity gate that was
 ## Not tested
 
 - The signed Windows installer from CI, and updating to a higher version with it. The unsigned one passed on Windows 10 22H2 on 2026-12-22: install through SmartScreen over a running copy, every screen, a Car Thing, uninstall and reinstall.
-- The `github-release` and `copr` jobs against the real GitHub and COPR. `ci/release.test.mjs` runs them against local repositories and fake tools.
+- Two paths of the `github-release` job against the real GitHub: a retry after a half-finished publish, and a public `main` that was edited there. `ci/release.test.mjs` runs both against local repositories and fake tools. The plain path of `github-release` and `copr` published 1.0.0-alpha.3 on 2026-12-22.
 - Windows (the rest passed on Windows 10 22H2 on 2026-12-20, see `rust-pilot.md`): a second Windows account (the admin pipe, and the installer leaving another user's TuxThing running), the Spotify desktop app's icon, a player without an icon, and Windows 11.
 - The hardware checklist in `rust-pilot.md` on a real Car Thing, on both platforms: install and recovery from an interrupted install, device keys (steps 13 to 15), `no permissions` (16), restart takeover (17), `doctor` on the device (21), slot switches (22).
 - The live mirror and screenshot on the Car Thing's Chrome 69.
 - Power off (`sync; poweroff`, checklist step 28) has not run on a Car Thing. The rest of steps 24 to 35, 37, 43 to 45 and 47 ran on one on Linux on 2026-12-21 and 22, with a single Car Thing. Not repeated after its fix: forgetting a Car Thing (32), which passes in the tests only.
 - The udev rule through a real replug after login; a real PipeWire session under the packaged unit.
 - The Linux tray and flyout on niri with DMS, and with other real tray hosts.
-- The desktop packages: `aur-desktop` has not been built, and the desktop RPM only in a small container with reduced build settings.
+- The desktop packages: `aur-desktop` has not been built. The Arch package and the RPM are built and installed in CI on every tag, but nothing starts the app from them there.
 - The sports page on a real Car Thing (checklist steps 48 to 57): it ran without errors in an x86 build of Chromium 69.0.3497.0, but not on the device's own build, GPU, fonts or touch panel. Also untested: a real ESPN game end to end, Windows, and the desktop's Sports settings against the real service. A live scoreboard for MLB, MLS, WNBA and NBA has not been seen; see Sports in `rust-pilot.md`.
+- The rest of the changes of 2026-12-23 on a real Car Thing (checklist steps 61 to 63): `alive` in place of a state every second, and `adb devices` only on a change. The tests use a fake adb. Step 58 for a song and step 59, the audio events on PipeWire, passed on Arch on 2026-12-24 at `67e4d46`.
+- The clock after a lost Discord call (step 58). At `67e4d46` the call stayed on screen on the Car Thing. That is fixed since, but the fix has run in the page tests only.
+- The changes of 2026-12-24 on a real Car Thing (steps 64 to 69): the load of the page and the sleep daemon, the stepped dot, dimming while the PC is away, a dimmed screen after the sleep daemon restarts, smaller covers and logos, and saving the Discord login again with a real keyring.
+- Windows: how the volume and the microphone behave when a device goes away or can't be read (step 60). That code is compiled and linted only.
 
 ## Not done
 
@@ -21,7 +25,7 @@ The Python service was removed in 1.0.0-alpha.2 without the parity gate that was
 - The desktop app has no view for the live mirror or screenshots (the admin operations exist).
 - `doctor` does not port Python's warnings for a leftover `ctp-sleepd` or for Chromium or the backlight not running.
 - `setup` does only the Car Thing part; dependencies, the udev rule and the user service come from the package.
-- The service polls players and audio once a second instead of subscribing to events (measure first).
+- The service polls players once a second, and on Windows the audio too while a page is connected. On Linux `pactl subscribe` triggers the audio reads.
 - Stronger unit sandboxing waits for macros to start through `systemd-run --user` (`packaging/rust/README.md`).
-- Publishing: the Rust tree and tag on GitHub, the AUR packages once account registration reopens, and the COPR packages (the existing `tuxthing` package switched to `packaging/rust/fedora/tuxthing.spec`, plus `tuxthing-desktop`).
+- Publishing: the AUR packages, once account registration reopens. GitHub and COPR have had the Rust version since 1.0.0-alpha.3.
 - Python's `devices.json` is not imported: Car Things set up by Python are enrolled again with `tuxthing setup --serial SERIAL`.

@@ -2,6 +2,7 @@ use super::Apartment;
 use crate::art::MAX_BYTES;
 use crate::icons::aumid::{self, mozilla_hash};
 use crate::model::{Artwork, MediaAction, Misses, Player, now_ms};
+use crate::spotify::clean_cover;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use std::sync::mpsc;
@@ -189,7 +190,7 @@ impl Entry {
         let data = read_reference(&reference, MAX_BYTES as u64);
         self.art.reference = Some(reference);
         if let Ok(data) = data {
-            p.art = data.map(Artwork::inline);
+            p.art = data.map(|data| Artwork::inline(clean_cover(&self.source, data)));
         }
     }
 

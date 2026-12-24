@@ -16,6 +16,10 @@ pub const API: &str = "https://lrclib.net/api";
 pub const TIMEOUT: Duration = Duration::from_secs(8);
 pub const CACHE_MAX: usize = 100;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
+const MAX_LINES: usize = 5000;
+const MAX_LINE_CHARS: usize = 1000;
+const MAX_TAGS: usize = 500;
+const MAX_TEXT: usize = 256 * 1024;
 pub const DEBOUNCE: Duration = Duration::from_millis(300);
 pub const USER_AGENT: &str = "tuxthing";
 
@@ -221,8 +225,9 @@ fn collapse_spaces(text: &str) -> String {
     out
 }
 
-pub fn parse_lrc(text: &str) -> Vec<Line> {
+pub fn parse_lrc(text: &str) -> anyhow::Result<Vec<Line>> {
     let mut offset = 0i64;
+    let mut size = 0;
     let mut entries: Vec<(u64, usize, String)> = Vec::new();
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     for raw in normalized.split('\n') {
@@ -239,6 +244,7 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
         let mut pos = 0;
         loop {
             if let Some((ms, end)) = time_tag(bytes, pos, b'[', b']') {
+                ensure!(times.len() < MAX_TAGS, "a lyrics line has too many times");
                 times.push(ms);
                 pos = end;
                 continue;
@@ -260,19 +266,28 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
         if lyric.is_empty() {
             continue;
         }
+        ensure!(
+            lyric.chars().count() <= MAX_LINE_CHARS,
+            "a lyrics line is too long"
+        );
+        size += lyric.len() * times.len();
+        ensure!(
+            entries.len() + times.len() <= MAX_LINES && size <= MAX_TEXT,
+            "the lyrics are too long"
+        );
         for t in times {
             let seq = entries.len();
             entries.push((t, seq, lyric.clone()));
         }
     }
     entries.sort();
-    entries
+    Ok(entries
         .into_iter()
         .map(|(t, _, text)| Line {
             t: (t as i64).saturating_sub(offset).max(0) as u64,
             text,
         })
-        .collect()
+        .collect())
 }
 
 fn decompose(c: char) -> Option<&'static str> {
@@ -542,14 +557,10 @@ impl Client {
             ];
             match self.call("get", params).await {
                 Ok((200, data)) if data.is_object() => {
-                    match text_or_empty(data.get("syncedLyrics")) {
-                        Some(text) => {
-                            let lines = parse_lrc(text);
-                            if !lines.is_empty() {
-                                return Ok(Lookup::found(lines));
-                            }
-                        }
-                        None => errored = true,
+                    match text_or_empty(data.get("syncedLyrics")).map(parse_lrc) {
+                        Some(Ok(lines)) if !lines.is_empty() => return Ok(Lookup::found(lines)),
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) | None => errored = true,
                     }
                 }
                 Ok((404, _)) => {}
@@ -573,7 +584,7 @@ impl Client {
         if let Some(best) = pick_best(&results, &title, &artist, duration_s)? {
             let text = text_or_empty(best.get("syncedLyrics"))
                 .ok_or_else(|| anyhow!("malformed syncedLyrics"))?;
-            let lines = parse_lrc(text);
+            let lines = parse_lrc(text)?;
             if !lines.is_empty() {
                 return Ok(Lookup::found(lines));
             }
@@ -1025,7 +1036,7 @@ mod tests {
                     [00:10.00][00:05.00]repeat\n[00:20.00] [00:21.00]  spaced   out  \n[00:30.00]\n[00:31.00]<00:31.10>word <00:31.50>tags\n\
                     plain text\n\u{feff}[00:40.00]bom\n[00:41.1234]bad\n[1000:00]bad";
         assert_eq!(
-            parse_lrc(text),
+            parse_lrc(text).unwrap(),
             lines(&[
                 (1000, "one"),
                 (2500, "two"),
@@ -1045,14 +1056,70 @@ mod tests {
     #[test]
     fn parse_applies_offset_and_keeps_order_of_equal_times() {
         let text = "[00:01.00]a\n[offset: +500]\n[00:00.20]b\n[00:01.00]c";
-        assert_eq!(parse_lrc(text), lines(&[(0, "b"), (500, "a"), (500, "c")]));
         assert_eq!(
-            parse_lrc("[OFFSET:-250]\n[00:01.00]a"),
+            parse_lrc(text).unwrap(),
+            lines(&[(0, "b"), (500, "a"), (500, "c")])
+        );
+        assert_eq!(
+            parse_lrc("[OFFSET:-250]\n[00:01.00]a").unwrap(),
             lines(&[(1250, "a")])
         );
-        assert_eq!(parse_lrc(""), Vec::new());
-        assert_eq!(parse_lrc("[00:01.00]  \n[00:02]\t<00:02.00>  "), Vec::new());
-        assert_eq!(parse_lrc("[00:01.00]a\tb"), lines(&[(1000, "a\tb")]));
+        assert_eq!(parse_lrc("").unwrap(), Vec::new());
+        assert_eq!(
+            parse_lrc("[00:01.00]  \n[00:02]\t<00:02.00>  ").unwrap(),
+            Vec::new()
+        );
+        assert_eq!(
+            parse_lrc("[00:01.00]a\tb").unwrap(),
+            lines(&[(1000, "a\tb")])
+        );
+    }
+
+    #[tokio::test]
+    async fn lyrics_that_unfold_to_more_than_any_song_are_errors() {
+        let tag = "[00:01.00]";
+        let hostile = [
+            format!("{}{}", tag.repeat(2000), "x".repeat(100_000)),
+            format!("{}{}", tag.repeat(10_000), "x".repeat(1_900_000)),
+            format!("{}{}\n", tag.repeat(400), "é".repeat(900)).repeat(300),
+            format!("{tag}x\n").repeat(160_000),
+            format!("{tag}{}", "x".repeat(2_000_000)),
+        ];
+        for text in hostile {
+            assert!(text.len() < MAX_REPLY);
+            let fake = FakeFetch::new(move |url, _| {
+                let found = json!({"trackName": "T", "artistName": "A", "syncedLyrics": text});
+                Ok(if url.ends_with("/get") {
+                    (200, found)
+                } else {
+                    (200, json!([found]))
+                })
+            });
+            let lyrics = lyrics_with(&fake);
+            let asked = meta("T", "A", "Al", Some(200.0));
+            let found = lyrics.get(&asked).await;
+            let kept = found.lines.iter().flatten().map(|line| line.text.len());
+            assert_eq!(kept.sum::<usize>(), 0);
+            assert_eq!(found.status, Status::Error);
+            assert!(lyrics.peek(&asked).is_none());
+        }
+    }
+
+    #[test]
+    fn lyrics_at_the_limits_are_kept() {
+        let tag = "[00:01.00]";
+        let repeated = format!("{}around", tag.repeat(MAX_TAGS));
+        assert_eq!(parse_lrc(&repeated).unwrap().len(), MAX_TAGS);
+        assert!(parse_lrc(&format!("{tag}{repeated}")).is_err());
+        let longest = format!("{tag}{}", "é".repeat(MAX_LINE_CHARS));
+        assert_eq!(parse_lrc(&longest).unwrap().len(), 1);
+        assert!(parse_lrc(&format!("{longest}é")).is_err());
+        let most = format!("{tag}x\n").repeat(MAX_LINES);
+        assert_eq!(parse_lrc(&most).unwrap().len(), MAX_LINES);
+        assert!(parse_lrc(&format!("{most}{tag}x")).is_err());
+        let line = format!("{tag}{}\n", "x".repeat(1000));
+        assert_eq!(parse_lrc(&line.repeat(262)).unwrap().len(), 262);
+        assert!(parse_lrc(&line.repeat(263)).is_err());
     }
 
     #[test]

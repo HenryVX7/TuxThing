@@ -15,7 +15,7 @@ AUR account registration is closed for now, so `tuxthing` and `tuxthing-desktop`
 
 ## What gets installed
 
-- `/usr/bin/tuxthing`. The web UI for the Car Thing is compiled into the binary, so there is no data directory. The device payloads (`device/loader`, `device/sleepd`) are not used yet; the device install port should embed them the same way.
+- `/usr/bin/tuxthing`. The web UI for the Car Thing is compiled into the binary, and so are the loader page and the sleep daemon (`device/loader`, `device/sleepd`) that TuxThing installs on the Car Thing. There is no data directory.
 - `/usr/lib/systemd/user/tuxthing.service`, a user unit. It runs with no flags: control of playback, volume, the mic and macros is on (owner decision, 2026-12-20), for the Car Thing and for any local program, and it touches only Car Things enrolled with `tuxthing setup`. To make it read-only, or to forward a Car Thing that is not enrolled, run `systemctl --user edit tuxthing` and add:
 
   ```ini
@@ -174,7 +174,7 @@ makepkg -si
 
 Build as a normal user, also in a container: `makepkg` refuses to run as root, and the Rust test `admin::tests::refuses_directories_it_does_not_own` fails as root, because it uses `/` as the directory owned by someone else (`check()` and `%check` run it).
 
-The PKGBUILDs set `!debug`: the release profiles build without debug info, so makepkg's debug package would be empty.
+The PKGBUILDs set `!debug`: the release profiles build without debug info and strip the symbols, so makepkg's debug package would be empty. The RPM build uses its own `rpm` profile, which keeps both for Fedora's debuginfo packages.
 
 The same tarball works for `arch-desktop/PKGBUILD`. For the RPM, the spec expects the GitHub layout, so repack the source with the prefix `TuxThing-<version>/`, put it and the vendor tarball in `~/rpmbuild/SOURCES`, then run `rpmbuild -ba packaging/rust/fedora/tuxthing.spec`. The same repacked source tarball is all `fedora/tuxthing-desktop.spec` needs; it downloads the rest.
 

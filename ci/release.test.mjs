@@ -17,7 +17,7 @@ const certificate = Buffer.from('fake certificate');
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 const installerName = (v = version) => `TuxThing_${v}_x64-setup.exe`;
 const certificateName = 'TuxThing-code-signing.cer';
-const replaced = ['gh', 'curl', 'cargo', 'npm', 'node', 'openssl', 'osslsigncode', 'dbus-daemon', 'grep', 'ssh', 'copr-cli'];
+const replaced = ['gh', 'curl', 'cargo', 'npm', 'node', 'openssl', 'osslsigncode', 'dbus-daemon', 'grep', 'ssh', 'copr-cli', 'cargo-deny'];
 
 // ---- fake tools ----
 
@@ -80,6 +80,13 @@ case "$1" in
     cp "$FAKE/binary" "$CARGO_TARGET_DIR/$profile/tuxthing" ;;
 esac`,
   npm: `echo "npm $*" >>"$FAKE/log"
+[[ "$1" != audit || ! -e "$FAKE/npm-advisory" ]] || exit 1
+if [[ "$*" == "run package -- bundle"* ]]; then
+  [[ " $* " == *" --no-sign "* ]] && text=unsigned || text="signed by sha256:$(sha256sum <"$TUXTHING_SIGN_PFX" | cut -d' ' -f1)"
+  nsis=src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis
+  mkdir -p "$nsis"
+  echo "$text" >"$nsis/${installerName()}"
+fi
 [[ "$1" != version ]] || sed -i "s/^  \\"version\\": \\".*\\"/  \\"version\\": \\"$2\\"/" package.json package-lock.json`,
   node: `if [[ "$1" == --test || "$1" == *.js ]]; then
   echo "node $*" >>"$FAKE/log"
@@ -94,6 +101,9 @@ cp "$in" "$out"`,
 while (($#)); do case "$1" in -CAfile) ca=$2 ;; -require-leaf-hash) leaf=$2 ;; -in) in=$2 ;; esac; shift; done
 [[ "$leaf" == "sha256:$(sha256sum <"$ca" | cut -d' ' -f1)" ]] || exit 1
 "$REAL_GREP" -q "signed by $leaf" "$in"`,
+  'cargo-deny': `[[ "$*" != --version ]] || { echo "cargo-deny 0.22.3"; exit 0; }
+echo "cargo-deny $*" >>"$FAKE/log"
+[[ ! -e "$FAKE/advisory" || "$*" != *"$(cat "$FAKE/advisory")"* ]]`,
   'copr-cli': `echo "copr-cli $*" >>"$FAKE/log"
 [[ ! -e "$FAKE/copr-fails" || "$*" != *build-package* ]]`,
   'dbus-daemon': 'exit 0',
@@ -894,6 +904,22 @@ describe('a local release', { concurrency: 3 }, () => {
     assert.equal((await box.exec('ci/release-version.sh', [])).code, 0);
   });
 
+  for (const [file, text, message] of [['advisory', 'rust/Cargo.toml', /ci\/cargo-deny\.sh failed/],
+    ['advisory', 'desktop/src-tauri/Cargo.toml', /ci\/cargo-deny\.sh failed/], ['npm-advisory', '', /npm audit failed/]]) {
+    for (const options of [['--tag'], ['--tag', '--dry-run'], []]) {
+      test(`${[next, ...options].join(' ')} stops before tagging on an advisory in ${text || 'the npm packages'}`, async () => {
+        const box = new Sandbox();
+        const head = box.git('rev-parse', 'HEAD');
+        box.write(file, text);
+        const { code, output } = await box.release([next, ...options]);
+        assert.notEqual(code, 0, output);
+        assert.match(output, message);
+        assert.equal(box.git('rev-parse', 'HEAD'), head);
+        assert.equal(box.git('tag', '-l', `v${next}`), '');
+      });
+    }
+  }
+
   test('with --publish reaches origin and waits for the pipeline', async () => {
     const box = new Sandbox();
     await box.refuses(/has no pipeline/, box.release([next, '--publish', '--yes']));
@@ -944,6 +970,33 @@ describe('the CI scripts', { concurrency: 3 }, () => {
     const { code, output } = await artefacts(box, { RELEASE_DENYLIST: box.file('list') });
     assert.notEqual(code, 0);
     assert.match(output, /personal data found/);
+  });
+
+  const installer = async (env) => {
+    const box = new Sandbox();
+    box.write('work/ci-out/windows/tuxthing-desktop.exe');
+    box.write('work/ci-out/windows/tuxthing-x86_64-pc-windows-msvc.exe');
+    const key = { WINDOWS_SIGNING_PFX: certificate.toString('base64'), WINDOWS_SIGNING_PASSWORD: 'password' };
+    const { code, output } = await box.exec('ci/windows-installer.sh', ['windows'], { env: { ...key, ...env } });
+    return { code, output, files: code === 0 ? fs.readdirSync(box.file('work/windows')).sort() : [] };
+  };
+
+  test('windows-installer signs on a tag', async () => {
+    const { code, output, files } = await installer({ CI_COMMIT_TAG: tag });
+    assert.equal(code, 0, output);
+    assert.deepEqual(files, [certificateName, installerName()]);
+  });
+
+  test('windows-installer never signs without a tag, even with the key', async () => {
+    const { code, output, files } = await installer({});
+    assert.equal(code, 0, output);
+    assert.deepEqual(files, [installerName().replace('.exe', '-unsigned.exe')]);
+  });
+
+  test('windows-installer fails on a tag without the key', async () => {
+    const { code, output } = await installer({ CI_COMMIT_TAG: tag, WINDOWS_SIGNING_PFX: '', WINDOWS_SIGNING_PASSWORD: '' });
+    assert.notEqual(code, 0);
+    assert.match(output, /a release needs WINDOWS_SIGNING_PFX/);
   });
 
   for (const name of ['aur', 'aur-desktop']) {

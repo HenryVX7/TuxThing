@@ -1,6 +1,6 @@
 use tuxthing::model::Player;
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Selection {
     entries: Vec<(Player, u64)>,
     sequence: u64,
@@ -22,7 +22,8 @@ impl Selection {
         {
             self.pinned = None;
         }
-        for player in players {
+        for mut player in players {
+            player.shorten_texts();
             let index = self.entries.iter().position(|(p, _)| p.id == player.id);
             let mut seq = index.map_or(0, |i| self.entries[i].1);
             if player.status == "Playing"
@@ -35,7 +36,10 @@ impl Selection {
                 }
             }
             match index {
-                Some(i) => self.entries[i] = (player, seq),
+                Some(i) => {
+                    player.keep_position(&self.entries[i].0);
+                    self.entries[i] = (player, seq);
+                }
                 None => self.entries.push((player, seq)),
             }
         }

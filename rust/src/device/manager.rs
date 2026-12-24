@@ -46,11 +46,13 @@ const BUSY: &str = "another Car Thing operation is running; try again shortly";
 const DRAIN: Duration = Duration::from_secs(60);
 const SETTLE: Duration = Duration::from_secs(20);
 const LIST_MISSES: u32 = 2;
+const RECENT_LIST: Duration = Duration::from_secs(2);
 const RECOVER_RETRY_MAX: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Pace {
     pub poll: Duration,
+    pub relist: Duration,
     pub max_retry: Duration,
     pub clock_resync: Duration,
     pub sleepd_debounce: Duration,
@@ -64,6 +66,7 @@ impl Default for Pace {
     fn default() -> Self {
         Self {
             poll: Duration::from_secs(2),
+            relist: Duration::from_secs(30),
             max_retry: Duration::from_secs(30),
             clock_resync: Duration::from_secs(4 * 3600),
             sleepd_debounce: Duration::from_millis(1500),
@@ -91,6 +94,12 @@ pub fn parse_epoch(text: &str) -> Option<u64> {
 
 fn guard<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Listed {
+    listing: Listing,
+    wanted: BTreeSet<String>,
+    next: Instant,
 }
 
 struct Attempt {
@@ -133,7 +142,7 @@ pub struct Manager {
     track: bool,
     control: bool,
     pace: Pace,
-    settings: watch::Receiver<config::Device>,
+    settings: watch::Receiver<config::CarThing>,
     bound: watch::Sender<Bound>,
     enrolled: watch::Sender<BTreeMap<String, Credential>>,
     verifier: Verifier,
@@ -149,6 +158,7 @@ pub struct Manager {
     installs: StdMutex<BTreeMap<String, Option<Instant>>>,
     recoveries: StdMutex<BTreeMap<String, Attempt>>,
     refreshed: StdMutex<BTreeSet<String>>,
+    recent: StdMutex<Option<(Instant, Listing)>>,
     jobs: watch::Sender<usize>,
     shutdown: watch::Receiver<bool>,
 }
@@ -242,7 +252,7 @@ pub struct Setup {
     pub track: bool,
     pub control: bool,
     pub pace: Pace,
-    pub settings: watch::Receiver<config::Device>,
+    pub settings: watch::Receiver<config::CarThing>,
     pub shutdown: watch::Receiver<bool>,
 }
 
@@ -280,6 +290,7 @@ impl Manager {
             installs: StdMutex::new(BTreeMap::new()),
             recoveries: StdMutex::new(BTreeMap::new()),
             refreshed: StdMutex::new(BTreeSet::new()),
+            recent: StdMutex::new(None),
             jobs: watch::Sender::new(0),
             shutdown: setup.shutdown,
         })
@@ -519,6 +530,8 @@ impl Manager {
         let mut store_error = None;
         let mut last_error = None;
         let mut denied = BTreeSet::new();
+        let mut listed: Option<Listed> = None;
+        let mut list_changed = false;
         while !self.stopping() {
             let wanted: BTreeSet<String> = self
                 .wanted(&mut store_error)
@@ -531,6 +544,7 @@ impl Manager {
                 server.stop();
                 links.bound.clear();
                 stuck.reset();
+                listed = None;
             } else {
                 let lost = self.track
                     && tokio::select! {
@@ -538,69 +552,93 @@ impl Manager {
                         () = self.stopped() => break,
                         lost = server.lost(&self.adb) => lost,
                     };
-                let pass = tokio::select! {
-                    biased;
-                    () = self.stopped() => break,
-                    pass = forward::reconcile(&self.adb, &wanted, &self.local, lost, &mut links, &self.ownership) => pass,
-                };
-                match pass {
-                    Ok(pass) => {
-                        retry = self.pace.poll;
-                        misses = 0;
-                        let message = pass
-                            .errors
-                            .iter()
-                            .map(|e| format!("{e:#}"))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        if !message.is_empty() && last_error.as_ref() != Some(&message) {
-                            log::warn!("Car Thing forwarding: {message}");
+                let up_to_date = !lost
+                    && !list_changed
+                    && server.live()
+                    && listed
+                        .as_ref()
+                        .is_some_and(|last| last.wanted == wanted && Instant::now() < last.next);
+                if !up_to_date {
+                    listed = None;
+                    let pass = tokio::select! {
+                        biased;
+                        () = self.stopped() => break,
+                        pass = forward::reconcile(&self.adb, &wanted, &self.local, lost, &mut links, &self.ownership) => pass,
+                    };
+                    match pass {
+                        Ok(pass) => {
+                            retry = self.pace.poll;
+                            misses = 0;
+                            let message = pass
+                                .errors
+                                .iter()
+                                .map(|e| format!("{e:#}"))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            if !message.is_empty() && last_error.as_ref() != Some(&message) {
+                                log::warn!("Car Thing forwarding: {message}");
+                            }
+                            last_error = (!message.is_empty()).then_some(message);
+                            note_denied(&pass.listing, &mut denied);
+                            self.publish(&links.bound);
+                            for serial in &pass.attached {
+                                log::info!("Car Thing {serial}: forwarding to {}", self.local);
+                                let (attachment, detached) = oneshot::channel();
+                                attachments.insert(serial.clone(), attachment);
+                                self.spawn(self.clone().attached(serial.clone(), detached));
+                            }
+                            self.note_listing(&pass.listing);
+                            let wait = if pass.settled {
+                                self.pace.relist
+                            } else {
+                                Duration::ZERO
+                            };
+                            listed = Some(Listed {
+                                listing: pass.listing,
+                                wanted: wanted.clone(),
+                                next: Instant::now() + wait,
+                            });
                         }
-                        last_error = (!message.is_empty()).then_some(message);
-                        note_denied(&pass.listing, &mut denied);
-                        self.publish(&links.bound);
-                        for serial in &pass.attached {
-                            log::info!("Car Thing {serial}: forwarding to {}", self.local);
-                            let (attachment, detached) = oneshot::channel();
-                            attachments.insert(serial.clone(), attachment);
-                            self.spawn(self.clone().attached(serial.clone(), detached));
-                        }
-                        for entry in pass.listing.car_things() {
-                            if pending.contains_key(&entry.serial)
-                                && self.recovery_due(&entry.serial, entry.transport)
-                            {
-                                self.spawn(self.clone().recover(entry.serial.clone()));
+                        Err(error) => {
+                            let message = format!("{error:#}");
+                            if last_error.as_ref() != Some(&message) {
+                                log::warn!("Car Thing forwarding: {message}");
+                            }
+                            last_error = Some(message);
+                            stuck.interrupted();
+                            misses += 1;
+                            if misses > LIST_MISSES {
+                                links.bound.clear();
+                                delay = retry;
+                                retry = (retry * 2).min(self.pace.max_retry);
                             }
                         }
-                        let expected = wanted.iter().chain(pending.keys());
-                        tokio::select! {
-                            biased;
-                            () = self.stopped() => break,
-                            () = stuck.check(&pass.listing, expected, Instant::now()) => {}
+                    }
+                }
+                if let Some(Listed { listing, .. }) = &mut listed {
+                    for entry in listing.car_things() {
+                        if pending.contains_key(&entry.serial)
+                            && self.recovery_due(&entry.serial, entry.transport)
+                        {
+                            self.spawn(self.clone().recover(entry.serial.clone()));
                         }
                     }
-                    Err(error) => {
-                        let message = format!("{error:#}");
-                        if last_error.as_ref() != Some(&message) {
-                            log::warn!("Car Thing forwarding: {message}");
-                        }
-                        last_error = Some(message);
-                        stuck.interrupted();
-                        misses += 1;
-                        if misses > LIST_MISSES {
-                            links.bound.clear();
-                            delay = retry;
-                            retry = (retry * 2).min(self.pace.max_retry);
-                        }
+                    let expected = wanted.iter().chain(pending.keys());
+                    tokio::select! {
+                        biased;
+                        () = self.stopped() => break,
+                        () = stuck.check(listing, expected, Instant::now()) => {}
                     }
+                    listing.restarted = false;
                 }
             }
             self.publish(&links.bound);
             attachments.retain(|serial, _| links.bound.contains_key(serial));
-            tokio::select! {
+            list_changed = tokio::select! {
                 () = self.stopped() => break,
-                () = sleep(delay) => {}
-            }
+                () = sleep(delay) => false,
+                () = server.list_changed() => true,
+            };
         }
         self.bound.send_replace(Bound::new());
     }
@@ -782,7 +820,10 @@ impl Manager {
         self.recovery_ended(&serial, recovery.is_err());
         match recovery {
             Ok(Recovery::Recovered) => {
-                log::info!("Car Thing {serial}: recovered an interrupted install")
+                log::info!("Car Thing {serial}: recovered an interrupted install");
+                if self.bound.borrow().contains_key(&serial) {
+                    self.send_backlight(&serial).await;
+                }
             }
             Ok(Recovery::OtherSlot(message)) => log::warn!("Car Thing {serial}: {message}"),
             Ok(Recovery::Nothing | Recovery::Busy) => {}
@@ -1033,6 +1074,7 @@ impl Manager {
                         )
                     }
                 }
+                self.send_backlight(&serial).await;
             }
         }
     }
@@ -1059,8 +1101,23 @@ impl Manager {
         Ok(serial.to_owned())
     }
 
-    async fn list(&self) -> Result<Value> {
+    fn note_listing(&self, listing: &Listing) {
+        *guard(&self.recent) = Some((Instant::now(), listing.clone()));
+    }
+
+    async fn recent_listing(&self) -> Result<Listing> {
+        if let Some((at, listing)) = &*guard(&self.recent)
+            && at.elapsed() < RECENT_LIST
+        {
+            return Ok(listing.clone());
+        }
         let listing = self.adb.devices().await?;
+        self.note_listing(&listing);
+        Ok(listing)
+    }
+
+    async fn list(&self) -> Result<Value> {
+        let listing = self.recent_listing().await?;
         let credentials = self.store.devices()?;
         let enrolled: Vec<&String> = credentials.keys().collect();
         let needs_reinstall: Vec<&String> = credentials
@@ -1121,6 +1178,9 @@ impl Manager {
                 .await;
             drop(held);
             drop(installing);
+            if kind != Kind::Uninstall && manager.bound.borrow().contains_key(&serial) {
+                manager.send_backlight(&serial).await;
+            }
             match &done {
                 Ok(done) => {
                     log::info!("Car Thing {serial}: {} done", kind.name());
@@ -1208,7 +1268,9 @@ fn damage(probe: &Probe, keyed: bool, timings: Timings) -> Option<(Kind, &'stati
 }
 
 fn retimed(probe: &Probe, timings: Timings) -> Option<(Kind, &'static str)> {
-    (probe.sleepd && probe.timings.is_some_and(|installed| installed != timings)).then_some((
+    (probe.sleepd
+        && (probe.lacks_dim_time || probe.timings.is_some_and(|installed| installed != timings)))
+    .then_some((
         Kind::Sleepd(timings),
         "its sleep timings differ from the settings",
     ))

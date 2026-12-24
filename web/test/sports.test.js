@@ -228,25 +228,26 @@ test('every roll ends in under a second; what is not a plain score does not roll
   }
 });
 
-test('basketball keeps three places: 99 to 100 rolls without a shift, other leagues still make room', () => {
+test('basketball always has the three-digit size: 99 to 100 slides over but never shrinks', () => {
   const roll = (league, from, to) => {
     const ctl = setup({ games: [scored(from, 0, { league })], open: true });
     ctl.onMessage(sports(scored(to, 0, { league })), T0 + 10);
     return shown(ctl, T0 + 10).away;
   };
   for (const league of ['nba', 'wnba']) {
-    const more = roll(league, 99, 100).roll;
-    assert.deepStrictEqual([more.shift, more.digits.map((d) => d.from + d.to)], [null, ['1', '90', '90']]);
+    const more = roll(league, 99, 100);
+    assert.strictEqual(more.wide, true);
+    assert.deepStrictEqual([more.roll.shift.sameSize, more.roll.shift.back], [true, false]);
+    assert.deepStrictEqual(more.roll.digits.map((d) => d.from + d.to), ['1', '90', '90']);
     const less = roll(league, 100, 99).roll;
-    assert.deepStrictEqual([less.shift, less.up], [null, false]);
-    assert.ok(less.ms < 1000 && less.digits.every((d) => d.delay + less.rollMs <= less.ms));
-    const low = roll(league, 8, 10);
-    assert.deepStrictEqual([low.slots, low.roll.digits.map((d) => d.delay === null)], [3, [true, false, false]]);
+    assert.deepStrictEqual([less.shift.sameSize, less.shift.back, less.up], [true, true, false]);
+    assert.ok(less.ms < 1000);
+    assert.strictEqual(roll(league, 8, 10).roll.digits.length, 2);
+    assert.strictEqual(roll(league, 54, 56).roll.shift, null);
   }
   for (const league of ['nfl', 'nhl', 'mlb', 'mls']) {
     const away = roll(league, 99, 100);
-    assert.deepStrictEqual([away.slots, away.roll], [0, Object.assign({ turn: away.roll.turn, elapsed: 0 }, CTP.scoreRoll('99', '100'))]);
-    assert.ok(away.roll.shift);
+    assert.deepStrictEqual([away.wide, away.roll.shift.sameSize], [false, false]);
   }
 });
 

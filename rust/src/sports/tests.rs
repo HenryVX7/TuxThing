@@ -698,6 +698,7 @@ struct Script {
     calls: Mutex<Vec<String>>,
     boards: Mutex<HashMap<String, Value>>,
     down: Mutex<Option<u16>>,
+    retry_after: Mutex<Option<Duration>>,
 }
 
 struct Handle(Arc<Script>);
@@ -709,7 +710,12 @@ impl Fetch for Handle {
         let call = call.replace("https://x.test/", "");
         self.0.calls.lock().unwrap().push(call.clone());
         let down = *self.0.down.lock().unwrap();
+        let retry_after = *self.0.retry_after.lock().unwrap();
         let reply = match (down, day) {
+            (Some(status), _) if retry_after.is_some() => Err(anyhow!(Refused {
+                status,
+                retry_after
+            })),
             (Some(0), _) => Err(anyhow::anyhow!("connection refused")),
             (Some(status), _) => Ok((status, Value::Null)),
             (None, None) => Ok((200, fixture("nfl-teams"))),
@@ -1085,9 +1091,9 @@ async fn an_outage_greys_the_score_then_hides_it_then_recovers() {
     let calls = bench
         .run(Audience::Viewing, good + 5 * MINUTE, good + 6 * MINUTE)
         .await;
-    assert!(calls.len() >= 5);
+    assert!(calls.len() <= 1);
     bench.down(None);
-    let back = good + 7 * MINUTE;
+    let back = good + 11 * MINUTE;
     bench.poll(Audience::Viewing, back).await;
     assert_eq!(bench.sports.games(back)[0].stale_since, None);
     let health = bench.sports.health();
@@ -1119,6 +1125,138 @@ async fn a_schedule_failure_is_retried_with_growing_pauses() {
         .collect();
     assert_eq!(teams[..5], [0, 1, 3, 7, 15]);
     assert!(teams.windows(2).all(|pair| pair[1] - pair[0] <= 10));
+}
+
+fn board_seconds(calls: &[(u64, String)], from: u64) -> Vec<u64> {
+    let boards = calls.iter().filter(|(_, call)| call.contains("scoreboard"));
+    boards.map(|(at, _)| (at - from) / SECOND).collect()
+}
+
+#[tokio::test]
+async fn failures_during_a_game_are_retried_with_growing_pauses() {
+    let refused = ([0, 10, 30, 70, 150, 310, 610, 910], 16);
+    let unanswered = ([0, 10, 30, 70, 130, 190, 250, 310], 62);
+    for (status, (first, count)) in [
+        (403, refused),
+        (429, refused),
+        (500, unanswered),
+        (503, unanswered),
+        (0, unanswered),
+    ] {
+        let bench = Bench::new();
+        bench.board(&[live("1", START)]);
+        bench.run(Audience::Viewing, START, START + MINUTE).await;
+        bench.down(Some(status));
+        let from = START + MINUTE;
+        let calls = bench.run(Audience::Viewing, from, from + HOUR).await;
+        let asked = board_seconds(&calls, from);
+        assert_eq!(asked[..8], first, "{status}");
+        assert_eq!(asked.len(), count, "{status}");
+        bench.down(None);
+        let back = from + HOUR + 5 * MINUTE;
+        let calls = bench.run(Audience::Viewing, back, back + MINUTE).await;
+        assert_eq!(board_seconds(&calls, back), [0, 10, 20, 30, 40, 50]);
+        bench.down(Some(status));
+        let again = back + MINUTE;
+        let calls = bench.run(Audience::Viewing, again, again + MINUTE).await;
+        assert_eq!(board_seconds(&calls, again), [0, 10, 30]);
+    }
+}
+
+#[tokio::test]
+async fn a_live_game_stays_on_screen_through_a_short_outage() {
+    let bench = Bench::new();
+    bench.board(&[live("1", START)]);
+    bench.run(Audience::Viewing, START, START + MINUTE).await;
+    let from = START + MINUTE;
+    let back = from + 151 * SECOND;
+    let end = from + 4 * MINUTE;
+    bench.down(Some(0));
+    bench.run(Audience::Viewing, from, back).await;
+    assert_eq!(bench.states(back).len(), 1);
+    bench.down(None);
+    bench.run(Audience::Viewing, back, end).await;
+    assert_eq!(bench.sports.games(end)[0].stale_since, None);
+}
+
+#[tokio::test]
+async fn a_refusal_after_an_outage_grows_from_its_own_count() {
+    let bench = Bench::new();
+    bench.board(&[live("1", START)]);
+    bench.run(Audience::Viewing, START, START + MINUTE).await;
+    let from = START + MINUTE;
+    let refused = from + 190 * SECOND;
+    bench.down(Some(0));
+    bench.run(Audience::Viewing, from, refused).await;
+    bench.down(Some(429));
+    let calls = bench
+        .run(Audience::Viewing, refused, refused + 15 * MINUTE)
+        .await;
+    assert_eq!(
+        board_seconds(&calls, refused),
+        [0, 60, 120, 180, 260, 420, 720]
+    );
+}
+
+#[tokio::test]
+async fn failures_after_a_quiet_hour_start_with_short_pauses() {
+    for status in [429, 0] {
+        let bench = Bench::new();
+        bench.board(&[live("1", START)]);
+        bench.run(Audience::Viewing, START, START + MINUTE).await;
+        bench.down(Some(status));
+        let from = START + MINUTE;
+        let left = from + 10 * MINUTE;
+        bench.run(Audience::Viewing, from, left).await;
+        let again = left + HOUR;
+        let calls = bench.run(Audience::Viewing, again, again + MINUTE).await;
+        assert_eq!(board_seconds(&calls, again), [0, 10, 30], "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_that_names_a_wait_is_obeyed_up_to_the_longest_pause() {
+    for (status, told, second) in [
+        (429, 3, 10),
+        (429, 45, 45),
+        (429, 120, 120),
+        (429, 86_400, 300),
+        (503, 120, 120),
+        (503, 86_400, 300),
+    ] {
+        let bench = Bench::new();
+        bench.board(&[live("1", START)]);
+        bench.run(Audience::Viewing, START, START + MINUTE).await;
+        bench.down(Some(status));
+        *bench.script.retry_after.lock().unwrap() = Some(Duration::from_secs(told));
+        let from = START + MINUTE;
+        let calls = bench.run(Audience::Viewing, from, from + 6 * MINUTE).await;
+        assert_eq!(board_seconds(&calls, from)[..2], [0, second], "{told}");
+        bench.poll(Audience::Viewing, from + HOUR).await;
+        let wait = second * SECOND;
+        assert!(bench.sports.next_wake(Audience::Viewing, from + HOUR) >= Some(from + HOUR + wait));
+    }
+}
+
+#[test]
+fn one_refusing_league_does_not_slow_another() {
+    let mut tracker = tracker::Tracker::default();
+    tracker.follow(vec![key("nfl/har"), key("nba/lin")]);
+    tracker.observe(START, 0);
+    for target in tracker.begin(Audience::Viewing) {
+        if target.league() == League::Nfl {
+            let failure = Failure {
+                error: "ESPN answered 429".into(),
+                refused: true,
+                told_to_wait: Some(2 * MINUTE),
+            };
+            tracker.failed(target, failure, 0);
+        }
+    }
+    tracker.observe(START + 70 * SECOND, 70 * SECOND);
+    let due = tracker.begin(Audience::Viewing);
+    assert!(!due.is_empty());
+    assert!(due.iter().all(|target| target.league() == League::Nba));
 }
 
 #[tokio::test]
@@ -1622,6 +1760,41 @@ async fn an_outage_is_forgotten_while_its_league_is_not_followed() {
 }
 
 #[tokio::test]
+async fn a_league_followed_again_is_asked_soon_after_many_failures() {
+    for status in [429, 0] {
+        let bench = Bench::new();
+        bench.board(&[live("1", START)]);
+        bench.run(Audience::Viewing, START, START + MINUTE).await;
+        bench.down(Some(status));
+        let from = START + MINUTE;
+        let now = from + 560 * SECOND;
+        let calls = bench.run(Audience::Viewing, from, now).await;
+        assert!(board_seconds(&calls, from).len() >= 6);
+        let paused = bench.sports.next_wake(Audience::Viewing, now);
+        assert!(paused > Some(now + 10 * SECOND), "{status}");
+        bench.sports.follow(Vec::new());
+        bench.sports.follow(vec![key("nfl/har")]);
+        let again = bench.sports.next_wake(Audience::Viewing, now);
+        assert!(again <= Some(now + 10 * SECOND), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_league_followed_again_still_gets_the_wait_espn_named() {
+    let bench = Bench::new();
+    bench.board(&[live("1", START)]);
+    bench.run(Audience::Viewing, START, START + MINUTE).await;
+    bench.down(Some(429));
+    *bench.script.retry_after.lock().unwrap() = Some(Duration::from_secs(120));
+    let from = START + MINUTE;
+    bench.poll(Audience::Viewing, from).await;
+    bench.sports.follow(Vec::new());
+    bench.sports.follow(vec![key("nfl/har")]);
+    let calls = bench.run(Audience::Viewing, from, from + 3 * MINUTE).await;
+    assert_eq!(board_seconds(&calls, from), [120]);
+}
+
+#[tokio::test]
 async fn a_dropped_request_is_repeated_soon() {
     struct Hanging(Arc<Mutex<usize>>);
     impl Fetch for Hanging {
@@ -2080,7 +2253,11 @@ async fn a_failing_team_list_is_not_a_scores_outage() {
     tracker.begin(Audience::Viewing);
     let day = Day::at(START);
     tracker.scoreboard_loaded(League::Nfl, day, events(League::Nfl, "nfl-live"), 0);
-    tracker.failed(Target::Teams(League::Nfl), "ESPN answered 503".into(), 0);
+    let failure = Failure {
+        error: "ESPN answered 503".into(),
+        ..Failure::default()
+    };
+    tracker.failed(Target::Teams(League::Nfl), failure, 0);
     let health = tracker.health();
     assert_eq!((health.source, health.error), (Source::Ok, None));
 }

@@ -204,45 +204,43 @@ test('after a roll, also an interrupted one, the score is exactly one that never
 
 // ---- basketball
 
-const left = (name) => score(name).left + textWidth(scoreNode(name)) - page.px(scoreNode(name), 'letter-spacing');
-
-test('basketball scores have the three-digit size and place from the start, other leagues only when they need it', () => {
+test('basketball scores have the three-digit size from the start and sit in the middle of their space', () => {
   const size = (league, n) => {
     show({ league, away: side('BUF', n, '/logo'), home: side('CHI', n, '/logo') });
     return page.px(scoreNode('away'), 'font-size');
   };
   for (const league of ['nba', 'wnba']) {
-    const ends = [8, 54, 108].map((n) => {
+    for (const n of [8, 54, 108]) {
       assert.strictEqual(size(league, n), 70);
-      assert.ok(scoreNode('away').textContent.endsWith(String(n)));
       assertMiddleFits(4);
-      return [left('away'), left('home')];
-    });
-    assert.deepStrictEqual(ends[0], ends[2]);
-    assert.deepStrictEqual(ends[1], ends[2]);
-    const spare = scoreNode('away').querySelectorAll('.sp-room');
-    assert.strictEqual(spare.length, 0);
-    size(league, 8);
-    assert.strictEqual(page.value(scoreNode('away').querySelector('.sp-room'), 'visibility'), 'hidden');
+      for (const name of ['away', 'home']) {
+        assert.strictEqual(page.value(scoreNode(name), 'text-align'), 'center');
+        assert.deepStrictEqual(scoreNode(name).childNodes.map((c) => c.tagName + c.textContent), ['#text' + n]);
+      }
+    }
   }
   for (const league of ['nfl', 'mlb', 'nhl', 'mls']) {
     assert.deepStrictEqual([size(league, 8), size(league, 54), size(league, 108)], [100, 100, 70]);
-    assert.strictEqual(scoreNode('away').querySelectorAll('.sp-room').length, 0);
   }
   show({ state: 'pre', period: null, clock: null, away: side('BUF', null), home: side('CHI', null) });
   assert.strictEqual(scoreNode('away').textContent, '');
 });
 
-test('a rolling basketball score changes nothing in the layout: three places, no shift', () => {
-  for (const [from, to, rolling] of [[8, 9, 1], [9, 10, 2], [54, 56, 1], [99, 100, 3], [100, 99, 3], [108, 110, 2]]) {
+test('a basketball score that gains or loses a digit slides from its old middle at the same size', () => {
+  for (const [from, to] of [[8, 9], [9, 10], [54, 56], [9, 100], [99, 100], [100, 99], [108, 110]]) {
     show({ league: 'nba', away: side('BUF', from, '/logo') });
-    const before = [page.px(scoreNode('away'), 'font-size'), textWidth(scoreNode('away'))];
     change(from, to, 100, 'nba');
     const row = scoreNode('away').querySelector('.sp-row');
-    assert.strictEqual(page.value(row, 'animation-name'), null);
-    assert.strictEqual(row.querySelectorAll('.sp-window').length, rolling);
-    const places = row.querySelectorAll('.sp-digit');
-    assert.deepStrictEqual([page.px(scoreNode('away'), 'font-size'), places.length * advance(places[0])].map(Math.round), before.map(Math.round));
+    const lengths = [String(from).length, String(to).length];
+    const [short, long] = [Math.min(...lengths), Math.max(...lengths)];
+    const name = page.value(row, 'animation-name');
+    assert.strictEqual(page.px(scoreNode('away'), 'font-size'), 70);
+    assert.strictEqual(!!name, short !== long, from + ' to ' + to);
+    if (name) {
+      assert.doesNotMatch(page.keyframes[name], /scale/);
+      const move = parseFloat(/translateX\((-[\d.]+)%\)/.exec(page.keyframes[name])[1]) / 100 * long;
+      assert.ok(Math.abs(move + (long - short) / 2) < 0.01, from + ' to ' + to + ' starts off centre');
+    }
     page.pass(1000);
     assert.strictEqual(scoreNode('away').querySelector('.sp-row'), null);
   }

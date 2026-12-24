@@ -1,12 +1,14 @@
 use super::{Session, TIMEOUT, bus_call, streams};
-use crate::model::{Audio, AudioAction, AudioPrefs, Input, Player};
+use crate::model::{
+    AudioAction, AudioPrefs, Input, Mic, Misses, Output, Player, Reading, reads_mic,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
     ffi::{c_int, c_ulong},
-    io::{self, Read},
+    io::{self, BufRead, BufReader, Read},
     os::unix::process::CommandExt,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
     time::Instant,
@@ -29,18 +31,45 @@ fn die_with_parent() -> io::Result<()> {
     }
 }
 
-fn run(program: &str, args: &[&str]) -> Result<String> {
-    let started = Instant::now();
+fn start(program: &str, args: &[&str]) -> Result<Child> {
     let mut command = Command::new(program);
     unsafe { command.pre_exec(die_with_parent) };
-    let mut child = command
+    command
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("starting {program}"))?;
+        .with_context(|| format!("starting {program}"))
+}
+
+fn concerns_audio(event: &str) -> bool {
+    event
+        .split_once(" on ")
+        .and_then(|(_, object)| object.split_whitespace().next())
+        .is_some_and(|kind| matches!(kind, "sink" | "sink-input" | "source" | "server"))
+}
+
+pub fn follow_audio(started: impl FnOnce(), changed: impl Fn()) -> Result<()> {
+    let mut child = start("pactl", &["subscribe"])?;
+    if let Some(stdout) = child.stdout.take() {
+        started();
+        for line in BufReader::new(stdout).split(b'\n') {
+            let Ok(line) = line else { break };
+            if concerns_audio(&String::from_utf8_lossy(&line)) {
+                changed();
+            }
+        }
+    }
+    let _ = child.kill();
+    let status = child.wait()?;
+    bail!("pactl subscribe ended: {status}")
+}
+
+fn run(program: &str, args: &[&str]) -> Result<String> {
+    let started = Instant::now();
+    let mut child = start(program, args)?;
     let stdout = child.stdout.take().context("missing audio command pipe")?;
     let (tx, rx) = mpsc::channel();
     let reader = thread::Builder::new().spawn(move || {
@@ -141,26 +170,25 @@ fn mic_names(source: &Value) -> impl Iterator<Item = &str> {
     .filter_map(Value::as_str)
 }
 
-fn chosen_source<'a>(sources: &'a [Value], prefs: &AudioPrefs) -> Result<&'a Value> {
+fn chosen_source<'a>(sources: &'a [Value], prefs: &AudioPrefs) -> Result<Option<&'a Value>> {
     if prefs.mic_match.trim().is_empty() {
         let default = run("pactl", &["get-default-source"])?;
         let name = default.trim();
-        return sources
-            .iter()
-            .find(|s| s["name"] == name)
-            .context("default input unavailable");
+        return Ok(sources.iter().find(|s| s["name"] == name));
     }
-    sources
+    Ok(sources
         .iter()
-        .find(|s| mic_label(s).is_some() && prefs.mic_matches(mic_names(s)))
-        .context("selected input unavailable")
+        .find(|s| mic_label(s).is_some() && prefs.mic_matches(mic_names(s))))
 }
 
-fn microphone(prefs: &AudioPrefs, toggle: bool) -> Result<(String, bool)> {
+fn microphone(prefs: &AudioPrefs, toggle: bool) -> Result<Mic> {
     let sources = list("sources")?;
-    let source = chosen_source(&sources, prefs)?;
+    let Some((source, label)) =
+        chosen_source(&sources, prefs)?.and_then(|source| Some((source, mic_label(source)?)))
+    else {
+        return Ok(Mic::missing(prefs));
+    };
     let name = source["name"].as_str().unwrap_or_default();
-    let label = mic_label(source).context("input is not a microphone")?;
     let muted = if toggle {
         run("pactl", &["set-source-mute", name, "toggle"])?;
         pa_mute(&run("pactl", &["get-source-mute", name])?)?
@@ -169,7 +197,7 @@ fn microphone(prefs: &AudioPrefs, toggle: bool) -> Result<(String, bool)> {
             .as_bool()
             .context("missing microphone mute state")?
     };
-    Ok((label.to_owned(), muted))
+    Ok(Mic::found(label.to_owned(), muted))
 }
 
 fn input(source: &Value, default: &str) -> Option<Input> {
@@ -225,25 +253,39 @@ impl Target {
 }
 
 #[derive(Default)]
-pub struct Sound(Session);
+pub struct Sound {
+    session: Session,
+    stream_misses: Misses,
+}
 
 impl Sound {
-    fn output(&mut self, player: Option<&Player>) -> Result<(Target, Audio)> {
+    fn streams(&mut self, refresh: bool) -> Result<Option<Vec<Value>>> {
+        match list("sink-inputs") {
+            Ok(inputs) => {
+                self.stream_misses.clear();
+                Ok(Some(inputs))
+            }
+            Err(_) if refresh && !self.stream_misses.tolerate() => Ok(None),
+            Err(_) if !refresh && self.stream_misses.exhausted() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn output(&mut self, player: Option<&Player>, refresh: bool) -> Result<(Target, Output)> {
         if let Some(player) = player {
             let pid = self
-                .0
+                .session
                 .with(|bus| bus_call(bus, "GetConnectionUnixProcessID", &(player.id.as_str(),)))
                 .ok();
-            if let Ok(inputs) = list("sink-inputs")
+            if let Some(inputs) = self.streams(refresh)?
                 && let Some(streams) = streams::resolve(player, pid, &inputs)
             {
                 return Ok((
                     Target::Streams(streams.indices),
-                    Audio {
+                    Output {
                         level: streams.level,
                         muted: streams.muted,
                         player_id: Some(player.id.clone()),
-                        ..Audio::default()
                     },
                 ));
             }
@@ -253,10 +295,10 @@ impl Sound {
         {
             return Ok((
                 Target::WirePlumber,
-                Audio {
+                Output {
                     level,
                     muted,
-                    ..Audio::default()
+                    player_id: None,
                 },
             ));
         }
@@ -265,10 +307,10 @@ impl Sound {
         let muted = pa_mute(&run("pactl", &["get-sink-mute", PA_SINK])?)?;
         Ok((
             Target::Pulse,
-            Audio {
+            Output {
                 level,
                 muted,
-                ..Audio::default()
+                player_id: None,
             },
         ))
     }
@@ -278,48 +320,36 @@ impl Sound {
         player: Option<&Player>,
         action: Option<AudioAction>,
         prefs: &AudioPrefs,
-    ) -> Result<Audio> {
+    ) -> Reading {
         let toggle = action == Some(AudioAction::ToggleMic);
-        let mic = microphone(prefs, toggle).or_else(|e| {
-            if toggle {
-                microphone(prefs, false)
-            } else {
-                Err(e)
-            }
-        });
-        let mut audio = match self.adjusted(prefs.knob_player(player), action) {
-            Err(_) if mic.is_ok() && (toggle || action.is_none()) => Audio::default(),
-            result => result?,
-        };
-        match mic {
-            Ok((label, muted)) => {
-                audio.mic_present = true;
-                audio.mic_name = label;
-                audio.mic_muted = muted;
-            }
-            Err(_) => audio.mic_name = prefs.mic_match.trim().to_owned(),
+        Reading {
+            mic: reads_mic(action).then(|| match microphone(prefs, toggle) {
+                Err(_) if toggle => microphone(prefs, false),
+                read => read,
+            }),
+            output: self.adjusted(prefs.knob_player(player), action),
         }
-        Ok(audio)
     }
 
-    fn adjusted(&mut self, player: Option<&Player>, action: Option<AudioAction>) -> Result<Audio> {
-        let (target, mut audio) = self.output(player)?;
+    fn adjusted(&mut self, player: Option<&Player>, action: Option<AudioAction>) -> Result<Output> {
+        let refresh = action.is_none();
+        let (target, mut output) = self.output(player, refresh)?;
         match action {
             Some(AudioAction::Step(delta)) if delta != 0 => {
-                let level = i32::from(audio.level).saturating_add(delta).clamp(0, 100);
-                if delta > 0 && audio.muted {
+                let level = i32::from(output.level).saturating_add(delta).clamp(0, 100);
+                if delta > 0 && output.muted {
                     target.set("0", true)?;
                 }
                 target.set(&format!("{level}%"), false)?;
-                audio = self.output(player)?.1;
+                output = self.output(player, refresh)?.1;
             }
             Some(AudioAction::ToggleMute) => {
-                target.set(if audio.muted { "0" } else { "1" }, true)?;
-                audio = self.output(player)?.1;
+                target.set(if output.muted { "0" } else { "1" }, true)?;
+                output = self.output(player, refresh)?.1;
             }
             _ => {}
         }
-        Ok(audio)
+        Ok(output)
     }
 
     pub fn inputs(&mut self) -> Result<Vec<Input>> {
@@ -351,6 +381,26 @@ mod tests {
     }
 
     #[test]
+    fn follows_levels_and_devices_but_not_the_clients_that_read_them() {
+        for event in [
+            "Event 'change' on sink #56",
+            "Event 'new' on sink-input #301",
+            "Event 'remove' on source #57",
+            "Event 'change' on server",
+        ] {
+            assert!(concerns_audio(event), "{event}");
+        }
+        for event in [
+            "Event 'new' on client #302",
+            "Event 'change' on source-output #9",
+            "Event 'change' on card #41",
+            "",
+        ] {
+            assert!(!concerns_audio(event), "{event}");
+        }
+    }
+
+    #[test]
     fn prefers_nick_and_rejects_monitor_inputs() {
         let mut src = json!({"name":"alsa_input","description":"USB","monitor_of_sink":"n/a","properties":{"node.nick":"Headset"}});
         assert_eq!(mic_label(&src), Some("Headset"));
@@ -371,11 +421,15 @@ mod tests {
         };
         for needle in ["desk", "YETI", "usb audio"] {
             assert_eq!(
-                chosen_source(&sources, &prefs(needle)).unwrap()["name"],
+                chosen_source(&sources, &prefs(needle)).unwrap().unwrap()["name"],
                 "usb"
             );
         }
-        assert!(chosen_source(&sources, &prefs("headset")).is_err());
+        assert!(
+            chosen_source(&sources, &prefs("headset"))
+                .unwrap()
+                .is_none()
+        );
         let listed: Vec<_> = sources.iter().filter_map(|s| input(s, "usb")).collect();
         assert_eq!(
             listed,

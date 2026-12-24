@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync, writeSync, chmodSync, mkdtempSync } from "node:fs";
+import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync, writeSync, chmodSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createConnection } from "node:net";
 import { join, resolve } from "node:path";
@@ -8,13 +8,27 @@ import { Bus, DBusError } from "./dbus.mjs";
 
 const SELF = import.meta.filename;
 const BINARY = process.env.TUXTHING_BINARY ?? resolve(import.meta.dirname, "..", "target", "debug", "tuxthing");
+const WAIT_FACTOR = Number(process.env.TUXTHING_TEST_WAIT_FACTOR || 1);
+const patient = (ms) => ms * WAIT_FACTOR;
 const FAKE_STATE = "TUXTHING_FAKE_AUDIO";
 const PREFIX = "org.mpris.MediaPlayer2.";
+const SLOW_TOOL_MS = 1_200;
 const TRACK = "/org/mpris/MediaPlayer2/Track/1";
 const ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg"/>';
 const LISTENING = /Listening on http:\/\/127\.0\.0\.1:(\d+)/;
 const FIRST = `${PREFIX}mockplayer`;
 const SECOND = `${PREFIX}notrack.instance42`;
+
+const WORDY = `${PREFIX}wordy`;
+const LATE_PLAYERS = {
+  [WORDY]: {
+    identity: "Wordy",
+    status: "Playing",
+    position: 0,
+    previous: false,
+    metadata: { "xesam:title": ["s", "t".repeat(100_000)], "xesam:artist": ["as", ["a".repeat(70_000)]] },
+  },
+};
 
 const PLAYERS = {
   [FIRST]: {
@@ -65,21 +79,27 @@ function childPids(pid) {
   }
 }
 
+function claimed(mine, lock) {
+  try {
+    linkSync(mine, lock);
+    return true;
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+  try {
+    if (!alive(Number(readFileSync(lock, "utf8")))) rmSync(lock, { force: true });
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return false;
+}
+
 function withLock(path, action) {
   const lock = `${path}.lock`;
-  for (;;) {
-    try {
-      const fd = openSync(lock, "wx");
-      writeSync(fd, String(process.pid));
-      closeSync(fd);
-      break;
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      const owner = Number(readFileSync(lock, { encoding: "utf8", flag: "a+" }));
-      if (owner && !alive(owner)) rmSync(lock, { force: true });
-      else blockFor(2);
-    }
-  }
+  const mine = `${lock}.${process.pid}`;
+  writeFileSync(mine, String(process.pid));
+  while (!claimed(mine, lock)) blockFor(2);
+  unlinkSync(mine);
   try {
     return action();
   } finally {
@@ -92,16 +112,34 @@ function lockedState(path, update) {
     const state = JSON.parse(readFileSync(path, "utf8"));
     if (update) {
       update(state);
-      writeFileSync(path, JSON.stringify(state));
+      const next = `${path}.${process.pid}`;
+      writeFileSync(next, JSON.stringify(state));
+      renameSync(next, path);
     }
     return state;
   });
+}
+
+function subscribe(path) {
+  const tell = (event) => writeSync(1, `Event ${event}\n`);
+  let last = readFileSync(path, "utf8");
+  for (;;) {
+    blockFor(20);
+    const next = readFileSync(path, "utf8");
+    if (next === last) continue;
+    last = next;
+    if (JSON.parse(next).drop_subscribers) return 1;
+    tell("'new' on client #300");
+    tell("'change' on sink #1");
+  }
 }
 
 function fakeAudio(tool, args) {
   const path = process.env[FAKE_STATE];
   const argv = [tool, ...args];
   appendFileSync(path.replace(/\.json$/, ".log"), JSON.stringify({ pid: process.pid, argv }) + "\n");
+  if (lockedState(path).slow === argv.join(" ")) blockFor(SLOW_TOOL_MS);
+  if (args.join(" ") === "subscribe" && !lockedState(path).hang) return subscribe(path);
   if (JSON.stringify(lockedState(path).hang) === JSON.stringify(argv)) {
     appendFileSync(path.replace(/\.json$/, ".hung"), `${process.pid}\n`);
     blockFor(60_000);
@@ -132,6 +170,10 @@ function fakeAudio(tool, args) {
     } else if (tool === "pactl" && command === "get-sink-mute @DEFAULT_SINK@") {
       out.push(sink.mute ? "Mute: yes" : "Mute: no");
     } else if (tool === "pactl" && command === "-f json list sink-inputs") {
+      if (state.failures > 0) {
+        state.failures -= 1;
+        return 1;
+      }
       out.push(
         JSON.stringify(
           state.inputs.map((i) => ({
@@ -178,7 +220,7 @@ function fakeAudio(tool, args) {
 }
 
 async function mockPlayer(name, logPath) {
-  const spec = PLAYERS[name];
+  const spec = PLAYERS[name] ?? LATE_PLAYERS[name];
   const player = { status: spec.status, position: spec.position };
   const record = (member, ...args) => appendFileSync(logPath, JSON.stringify({ player: name, member, args }) + "\n");
   const properties = {
@@ -221,6 +263,7 @@ async function mockPlayer(name, logPath) {
     if (message.interface === "org.freedesktop.DBus.Properties") {
       const all = properties[message.body[0]];
       if (!all) throw new DBusError("org.freedesktop.DBus.Error.UnknownInterface", message.body[0]);
+      if (message.member === "GetAll") appendFileSync(`${logPath}.reads`, ".");
       if (message.member === "GetAll") return { signature: "a{sv}", body: [all()] };
       if (message.member === "Get") return { signature: "v", body: [all()[message.body[1]]] };
     }
@@ -238,14 +281,18 @@ async function mockPlayer(name, logPath) {
 function initialAudio(pids) {
   return {
     hang: null,
+    slow: null,
+    noise: 0,
     no_output: false,
+    failures: 0,
+    drop_subscribers: false,
     sink: { volume: 50, mute: false },
     inputs: [
       {
         index: 7,
         corked: false,
         mute: false,
-        volume: 40,
+        volume: 33,
         properties: { "application.name": "Something Else", "application.process.id": String(pids[FIRST]) },
       },
       {
@@ -293,9 +340,9 @@ function readLines(path) {
 }
 
 async function until(label, check, ms = 8_000) {
-  const deadline = Date.now() + ms;
+  const deadline = Date.now() + patient(ms);
   for (;;) {
-    const found = check();
+    const found = await check();
     if (found) return found;
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
     await sleep(50);
@@ -343,7 +390,7 @@ class Client {
   }
 
   async until(label, predicate, ms = 10_000) {
-    const deadline = Date.now() + ms;
+    const deadline = Date.now() + patient(ms);
     for (;;) {
       if (this.state !== null) {
         try {
@@ -421,6 +468,23 @@ class Harness {
     return this.audioCalls().map((call) => call.argv);
   }
 
+  playerReads() {
+    return readFileSync(`${this.callsPath}.reads`, "utf8").length;
+  }
+
+  readsFrom(start, count) {
+    return until(`${count} player reads`, () => this.playerReads() >= start + count, 20_000);
+  }
+
+  async quietAudio(reads = 12) {
+    for (let i = 0; i < 6; i += 1) {
+      const calls = this.audioCalls().length;
+      await this.readsFrom(this.playerReads(), reads);
+      if (this.audioCalls().length === calls) return calls;
+    }
+    throw new Error("the audio tools keep running with nobody connected");
+  }
+
   playerCalls() {
     return readLines(this.callsPath);
   }
@@ -445,7 +509,7 @@ class Harness {
     this.players[name] = child;
     let text = "";
     await new Promise((done, fail) => {
-      const timer = setTimeout(() => fail(new Error(`player ${name} failed to start`)), 10_000);
+      const timer = setTimeout(() => fail(new Error(`player ${name} failed to start`)), patient(10_000));
       child.stdout.setEncoding("utf8").on("data", (chunk) => {
         text += chunk;
         if (text.includes("ready\n")) {
@@ -466,7 +530,7 @@ class Harness {
       service.stderr += chunk;
     });
     service.port = await new Promise((done, fail) => {
-      const timer = setTimeout(() => fail(new Error(`no listening line within 15 s:\n${service.stdout}`)), 15_000);
+      const timer = setTimeout(() => fail(new Error(`no listening line:\n${service.stdout}`)), patient(15_000));
       child.once("exit", (code) => fail(new Error(`service exited early (${code})`)));
       child.stdout.setEncoding("utf8").on("data", (chunk) => {
         service.stdout += chunk;
@@ -482,7 +546,7 @@ class Harness {
 
   async interrupt(service) {
     service.child.kill("SIGINT");
-    const code = await Promise.race([service.child.exited, sleep(10_000).then(() => "timeout")]);
+    const code = await Promise.race([service.child.exited, sleep(patient(10_000)).then(() => "timeout")]);
     assert.equal(code, 0, `service exited with ${code}`);
   }
 
@@ -492,7 +556,7 @@ class Harness {
     socket.write(JSON.stringify({ id: 1, op, args }) + "\n");
     const reply = await new Promise((done, fail) => {
       let text = "";
-      const timer = setTimeout(() => fail(new Error(`admin ${op} timed out`)), 10_000);
+      const timer = setTimeout(() => fail(new Error(`admin ${op} timed out`)), patient(10_000));
       socket.on("data", (chunk) => {
         text += chunk;
         if (!text.includes("\n")) return;
@@ -508,7 +572,7 @@ class Harness {
 
   async waitForHung() {
     const hung = join(this.root, "audio.hung");
-    const text = await until("hung fake audio call", () => existsSync(hung) && readFileSync(hung, "utf8").trim(), 10_000);
+    const text = await until("hung fake audio call", () => existsSync(hung) && readFileSync(hung, "utf8").trim(), 20_000);
     return Number(text.split("\n")[0]);
   }
 
@@ -547,10 +611,19 @@ async function scenario(h) {
   assert.equal(status.mode, "native", JSON.stringify(status));
   assert.equal(status.control, true, JSON.stringify(status));
 
+  await until("the first audio read", () => h.audioCalls().length > 0);
+  const unheard = await h.quietAudio();
+  await h.readsFrom(h.playerReads(), 12);
+  assert.equal(h.audioCalls().length, unheard, "audio read with nobody connected");
+  h.ok(`no audio tool runs while nobody is connected (${unheard} calls at the start)`);
+  lockedState(h.statePath, (st) => {
+    st.inputs[0].volume = 40;
+  });
+
   const c = await Client.open(service.port);
   let s = await c.until(
     "first player with stream volume and mic",
-    (s) => s.player.id === FIRST && s.volume.target === "player" && s.mic.present,
+    (s) => s.audioAvailable && s.player.id === FIRST && s.volume.target === "player" && s.mic.present,
   );
   const p = s.player;
   assert.deepEqual([p.name, p.title, p.artist, p.album], ["Mock Player", "First Song", "A, B", "Album"]);
@@ -560,6 +633,7 @@ async function scenario(h) {
   assert.equal(Object.fromEntries(s.players.map((x) => [x.id, x.name]))[SECOND], "notrack");
   assert.deepEqual([s.volume.level, s.volume.muted, s.volume.playerId], [40, false, FIRST]);
   assert.deepEqual(s.mic, { present: true, muted: false, name: "Desk Mic" });
+  assert.deepEqual(c.history.filter((s) => s.audioAvailable && s.volume.level !== 40), [], "a level from before the page was sent as known");
   h.ok("metadata, Identity fallback, pid-matched stream volume and default mic read correctly");
 
   const icon = `/icon/${FIRST}`;
@@ -603,6 +677,74 @@ async function scenario(h) {
   assert.ok(!h.audioArgv().some((a) => a[1].startsWith("set-sink-input") && a[2] === "9"), "touched another player's stream");
   h.ok("volume_step/mute_toggle target only the player's own sink-input and ack the step id");
 
+  const spinner = await Client.open(service.port);
+  const setsBefore = h.audioArgv().filter((a) => a[1] === "set-sink-input-volume").length;
+  for (let id = 1; id <= 60; id += 1) spinner.send({ type: "volume_step", id, steps: id <= 40 ? -1 : 1 });
+  await spinner.until("the whole spin applied", (s) => s.volumeAck === 60 && s.volume.level === 40);
+  const sets = h.audioArgv().filter((a) => a[1] === "set-sink-input-volume").length - setsBefore;
+  assert.ok(sets <= 10, `${sets} volume changes for one spin`);
+  assert.deepEqual(spinner.toasts, []);
+  assert.ok(spinner.history.every((s) => s.volumeAck <= 60) && c.history.every((s) => s.volumeAck <= 6));
+  spinner.send({ type: "volume_step", id: 61, steps: 4 });
+  await c.until("back at 48", (s) => s.volume.level === 48);
+  spinner.close();
+  h.ok(`a fast spin of 60 steps is ${sets} volume changes, lands where single steps would and drops none`);
+
+  const beforeFailures = c.history.length;
+  lockedState(h.statePath, (st) => {
+    st.failures = 2;
+  });
+  await until("two failed stream lists", () => lockedState(h.statePath).failures === 0);
+  lockedState(h.statePath, (st) => {
+    st.inputs[0].volume = 47;
+  });
+  await c.until("the level after the failed reads", (s) => s.volume.level === 47);
+  const during = c.history.slice(beforeFailures).map((s) => `${s.volume.target} ${s.volume.level} ${s.audioAvailable} ${s.mic.present}`);
+  assert.deepEqual([...new Set(during)].filter((v) => v !== "player 48 true true"), ["player 47 true true"]);
+  lockedState(h.statePath, (st) => {
+    st.inputs[0].volume = 48;
+  });
+  await c.until("back at 48 again", (s) => s.volume.level === 48);
+  h.ok("two failed volume reads show no other volume, target or microphone");
+
+  const subscriptions = () => h.audioArgv().filter((a) => a[1] === "subscribe").length;
+  assert.equal(subscriptions(), 1);
+  await h.quietAudio();
+  h.ok("with a page connected the audio tools run on events, not every second");
+  lockedState(h.statePath, (st) => {
+    st.drop_subscribers = true;
+  });
+  await until("a new subscription refused again", () => subscriptions() >= 2);
+  lockedState(h.statePath, (st) => {
+    st.drop_subscribers = false;
+    st.inputs[0].volume = 45;
+  });
+  await c.until("a change without a subscription", (s) => s.volume.level === 45);
+  await h.quietAudio();
+  lockedState(h.statePath, (st) => {
+    st.inputs[0].volume = 48;
+  });
+  await c.until("a change with the new subscription", (s) => s.volume.level === 48);
+  h.ok("a subscription that ends is replaced, and changes show meanwhile");
+
+  const roundTool = "pactl get-default-source";
+  const rounds = (since) => h.audioArgv().slice(since).filter((a) => a.join(" ") === roundTool).length;
+  const beforeNoise = h.audioCalls().length;
+  lockedState(h.statePath, (st) => {
+    st.slow = roundTool;
+  });
+  const noise = setInterval(() => lockedState(h.statePath, (st) => (st.noise += 1)), 50);
+  await until("six slow reads during steady events", () => rounds(beforeNoise) >= 6, 30_000);
+  clearInterval(noise);
+  const beforeStep = h.audioCalls().length;
+  c.send({ type: "volume_step", id: 7, steps: 0 });
+  await c.until("a knob step after steady events", (s) => s.volumeAck === 7, 30_000);
+  assert.ok(rounds(beforeStep) <= 2, `${rounds(beforeStep)} reads ran before the knob step`);
+  lockedState(h.statePath, (st) => {
+    st.slow = null;
+  });
+  h.ok("a knob step waits for at most two reads, however many events came");
+
   const usbToggles = () => h.audioArgv().filter((a) => a.join(" ") === "pactl set-source-mute alsa_input.usb toggle").length;
   c.send({ type: "mic_toggle" });
   await c.until("mic muted", (s) => s.mic.muted);
@@ -638,8 +780,8 @@ async function scenario(h) {
 
   await h.admin("config.set", { knob: { target: "system" } });
   await c.until("system target with a stream present", (s) => s.volume.target === "system" && s.volume.level === 50);
-  c.send({ type: "volume_step", id: 7, steps: 1 });
-  await c.until("system 52", (s) => s.volumeAck === 7 && s.volume.level === 52);
+  c.send({ type: "volume_step", id: 8, steps: 1 });
+  await c.until("system 52", (s) => s.volumeAck === 8 && s.volume.level === 52);
   assert.ok(h.audioArgv().some((a) => a.join(" ") === "wpctl set-volume @DEFAULT_AUDIO_SINK@ 52%"));
   lockedState(h.statePath, (st) => {
     st.sink.volume = 50;
@@ -695,9 +837,13 @@ async function scenario(h) {
   assert.ok(h.audioArgv().some((a) => a.join(" ") === "wpctl set-volume @DEFAULT_AUDIO_SINK@ 40%"));
   h.ok("vanished player unpins; without a stream, volume falls back to the wpctl default sink");
 
+  const beforeSilence = c.history.length;
   lockedState(h.statePath, (st) => {
     st.no_output = true;
   });
+  await c.until("volume unknown", (s) => !s.audioAvailable);
+  const shown = c.history.slice(beforeSilence).map((s) => `${s.volume.target} ${s.volume.level} ${s.mic.name} ${s.mic.present}`);
+  assert.deepEqual([...new Set(shown)], ["system 40 Desk Mic true"], "an unknown volume keeps the last values");
   const togglesBefore = usbToggles();
   c.send({ type: "mic_toggle" });
   await c.until("mic muted without a readable output", (s) => s.mic.present && s.mic.muted);
@@ -709,7 +855,7 @@ async function scenario(h) {
   lockedState(h.statePath, (st) => {
     st.no_output = false;
   });
-  await c.until("output back", (s) => s.volume.level === 40);
+  await c.until("output back", (s) => s.audioAvailable && s.volume.level === 40);
   h.ok("mic_toggle works and the mute shows while the output can't be read");
 
   lockedState(h.statePath, (st) => {
@@ -736,7 +882,7 @@ async function scenario(h) {
   });
   const pid = await h.waitForHung();
   const started = Date.now();
-  while (alive(pid) && Date.now() - started < 6_000) await sleep(50);
+  while (alive(pid) && Date.now() - started < patient(6_000)) await sleep(50);
   assert.ok(!alive(pid), `hung pactl ${pid} still running`);
   const killedAfter = (Date.now() - started) / 1000;
   lockedState(h.statePath, (st) => {
@@ -748,6 +894,8 @@ async function scenario(h) {
   await until("PlayPause after hang", () => presses() > pressed);
   h.ok(`hung pactl ${pid} was killed and reaped ${killedAfter.toFixed(1)}s after detection (timeout 2s)`);
   c.close();
+  await h.quietAudio();
+  h.ok("the audio tools stop once the last client has left");
 
   const children = childPids(service.child.pid);
   await h.interrupt(service);
@@ -762,9 +910,35 @@ async function scenario(h) {
   assert.ok(!service.stderr.includes("panicked"), service.stderr);
   h.ok(`SIGINT exits 0 with no child processes left; ${h.audioCalls().length} fake audio calls, none alive`);
 
+  lockedState(h.statePath, (st) => {
+    st.hang = ["pactl", "subscribe"];
+  });
+  rmSync(join(h.root, "audio.hung"));
   const readonly = await h.startService("--allow-control", "--read-only");
+  await until("the volume read at the start", async () => {
+    const { volume } = await (await fetch(`http://127.0.0.1:${readonly.port}/status`)).json();
+    return volume.level === 40;
+  });
+  lockedState(h.statePath, (st) => {
+    st.sink.volume = 42;
+    st.slow = "wpctl get-volume @DEFAULT_AUDIO_SINK@";
+  });
   const r = await Client.open(readonly.port);
   await r.until("read-only state", (s) => s.player.id === FIRST);
+  assert.deepEqual([r.history[0].volume.level, r.history[0].audioAvailable], [40, false], "an old volume was sent as known");
+  lockedState(h.statePath, (st) => {
+    st.slow = null;
+  });
+  await r.until("the fresh volume", (s) => s.audioAvailable && s.volume.level === 42);
+  assert.deepEqual(r.history.filter((s) => s.audioAvailable && s.volume.level !== 42), []);
+  h.ok("while the first read is slow, a page gets the old volume only as unknown");
+  const silentSubscription = await h.waitForHung();
+  await h.quietAudio(6);
+  lockedState(h.statePath, (st) => {
+    st.sink.volume = 44;
+  });
+  await r.until("a change nobody announced", (s) => s.volume.level === 44, 20_000);
+  h.ok("a subscription that never says anything is covered by a slow read");
   const playersBefore = h.playerCalls().length;
   const audioBefore = h.audioCalls().length;
   for (const type of ["play_pause", "next", "mic_toggle", "mute_toggle"]) r.send({ type });
@@ -773,7 +947,11 @@ async function scenario(h) {
   assert.equal(r.toasts.filter((text) => text === "Controls are read-only").length, 5, JSON.stringify(r.toasts));
   assert.equal(h.playerCalls().length, playersBefore);
   assert.ok(!h.audioCalls().slice(audioBefore).some((x) => x.argv[1].startsWith("set-")));
-  r.close();
+  await h.startPlayer(WORDY);
+  const wordy = await r.until("the wordy player", (s) => s.player.id === WORDY);
+  assert.deepEqual([wordy.player.title, wordy.player.artist], [`${"t".repeat(300)}…`, `${"a".repeat(300)}…`]);
+  assert.equal((await h.admin("status")).player.id, WORDY);
+  h.ok("a 100 KB title is cut, and the admin status still fits its limit");
   h.ok("with --read-only, even beside --allow-control, every command is refused and nothing is changed");
 
   rmSync(join(h.root, "audio.hung"));
@@ -782,8 +960,10 @@ async function scenario(h) {
   });
   const hung = await h.waitForHung();
   await h.interrupt(readonly);
+  r.close();
   await sleep(500);
   assert.ok(!alive(hung), `pactl ${hung} outlived the service`);
+  assert.ok(!alive(silentSubscription), "the subscription outlived the service");
   h.ok(`pactl ${hung} hanging when the service gets SIGINT dies with it`);
 }
 
@@ -795,7 +975,7 @@ if (mode === "--player") {
 } else {
   const { test } = await import("node:test");
   const missing = process.platform !== "linux" || spawnSync("dbus-daemon", ["--version"]).error;
-  test("MPRIS players and PipeWire tools on a private session bus", { skip: missing && "needs Linux and dbus-daemon", timeout: 180_000 }, async (t) => {
+  test("MPRIS players and PipeWire tools on a private session bus", { skip: missing && "needs Linux and dbus-daemon", timeout: patient(180_000) }, async (t) => {
     const root = mkdtempSync(join(tmpdir(), "tuxthing-mpris-"));
     const { daemon, address } = await startDbus();
     const h = new Harness(t, root, address);

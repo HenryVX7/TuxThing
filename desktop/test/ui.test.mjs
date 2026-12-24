@@ -236,6 +236,45 @@ check("text typed while a macro is being saved stays", {}, async (page, backend)
   assert.equal(await page.value(COMMAND(1)), "first and more");
 });
 
+const BROKEN = "TOML parse error at line 4, column 10\n  |\n4 | [macros.4\n  |          ^\nunclosed table, expected `]`\n";
+const REASON = "TOML parse error at line 4, column 10: unclosed table, expected `]`";
+
+check("a macros file that cannot be read is shown above the buttons until it is repaired", {}, async (page, backend) => {
+  backend.macros.error = BROKEN;
+  await openSettings(page);
+  await page.says("macros.toml can't be read");
+  await page.says(`${REASON}. Saving a button here replaces the file and keeps yours as macros.toml.bak.`);
+  const above = await page.run(() => {
+    const [warning, slot] = ["#macros-error", "fieldset.slot"].map((selector) => document.querySelector(selector).getBoundingClientRect());
+    return warning.bottom <= slot.top;
+  });
+  assert.equal(above, true);
+  await page.fill(COMMAND(3), "echo unsaved");
+  delete backend.macros.error;
+  await page.silent("macros.toml can't be read");
+  assert.equal(await page.value(COMMAND(3)), "echo unsaved");
+});
+
+check("a macro saved over an unreadable file says where the old version is", {}, async (page, backend) => {
+  const warning = "macros.toml was unreadable, your version is kept as /home/me/macros.toml.bak";
+  backend.macros.error = BROKEN;
+  backend.on["macros.set"] = (args) => {
+    delete backend.macros.error;
+    Object.assign(backend.macros.slots, args);
+    return { ...backend.macros, warnings: [warning] };
+  };
+  await openSettings(page);
+  await page.fill(COMMAND(1), "first");
+  await page.key("Enter");
+  await page.says(`Saved. ${warning}`);
+  assert.equal(await page.run(() => document.querySelector(".note").classList.contains("warn")), true);
+  await page.silent("macros.toml can't be read");
+  delete backend.on["macros.set"];
+  await page.fill(COMMAND(1), "second");
+  await page.key("Enter");
+  await page.until("the note says Saved", () => document.querySelector(".note").textContent === "Saved");
+});
+
 check("the buttons work again as soon as an install has ended", {}, async (page, backend) => {
   backend.on["device.install"] = () => {
     backend.status.installing = [SERIAL];

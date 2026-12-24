@@ -1,4 +1,5 @@
 use std::{
+    any::Any,
     future::Future,
     io,
     path::Path,
@@ -13,9 +14,9 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use tokio::{
-    io::AsyncReadExt,
-    process::{Child, Command},
-    sync::{Mutex, oneshot},
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+    sync::{Mutex, watch},
     time::timeout,
 };
 
@@ -53,8 +54,14 @@ impl Output {
     }
 }
 
+pub struct Tracking {
+    pub output: Box<dyn AsyncRead + Send + Unpin>,
+    pub running: Box<dyn Any + Send>,
+}
+
 pub trait Runner: Send + Sync {
     fn run<'a>(&'a self, args: Vec<String>, limit: Duration) -> BoxFuture<'a, io::Result<Output>>;
+    fn track(&self) -> Result<Tracking>;
 }
 
 pub struct PlatformTools;
@@ -92,13 +99,13 @@ fn end_with_parent(command: &mut Command) {
     }
 }
 
-const STATUS_MARK: &str = "__tuxthing_status=";
+pub(super) const STATUS_MARK: &str = "__tuxthing_status=";
 
-fn with_status(script: &str) -> String {
+pub(super) fn with_status(script: &str) -> String {
     format!("({script}\n); printf '\\n{STATUS_MARK}%s\\n' $?")
 }
 
-fn take_status(output: Output) -> Output {
+pub(super) fn take_status(output: Output) -> Output {
     let Some(at) = output.stdout.rfind(STATUS_MARK) else {
         return Output {
             success: false,
@@ -134,6 +141,13 @@ fn take_status(output: Output) -> Output {
     }
 }
 
+pub(super) fn timed_out(limit: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("timed out after {} s", limit.as_secs()),
+    )
+}
+
 impl Runner for PlatformTools {
     fn run<'a>(&'a self, args: Vec<String>, limit: Duration) -> BoxFuture<'a, io::Result<Output>> {
         Box::pin(async move {
@@ -153,12 +167,7 @@ impl Runner for PlatformTools {
                 .and_then(|process| end_with_service(process).ok());
             let output = timeout(limit, child.wait_with_output())
                 .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("timed out after {} s", limit.as_secs()),
-                    )
-                })??;
+                .map_err(|_| timed_out(limit))??;
             let output = Output {
                 success: output.status.success(),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -169,6 +178,28 @@ impl Runner for PlatformTools {
             } else {
                 output
             })
+        })
+    }
+
+    fn track(&self) -> Result<Tracking> {
+        let mut child = command(&["track-devices", "-l"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let output = child.stdout.take().context("no track-devices output")?;
+        #[cfg(windows)]
+        let job = child.raw_handle().and_then(|process| {
+            end_with_service(process)
+                .inspect_err(|error| {
+                    log::warn!("Car Thing: adb track-devices may outlive the service: {error}")
+                })
+                .ok()
+        });
+        #[cfg(not(windows))]
+        let job = ();
+        Ok(Tracking {
+            output: Box::new(output),
+            running: Box::new((child, job)),
         })
     }
 }
@@ -400,43 +431,32 @@ pub enum Reverse {
     Taken,
 }
 
-pub struct Tracker {
-    _child: Child,
-    #[cfg(windows)]
-    _job: Option<std::os::windows::io::OwnedHandle>,
-    ended: oneshot::Receiver<bool>,
+struct Tracker {
+    _running: Box<dyn Any + Send>,
+    lists: watch::Receiver<u64>,
 }
 
 impl Tracker {
-    pub fn start() -> Result<Self> {
-        let mut child = command(&["track-devices", "-l"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        #[cfg(windows)]
-        let job = child.raw_handle().and_then(|process| {
-            end_with_service(process)
-                .inspect_err(|error| {
-                    log::warn!("Car Thing: adb track-devices may outlive the service: {error}")
-                })
-                .ok()
-        });
-        let mut stdout = child.stdout.take().context("no track-devices output")?;
-        let (sender, ended) = oneshot::channel();
+    fn follow(mut tracking: Tracking) -> Self {
+        let (sender, lists) = watch::channel(0);
         tokio::spawn(async move {
             let mut buffer = [0; 1024];
-            let mut live = false;
-            while let Ok(1..) = stdout.read(&mut buffer).await {
-                live = true;
+            while let Ok(1..) = tracking.output.read(&mut buffer).await {
+                sender.send_modify(|seen| *seen += 1);
             }
-            let _ = sender.send(live);
         });
-        Ok(Self {
-            _child: child,
-            #[cfg(windows)]
-            _job: job,
-            ended,
-        })
+        Self {
+            _running: tracking.running,
+            lists,
+        }
+    }
+
+    fn live(&self) -> bool {
+        *self.lists.borrow() > 0
+    }
+
+    fn ended(&self) -> bool {
+        self.lists.has_changed().is_err()
     }
 }
 
@@ -479,23 +499,37 @@ pub struct ServerWatch {
 
 impl ServerWatch {
     pub async fn lost(&mut self, adb: &Adb) -> bool {
-        let lost = match self
-            .tracker
-            .as_mut()
-            .map(|tracker| tracker.ended.try_recv())
-        {
-            Some(Err(oneshot::error::TryRecvError::Empty)) => return false,
-            Some(Ok(live)) => live,
-            Some(Err(oneshot::error::TryRecvError::Closed)) | None => false,
+        let lost = match &self.tracker {
+            Some(tracker) if !tracker.ended() => return false,
+            Some(tracker) => tracker.live(),
+            None => false,
         };
         if lost {
             adb.server_lost();
         }
         adb.start_server().await;
-        self.tracker = Tracker::start()
+        self.tracker = adb
+            .runner
+            .track()
+            .map(Tracker::follow)
             .inspect_err(|error| log::warn!("Car Thing: adb track-devices: {error}"))
             .ok();
         lost
+    }
+
+    pub fn live(&self) -> bool {
+        self.tracker
+            .as_ref()
+            .is_some_and(|tracker| tracker.live() && !tracker.ended())
+    }
+
+    pub async fn list_changed(&mut self) {
+        if let Some(tracker) = &mut self.tracker
+            && tracker.lists.changed().await.is_ok()
+        {
+            return;
+        }
+        std::future::pending().await
     }
 
     pub fn stop(&mut self) {
@@ -648,6 +682,10 @@ mod tests {
                 self.0.lock().unwrap().push(format!("{first} end"));
                 Ok(ok("List of devices attached\n"))
             })
+        }
+
+        fn track(&self) -> Result<Tracking> {
+            Err(anyhow!("not tracked"))
         }
     }
 

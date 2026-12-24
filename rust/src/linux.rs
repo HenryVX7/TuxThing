@@ -3,7 +3,7 @@ mod sound;
 mod streams;
 
 pub use media::Media;
-pub use sound::Sound;
+pub use sound::{Sound, follow_audio};
 
 use anyhow::Result;
 use std::time::Duration;

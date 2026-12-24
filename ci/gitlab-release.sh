@@ -61,8 +61,8 @@ Built and tested by pipeline ${CI_PIPELINE_URL:-(local)} from ${CI_COMMIT_SHA:-H
 - \`tuxthing-$version.tar.gz\`: source, the tag's git archive
 - \`tuxthing-$version-vendor.tar.xz\`: vendored crates for offline builds
 - \`SHA256SUMS\`: checksums of the three files above, the set \`scripts/release.sh --publish --from-ci\` downloads
-- \`*.pkg.tar.zst\`: Arch packages, built with makepkg and installed in archlinux:latest
-- \`*.rpm\`: Fedora packages and source RPMs, built with rpmbuild and installed in fedora:latest
+- \`*.pkg.tar.zst\`: Arch packages, built with makepkg and installed on Arch Linux
+- \`*.rpm\`: Fedora packages and source RPMs, built with rpmbuild and installed on Fedora
 - \`TuxThing_*_x64-setup.exe\`: the Windows installer
 - \`PACKAGES.SHA256SUMS\`: checksums of the packages and the installer
 

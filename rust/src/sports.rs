@@ -12,7 +12,7 @@ pub use tracker::{Audience, IDLE_POLL, VIEWER_POLL, poll_interval};
 pub use crate::lyrics::{Fetch, Params, Reply};
 use anyhow::{Context, anyhow, bail, ensure};
 use futures_util::future::join_all;
-use http::GzipFetch;
+use http::{GzipFetch, Refused};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::fmt;
@@ -20,7 +20,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use timeline::Uptime;
-use tracker::{Target, Tracker};
+use tracker::{Failure, Target, Tracker};
 
 pub const API: &str = "https://site.api.espn.com/apis/site/v2/sports";
 pub const TIMEOUT: Duration = Duration::from_secs(8);
@@ -256,14 +256,24 @@ impl Sports {
     }
 
     async fn refresh(&self, target: Target, asked_at: u64) -> anyhow::Result<()> {
+        let began = (self.uptime)();
         let loaded = self.load(target, asked_at).await;
         if let Err(error) = &loaded {
             log::warn!(
                 "Sports: {} not refreshed: {error:#}",
                 target.league().slug()
             );
-            self.tracker()
-                .failed(target, format!("{error:#}"), asked_at);
+            let refused = error.downcast_ref::<Refused>();
+            let told_to_wait = refused.and_then(|refused| refused.retry_after).map(|wait| {
+                let answered = (self.uptime)().saturating_sub(began);
+                (wait.as_millis() as u64).saturating_add(answered)
+            });
+            let failure = Failure {
+                error: format!("{error:#}"),
+                refused: refused.is_some_and(|refused| matches!(refused.status, 403 | 429)),
+                told_to_wait,
+            };
+            self.tracker().failed(target, failure, asked_at);
         }
         loaded
     }
@@ -292,7 +302,13 @@ impl Sports {
             bail!("ESPN did not answer in time");
         };
         let (status, body) = reply?;
-        ensure!(status == 200, "ESPN answered {status}");
+        ensure!(
+            status == 200,
+            Refused {
+                status,
+                retry_after: None
+            }
+        );
         Ok(body)
     }
 }

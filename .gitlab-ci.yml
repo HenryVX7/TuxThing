@@ -11,14 +11,36 @@ workflow:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/
+      variables:
+        CACHE_POLICY: pull-push
     - if: $CI_COMMIT_TAG
       when: never
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+      changes:
+        - .gitattributes
+        - .gitlab-ci.yml
+        - Makefile
+        - ci/**/*
+        - deny.toml
+        - desktop/**/*
+        - device/**/*
+        - packaging/**/*
+        - rust/**/*
+        - scripts/**/*
+        - web/**/*
+      variables:
+        CACHE_POLICY: pull-push
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api")
+      variables:
+        CACHE_POLICY: pull-push
     - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
 
 variables:
   RUST_IMAGE: rust:1.100.1-trixie
   NODE_IMAGE: node:24.24.0-trixie-slim
+  ARCH_IMAGE: archlinux:base-20261220.0.641360
+  FEDORA_IMAGE: fedora:45
+  CACHE_POLICY: pull
   CARGO_HOME: $CI_PROJECT_DIR/.cache/cargo
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -47,6 +69,8 @@ default:
     - web/**/*
     - device/**/*
     - scripts/check-es2018.js
+    - scripts/package.json
+    - scripts/package-lock.json
     - .gitlab-ci.yml
   desktop: &desktop_changes
     - desktop/**/*
@@ -60,6 +84,30 @@ default:
     - device/**/*
     - desktop/**/*
     - ci/**/*
+    - .gitlab-ci.yml
+  desktop_ui: &desktop_ui_changes
+    - desktop/**/*
+    - .gitlab-ci.yml
+  dependencies: &dependencies_changes
+    - deny.toml
+    - ci/cargo-deny.sh
+    - rust/Cargo.toml
+    - rust/Cargo.lock
+    - desktop/src-tauri/Cargo.toml
+    - desktop/src-tauri/Cargo.lock
+    - desktop/package.json
+    - desktop/package-lock.json
+    - .gitlab-ci.yml
+  artefacts: &artefacts_changes
+    - scripts/release.sh
+    - packaging/**/*
+    - ci/release-artefacts.sh
+    - ci/release-version.sh
+    - ci/arch-packages.sh
+    - ci/fedora-packages.sh
+    - ci/verify-units.sh
+    - rust/Cargo.toml
+    - rust/Cargo.lock
     - .gitlab-ci.yml
   release: &release_changes
     - scripts/release.sh
@@ -91,6 +139,33 @@ default:
     - if: $CI_COMMIT_TAG
     - if: $RELEASE_TEST == "true" && ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api")
 
+.dependency_check:
+  stage: check
+  needs: []
+  rules:
+    - !reference [.release_rules, rules]
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *dependencies_changes
+      allow_failure: true
+    - if: $CI_PIPELINE_SOURCE != "merge_request_event"
+      allow_failure: true
+  variables:
+    KUBERNETES_CPU_REQUEST: "1"
+    KUBERNETES_MEMORY_REQUEST: 1Gi
+
+cargo-deny:
+  extends: .dependency_check
+  image: $RUST_IMAGE
+  script:
+    - ci/cargo-deny.sh
+
+npm-audit:
+  extends: .dependency_check
+  image: $NODE_IMAGE
+  script:
+    - cd desktop
+    - npm audit --omit=dev
+
 web:
   stage: check
   image: $NODE_IMAGE
@@ -99,6 +174,7 @@ web:
       changes: *web_changes
     - if: $CI_PIPELINE_SOURCE != "merge_request_event"
   script:
+    - npm ci --prefix scripts --no-audit --no-fund
     - node --test web/test/*.test.js
     - node scripts/check-es2018.js
 
@@ -116,6 +192,7 @@ rust:
       prefix: rust
       files:
         - rust/Cargo.lock
+    policy: $CACHE_POLICY
     paths:
       - .cache/cargo
       - .cache/target
@@ -138,8 +215,26 @@ rust-e2e:
   variables:
     KUBERNETES_CPU_REQUEST: "1"
     KUBERNETES_MEMORY_REQUEST: 1Gi
+    TUXTHING_TEST_WAIT_FACTOR: "4"
   script:
     - ci/rust-e2e.sh
+
+rust-e2e-release:
+  stage: test
+  image: $NODE_IMAGE
+  interruptible: false
+  needs:
+    - release-artefacts
+  rules:
+    - !reference [.release_rules, rules]
+  variables:
+    KUBERNETES_CPU_REQUEST: "1"
+    KUBERNETES_MEMORY_REQUEST: 1Gi
+    TUXTHING_TEST_WAIT_FACTOR: "4"
+  script:
+    - mkdir -p ci-out/release
+    - tar -xzf dist/tuxthing-*-linux.tar.gz -C ci-out/release --strip-components=1
+    - TUXTHING_BINARY=$PWD/ci-out/release/tuxthing ci/rust-e2e.sh
 
 desktop-web:
   stage: check
@@ -156,6 +251,7 @@ desktop-web:
       prefix: npm
       files:
         - desktop/package-lock.json
+    policy: $CACHE_POLICY
     paths:
       - .cache/npm
   script:
@@ -188,7 +284,7 @@ desktop-ui:
     - desktop-web
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: *cross_changes
+      changes: *desktop_ui_changes
     - if: $CI_PIPELINE_SOURCE != "merge_request_event"
   variables:
     KUBERNETES_CPU_REQUEST: "1"
@@ -216,6 +312,7 @@ desktop-tauri:
       prefix: desktop
       files:
         - desktop/src-tauri/Cargo.lock
+    policy: $CACHE_POLICY
     paths:
       - .cache/cargo
       - .cache/target
@@ -239,6 +336,7 @@ windows-cross:
       files:
         - rust/Cargo.lock
         - desktop/src-tauri/Cargo.lock
+    policy: $CACHE_POLICY
     paths:
       - .cache/cargo
       - .cache/target-windows
@@ -252,7 +350,7 @@ release-artefacts:
   rules:
     - !reference [.release_rules, rules]
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: *release_changes
+      changes: *artefacts_changes
   variables:
     CARGO_BUILD_JOBS: "2"
   script:
@@ -271,6 +369,12 @@ windows-build:
   timeout: 60m
   needs: []
   rules:
+    - if: $CI_COMMIT_TAG
+      variables:
+        CACHE_POLICY: push
+    - if: $RELEASE_TEST == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api")
+      variables:
+        CACHE_POLICY: push
     - !reference [.release_rules, rules]
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *installer_changes
@@ -282,6 +386,7 @@ windows-build:
     XWIN_CACHE_DIR: $CI_PROJECT_DIR/.cache/xwin
   cache:
     key: windows-build
+    policy: $CACHE_POLICY
     when: always
     paths:
       - .cache/cargo
@@ -336,7 +441,7 @@ windows-installer:
 
 arch-packages:
   extends: .package
-  image: archlinux:latest
+  image: $ARCH_IMAGE
   script:
     - ci/arch-packages.sh dist packages/arch
   artifacts:
@@ -346,7 +451,8 @@ arch-packages:
 
 fedora-packages:
   extends: .package
-  image: fedora:latest
+  image: $FEDORA_IMAGE
+  timeout: 2h
   script:
     - ci/fedora-packages.sh dist packages/fedora
   artifacts:
@@ -366,6 +472,9 @@ gitlab-release:
     - web
     - rust
     - rust-e2e
+    - rust-e2e-release
+    - cargo-deny
+    - npm-audit
     - desktop-web
     - release-script
     - desktop-ui
@@ -404,7 +513,7 @@ github-release:
 
 copr:
   stage: publish
-  image: fedora:latest
+  image: $FEDORA_IMAGE
   interruptible: false
   timeout: 3h
   needs:

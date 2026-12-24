@@ -9,7 +9,7 @@ use super::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -42,6 +42,7 @@ const CHANNEL_EVENTS: [&str; 5] = [
     "SPEAKING_STOP",
 ];
 const UNSUPPORTED: &str = "Discord is not supported on this system.";
+const UNSAVED: &str = "Your Discord login could not be saved in the keyring. Unlock the keyring, or you have to connect again after a restart.";
 const NOT_IN_CALL: &str = "Not connected to a Discord call.";
 const SUPERSEDED: &str = "Disconnected before the login finished.";
 
@@ -107,7 +108,6 @@ struct Shared {
     sync: Option<Sync>,
     call: Option<CallInfo>,
     people: Vec<Person>,
-    cdn: HashMap<String, Option<String>>,
     me: Me,
     me_server: (bool, bool),
     roster_changes: u64,
@@ -233,7 +233,6 @@ impl Client {
                 sync: None,
                 call: None,
                 people: Vec::new(),
-                cdn: HashMap::new(),
                 me: Me::default(),
                 me_server: (false, false),
                 roster_changes: 0,
@@ -305,7 +304,10 @@ impl Client {
         Status {
             state: s.state,
             in_call: s.call.is_some() && s.state == State::Connected,
-            error: s.error.clone(),
+            error: s
+                .error
+                .clone()
+                .or_else(|| self.0.store.unsaved().then(|| UNSAVED.into())),
         }
     }
 
@@ -419,7 +421,6 @@ impl Client {
         }
         s.call = None;
         s.people.clear();
-        s.cdn.clear();
         s.channels = None;
         s.me = Me::default();
         self.emit(s);
@@ -1245,15 +1246,9 @@ impl Client {
             .or_else(|| text(user.get("username")))
             .unwrap_or_else(|| "?".into());
         let old = s.people.iter().position(|p| p.id == id);
-        let cdn = text(user.get("avatar"))
-            .map(|hash| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=128"));
-        let avatar_url = match &cdn {
-            None => None,
-            Some(url) => match old {
-                Some(i) if s.cdn.get(&id) == Some(&cdn) => s.people[i].avatar_url.clone(),
-                _ => (self.0.avatar)(url),
-            },
-        };
+        let avatar_url = text(user.get("avatar"))
+            .map(|hash| format!("https://cdn.discordapp.com/avatars/{id}/{hash}.png?size=128"))
+            .and_then(|url| (self.0.avatar)(&url));
         let is_self = s.user_id.as_deref() == Some(id.as_str());
         let (person_volume, local_mute) = if is_self {
             s.me = Me {
@@ -1286,7 +1281,6 @@ impl Client {
             Some(i) => s.people[i] = person,
             None => s.people.push(person),
         }
-        s.cdn.insert(id.clone(), cdn);
         Some(id)
     }
 
@@ -1418,7 +1412,6 @@ impl Client {
         if s.call.as_ref().is_none_or(|c| c.id != channel_id) {
             s.call = None;
             s.people.clear();
-            s.cdn.clear();
             s.channels = None;
         }
         let mut seen = HashSet::new();

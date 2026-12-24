@@ -7,7 +7,7 @@ use std::{
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError},
     time::{Duration, SystemTime},
 };
 use tokio::{
@@ -216,14 +216,17 @@ fn slots_text() -> String {
 #[derive(Default)]
 struct Loaded {
     macros: BTreeMap<u32, Macro>,
-    mtime: Option<SystemTime>,
+    error: Option<String>,
 }
+
+type Seen = Option<SystemTime>;
 
 struct Inner {
     path: PathBuf,
     cwd: PathBuf,
     fail_window: Duration,
     test_wait: Duration,
+    file: Mutex<Seen>,
     loaded: Mutex<Loaded>,
     watchers: Mutex<JoinSet<()>>,
 }
@@ -262,7 +265,8 @@ impl Macros {
             cwd,
             fail_window,
             test_wait,
-            loaded: Mutex::new(Loaded::default()),
+            file: Mutex::default(),
+            loaded: Mutex::default(),
             watchers: Mutex::new(JoinSet::new()),
         }))
     }
@@ -288,6 +292,7 @@ impl Macros {
     }
 
     pub fn refresh_header(&self) -> Result<bool> {
+        let mut seen = lock(&self.0.file);
         let path = &self.0.path;
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
@@ -308,28 +313,36 @@ impl Macros {
             return Ok(false);
         }
         config::write_atomic(path, &updated)?;
-        lock(&self.0.loaded).mtime = None;
+        *seen = None;
         Ok(true)
     }
 
     pub fn reload_if_changed(&self) -> bool {
-        let mut loaded = lock(&self.0.loaded);
-        self.reload_locked(&mut loaded)
+        self.reload_locked(&mut lock(&self.0.file))
     }
 
-    fn reload_locked(&self, loaded: &mut Loaded) -> bool {
+    fn reload_unless_busy(&self) {
+        let mut seen = match self.0.file.try_lock() {
+            Ok(seen) => seen,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        self.reload_locked(&mut seen);
+    }
+
+    fn reload_locked(&self, seen: &mut Seen) -> bool {
         let path = &self.0.path;
         let Some(mtime) = modified(path) else {
-            if loaded.mtime.is_some() || !loaded.macros.is_empty() {
+            let forgotten = std::mem::take(&mut *lock(&self.0.loaded));
+            if seen.take().is_some() || !forgotten.macros.is_empty() {
                 eprintln!("Macros: {} is gone; no macros", path.display());
             }
-            *loaded = Loaded::default();
             return false;
         };
-        if loaded.mtime == Some(mtime) {
+        if *seen == Some(mtime) {
             return false;
         }
-        loaded.mtime = Some(mtime);
+        *seen = Some(mtime);
         let parsed = fs::read(path)
             .map_err(anyhow::Error::from)
             .and_then(|bytes| Ok(parse(&String::from_utf8_lossy(&bytes))?));
@@ -343,20 +356,25 @@ impl Macros {
                     macros.len(),
                     path.display()
                 );
-                loaded.macros = macros;
+                *lock(&self.0.loaded) = Loaded {
+                    macros,
+                    error: None,
+                };
             }
-            Err(e) => eprintln!(
-                "Macros: cannot load {} (keeping previous macros): {e:#}",
-                path.display()
-            ),
+            Err(e) => {
+                eprintln!(
+                    "Macros: cannot load {} (keeping previous macros): {e:#}",
+                    path.display()
+                );
+                lock(&self.0.loaded).error = Some(format!("{e:#}"));
+            }
         }
         true
     }
 
     pub fn get(&self, slot: u32) -> Option<Macro> {
-        let mut loaded = lock(&self.0.loaded);
-        self.reload_locked(&mut loaded);
-        loaded.macros.get(&slot).cloned()
+        self.reload_unless_busy();
+        lock(&self.0.loaded).macros.get(&slot).cloned()
     }
 
     fn slots_json(loaded: &Loaded) -> Value {
@@ -377,62 +395,83 @@ impl Macros {
     }
 
     pub fn to_admin(&self) -> Value {
-        let mut loaded = lock(&self.0.loaded);
-        self.reload_locked(&mut loaded);
-        json!({
+        self.reload_unless_busy();
+        self.shown()
+    }
+
+    fn shown(&self) -> Value {
+        let loaded = lock(&self.0.loaded);
+        let mut shown = json!({
             "slots": Self::slots_json(&loaded),
             "shell": Shell::NATIVE.as_str(),
             "path": self.0.path.display().to_string(),
-        })
+        });
+        if let Some(error) = &loaded.error {
+            shown["error"] = json!(error);
+        }
+        shown
     }
 
     pub fn save(&self, data: &Value) -> Result<Value> {
         let Value::Object(data) = data else {
             bail!("expected an object of slots");
         };
-        {
-            let mut loaded = lock(&self.0.loaded);
-            self.reload_locked(&mut loaded);
-            let mut current: BTreeMap<u32, (String, String)> = loaded
-                .macros
-                .iter()
+        let mut seen = lock(&self.0.file);
+        self.reload_locked(&mut seen);
+        let (mut current, unreadable) = {
+            let loaded = lock(&self.0.loaded);
+            let slots = loaded.macros.iter();
+            let current: BTreeMap<u32, (String, String)> = slots
                 .map(|(slot, m)| (*slot, (m.label.clone(), m.command.clone())))
                 .collect();
-            for (key, entry) in data {
-                let slot = key
-                    .trim()
-                    .parse::<i64>()
-                    .map_err(|_| anyhow!("bad slot {key:?}"))?;
-                let Some(slot) = u32::try_from(slot).ok().filter(|s| SLOTS.contains(s)) else {
-                    bail!("slot {slot} is not a macro slot ({})", slots_text());
-                };
-                let empty = Map::new();
-                let entry = match entry {
-                    Value::Null => &empty,
-                    Value::Object(entry) => entry,
-                    _ => bail!("slot {slot} must be an object"),
-                };
-                let text = |name: &str| match entry.get(name) {
-                    None => Some(""),
-                    Some(Value::String(text)) => Some(text.as_str()),
-                    Some(_) => None,
-                };
-                let (Some(label), Some(command)) = (text("label"), text("command")) else {
-                    bail!("slot {slot}: label/command must be strings");
-                };
-                if label.chars().count() > MAX_LABEL || command.chars().count() > MAX_COMMAND {
-                    bail!("slot {slot}: too long");
-                }
-                if command.trim().is_empty() {
-                    current.remove(&slot);
-                } else {
-                    current.insert(slot, (label.trim().to_owned(), command.to_owned()));
-                }
+            (current, loaded.error.is_some())
+        };
+        for (key, entry) in data {
+            let slot = key
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| anyhow!("bad slot {key:?}"))?;
+            let Some(slot) = u32::try_from(slot).ok().filter(|s| SLOTS.contains(s)) else {
+                bail!("slot {slot} is not a macro slot ({})", slots_text());
+            };
+            let empty = Map::new();
+            let entry = match entry {
+                Value::Null => &empty,
+                Value::Object(entry) => entry,
+                _ => bail!("slot {slot} must be an object"),
+            };
+            let text = |name: &str| match entry.get(name) {
+                None => Some(""),
+                Some(Value::String(text)) => Some(text.as_str()),
+                Some(_) => None,
+            };
+            let (Some(label), Some(command)) = (text("label"), text("command")) else {
+                bail!("slot {slot}: label/command must be strings");
+            };
+            if label.chars().count() > MAX_LABEL || command.chars().count() > MAX_COMMAND {
+                bail!("slot {slot}: too long");
             }
-            config::write_atomic(&self.0.path, &dump(&current, Shell::NATIVE))?;
-            loaded.mtime = None;
+            if command.trim().is_empty() {
+                current.remove(&slot);
+            } else {
+                current.insert(slot, (label.trim().to_owned(), command.to_owned()));
+            }
         }
-        Ok(self.to_admin())
+        let path = &self.0.path;
+        let copy = unreadable.then(|| config::keep_copy(path)).transpose()?;
+        config::write_atomic(path, &dump(&current, Shell::NATIVE))?;
+        *seen = None;
+        self.reload_locked(&mut seen);
+        let mut saved = self.shown();
+        if let Some(copy) = copy {
+            let warning = format!(
+                "{FILE_NAME} was unreadable, your version is kept as {}",
+                copy.display()
+            );
+            eprintln!("Macros: {warning}");
+            saved["warnings"] = json!([warning]);
+        }
+        Ok(saved)
     }
 
     pub fn run(&self, slot: u32, expected: Option<&str>, reports: &Reports) -> Result<bool> {
@@ -511,7 +550,8 @@ impl Macros {
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 timer.tick().await;
-                macros.reload_if_changed();
+                let reloading = macros.clone();
+                let _ = tokio::task::spawn_blocking(move || reloading.reload_if_changed()).await;
             }
         });
     }
@@ -1021,6 +1061,81 @@ mod tests {
         macros.save(&json!({"4": null})).unwrap();
         assert_eq!(macros.get(4), None);
         assert_eq!(macros.get(3).unwrap().command, "true");
+    }
+
+    #[test]
+    fn saving_over_an_unreadable_file_keeps_a_copy() {
+        let scratch = Scratch::new();
+        let broken = "# mine\n[macros.3]\ncommand = \"a\"\n[macros.4";
+        scratch.write(broken);
+        let macros = scratch.macros(FAIL_WINDOW);
+        let backup = scratch.file().with_file_name("macros.toml.bak");
+        assert!(macros.save(&json!({"2": {"command": "b"}})).is_err());
+        assert!(!backup.exists());
+        let error = macros.to_admin()["error"].as_str().unwrap().to_owned();
+        assert!(error.contains("line 4"), "{error}");
+
+        let saved = macros.save(&json!({"1": {"command": "b"}})).unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), broken);
+        assert_eq!(saved["slots"]["1"]["command"], "b");
+        assert_eq!(saved.get("error"), None);
+        let warning = saved["warnings"][0].as_str().unwrap();
+        assert!(warning.contains("macros.toml.bak"), "{warning}");
+        let shown = macros.to_admin();
+        assert_eq!((shown.get("error"), shown.get("warnings")), (None, None));
+        let saved = macros.save(&json!({"4": {"command": "c"}})).unwrap();
+        assert_eq!(saved.get("warnings"), None);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), broken);
+
+        fs::remove_file(&backup).unwrap();
+        fs::create_dir(&backup).unwrap();
+        scratch.write("[macros.1\nmine");
+        assert!(macros.save(&json!({"1": {"command": "d"}})).is_err());
+        assert_eq!(
+            fs::read_to_string(scratch.file()).unwrap(),
+            "[macros.1\nmine"
+        );
+        assert_eq!(macros.get(1).unwrap().command, "b");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_waiting_for_the_disk_does_not_hold_up_a_button() {
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+        let scratch = Scratch::new();
+        let before = "[macros.1]\ncommand = \"a\"\n";
+        scratch.write(before);
+        let macros = scratch.macros(FAIL_WINDOW);
+        assert_eq!(macros.get(1).unwrap().command, "a");
+        fs::remove_file(scratch.file()).unwrap();
+        let name = std::ffi::CString::new(scratch.file().as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let saver = macros.clone();
+        let saving =
+            std::thread::spawn(move || saver.save(&json!({"3": {"command": "b"}})).unwrap());
+        let mut slow_disk = loop {
+            let mut options = fs::File::options();
+            options.write(true).custom_flags(libc::O_NONBLOCK);
+            match options.open(scratch.file()) {
+                Ok(file) => break file,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => std::thread::yield_now(),
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let (answers, answered) = std::sync::mpsc::channel();
+        let pressed = macros.clone();
+        std::thread::spawn(move || {
+            let _ = answers.send((pressed.get(1), pressed.to_admin()));
+        });
+        let answer = answered.recv_timeout(Duration::from_secs(60));
+        slow_disk.write_all(before.as_bytes()).unwrap();
+        drop(slow_disk);
+        let saved = saving.join().unwrap();
+        let (button, shown) = answer.expect("a button waited for the save");
+        assert_eq!(button.unwrap().command, "a");
+        assert_eq!(shown["slots"]["3"]["command"], "");
+        assert_eq!(saved["slots"]["3"]["command"], "b");
+        assert_eq!(macros.get(1).unwrap().command, "a");
     }
 
     #[test]

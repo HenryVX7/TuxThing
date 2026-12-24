@@ -10,6 +10,7 @@ use crate::device::{
 use std::sync::Mutex as StdMutex;
 
 const SERIAL: &str = "SB1";
+const NEVER: Duration = Duration::from_secs(3600);
 
 struct Bench {
     fake: Arc<Fake>,
@@ -17,7 +18,7 @@ struct Bench {
     manager: Arc<Manager>,
     store: Store,
     stop: watch::Sender<bool>,
-    settings: watch::Sender<config::Device>,
+    settings: watch::Sender<config::CarThing>,
     shells: Arc<StdMutex<Vec<String>>>,
     _state: Scratch,
 }
@@ -43,12 +44,26 @@ fn bench(name: &str, serial: Option<&str>, dash: bool) -> Bench {
 }
 
 fn bench_with(name: &str, serial: Option<&str>, dash: bool, control: bool) -> Bench {
+    bench_paced(name, serial, dash, control, None)
+}
+
+fn tracked(name: &str, relist: Duration) -> Bench {
+    bench_paced(name, None, true, true, Some(relist))
+}
+
+fn bench_paced(
+    name: &str,
+    serial: Option<&str>,
+    dash: bool,
+    control: bool,
+    tracked: Option<Duration>,
+) -> Bench {
     let fake = Fake::new(name);
     let state = Scratch::new(&format!("{name}-state"));
     let store = Store::new(&state.0);
     let usb = Usb::under(&state.0.join("usb"));
     let (stop, shutdown) = watch::channel(false);
-    let (settings, device) = watch::channel(config::Values::default().device);
+    let (settings, device) = watch::channel(config::Values::default().car_thing());
     let shells = Arc::new(StdMutex::new(Vec::new()));
     let seen = shells.clone();
     {
@@ -71,12 +86,16 @@ fn bench_with(name: &str, serial: Option<&str>, dash: bool, control: bool) -> Be
         store: store.clone(),
         serial: serial.map(str::to_owned),
         port: 9876,
-        track: false,
+        track: tracked.is_some(),
         control,
         pace: Pace {
             poll: Duration::from_millis(20),
+            relist: tracked.unwrap_or_default(),
             max_retry: Duration::from_millis(80),
-            clock_resync: Duration::from_millis(300),
+            clock_resync: match tracked {
+                Some(_) => NEVER,
+                None => Duration::from_millis(300),
+            },
             sleepd_debounce: Duration::from_millis(30),
             brightness_debounce: Duration::from_millis(30),
             preview: Duration::from_millis(600),
@@ -200,7 +219,8 @@ async fn a_failed_device_list_is_not_an_unplug() {
         list_failures(&b, 1);
         b.until("failed list", |b| b.fake.state().list_failures == 0)
             .await;
-        sleep(Duration::from_millis(30)).await;
+        let listed = b.lists();
+        b.until("a good list", |b| b.lists() >= listed + 2).await;
         assert_eq!(b.manager.forwarding(), [SERIAL]);
     }
     assert_eq!(reverses(&b.fake), 1, "not attached again");
@@ -332,8 +352,12 @@ async fn a_failing_clock_does_not_block_forwarding_or_repair() {
 async fn backlight_requests_never_wait_and_only_the_latest_is_applied() {
     let b = bench("backlight", Some(SERIAL), false);
     b.fake.plug(SERIAL, true);
+    b.manager.set_backlight(true);
     let task = b.start();
-    b.until("clock", |b| b.count("date -u -s @") == 1).await;
+    b.until("the attach work", |b| {
+        b.count("supervisorctl start backlight") == 1
+    })
+    .await;
     b.fake.state().shell_delay = Duration::from_millis(300);
     b.manager.set_backlight(false);
     b.until("first", |b| b.count("supervisorctl stop backlight") == 1)
@@ -343,12 +367,12 @@ async fn backlight_requests_never_wait_and_only_the_latest_is_applied() {
         b.manager.set_backlight(on);
     }
     assert!(started.elapsed() < Duration::from_millis(50));
-    b.until("latest", |b| b.count("supervisorctl start backlight") == 1)
+    b.until("latest", |b| b.count("supervisorctl start backlight") == 2)
         .await;
     sleep(Duration::from_millis(700)).await;
     let b = b.finish(task).await;
     assert_eq!(b.count("supervisorctl stop backlight"), 1);
-    assert_eq!(b.count("supervisorctl start backlight"), 1);
+    assert_eq!(b.count("supervisorctl start backlight"), 2);
 }
 
 #[tokio::test]
@@ -432,7 +456,7 @@ async fn an_install_running_in_another_process_is_left_alone_until_it_ends() {
     b.finish(task).await;
 }
 
-async fn stopped_during_a_push(name: &str, old: bool, change: impl Fn(&mut config::Device)) {
+async fn stopped_during_a_push(name: &str, old: bool, change: impl Fn(&mut config::CarThing)) {
     let b = bench(name, None, true);
     b.fake.plug(SERIAL, true);
     installed_key(&b).await;
@@ -1431,6 +1455,97 @@ async fn a_restarted_service_leaves_a_dimmed_screen_dimmed() {
     b.finish(task).await;
 }
 
+async fn dimmed_bench(name: &str) -> (Bench, tokio::task::JoinHandle<()>) {
+    let b = bench(name, None, true);
+    b.fake.plug(SERIAL, true);
+    installed_key(&b).await;
+    let task = b.start();
+    b.until("attach work done", |b| {
+        b.count("bl_power") > 0 && b.manager.busy.try_lock().is_ok()
+    })
+    .await;
+    b.manager.set_backlight(false);
+    b.until("dimmed", sensor_stopped).await;
+    (b, task)
+}
+
+fn sensor_stopped(b: &Bench) -> bool {
+    b.fake.read("/run/supervisor/backlight").unwrap() == "STOPPED\n"
+}
+
+fn restarts(b: &Bench) -> usize {
+    b.fake
+        .read("/supervisorctl.log")
+        .unwrap()
+        .lines()
+        .filter(|line| *line == "restart tuxthing-sleepd")
+        .count()
+}
+
+#[tokio::test]
+async fn new_timings_leave_a_dimmed_screen_dimmed() {
+    let (b, task) = dimmed_bench("dim-timings").await;
+    let before = restarts(&b);
+    b.settings.send_modify(|d| d.sleep_after_min = 5);
+    b.until("the daemon restarts", |b| restarts(b) > before)
+        .await;
+    b.until("dimmed again", sensor_stopped).await;
+    b.until("idle", |b| b.manager.busy.try_lock().is_ok()).await;
+    let b = b.finish(task).await;
+    assert!(sensor_stopped(&b));
+}
+
+#[tokio::test]
+async fn an_install_leaves_a_dimmed_screen_dimmed_and_an_uninstall_lights_it() {
+    let (b, task) = dimmed_bench("dim-install").await;
+    for part in ["sleepd", "loader"] {
+        b.manager
+            .admin("device.install", json!({"serial": SERIAL, "part": part}))
+            .await
+            .unwrap();
+        assert!(sensor_stopped(&b), "{part}");
+    }
+    {
+        let mut state = b.fake.state();
+        state.fail = Some((state.count + 8, Fail::Before));
+    }
+    b.manager
+        .admin("device.install", json!({"serial": SERIAL}))
+        .await
+        .unwrap_err();
+    assert!(sensor_stopped(&b), "a failed install");
+    b.manager
+        .admin("device.uninstall", json!({"serial": SERIAL}))
+        .await
+        .unwrap();
+    assert!(!sensor_stopped(&b), "the stock software gets a lit screen");
+    b.finish(task).await;
+}
+
+#[tokio::test]
+async fn a_recovered_install_leaves_a_dimmed_screen_dimmed() {
+    let (b, task) = dimmed_bench("dim-recover").await;
+    let before = b.count("supervisorctl restart tuxthing-sleepd");
+    b.store
+        .set_pending(
+            SERIAL,
+            Pending {
+                transport: None,
+                mount: Mount::Ro,
+                phase: Phase::Installing,
+                slot: None,
+            },
+        )
+        .unwrap();
+    b.until("the daemon restarts", |b| {
+        b.count("supervisorctl restart tuxthing-sleepd") > before
+            && b.store.pending(SERIAL).unwrap().is_none()
+    })
+    .await;
+    b.until("dimmed again", sensor_stopped).await;
+    b.finish(task).await;
+}
+
 #[tokio::test]
 async fn a_brightness_change_lights_a_dimmed_screen_only_for_a_moment() {
     let b = bench("rel-dim-preview", None, true);
@@ -1526,14 +1641,65 @@ async fn timings_changed_while_unplugged_reach_the_device_even_without_auto_repa
     });
     sleep(Duration::from_millis(200)).await;
     b.fake.plug(SERIAL, true);
-    sleep(Duration::from_millis(1500)).await;
-    let b = b.finish(task).await;
-    let script = b.fake.read("/etc/tuxthing-sleepd.sh").unwrap();
-    assert!(
-        script.contains("SLEEP_AFTER:-300}"),
-        "{:?}",
-        script.lines().find(|l| l.starts_with("SLEEP_AFTER"))
-    );
+    b.until("the new timings", |b| {
+        b.fake
+            .read("/etc/tuxthing-sleepd.sh")
+            .is_some_and(|script| script.contains("SLEEP_AFTER:-300}"))
+    })
+    .await;
+    b.finish(task).await;
+}
+
+#[tokio::test]
+async fn a_changed_dim_time_reaches_the_sleep_daemon() {
+    let b = bench("dim-time", None, true);
+    b.fake.plug(SERIAL, true);
+    installed_key(&b).await;
+    let task = b.start();
+    let dims_after = |b: &Bench, seconds: u32| {
+        b.fake
+            .read("/etc/tuxthing-sleepd.sh")
+            .is_some_and(|script| script.contains(&format!("DIM_AFTER:-{seconds}}}")))
+    };
+    b.until("clock", |b| b.count("date -u -s @") >= 1).await;
+    b.settings.send_modify(|d| d.dim_min = 3);
+    b.until("the new dim time", |b| dims_after(b, 180)).await;
+    b.until("journal", |b| b.store.pending(SERIAL).unwrap().is_none())
+        .await;
+    b.fake.unplug(SERIAL);
+    b.until("unplugged", |b| b.manager.forwarding().is_empty())
+        .await;
+    b.settings.send_modify(|d| {
+        d.dim_min = 0;
+        d.auto_repair = false;
+    });
+    sleep(Duration::from_millis(200)).await;
+    b.fake.plug(SERIAL, true);
+    b.until("no dimming", |b| dims_after(b, 0)).await;
+    b.finish(task).await;
+}
+
+#[tokio::test]
+async fn a_sleep_daemon_without_a_dim_time_is_replaced_even_without_auto_repair() {
+    let b = bench("no-dim-time", None, true);
+    b.fake.plug(SERIAL, true);
+    installed_key(&b).await;
+    let path = b.fake.path("/etc/tuxthing-sleepd.sh");
+    let current = std::fs::read_to_string(&path).unwrap();
+    let old: String = current
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("DIM_AFTER="))
+        .collect();
+    assert_ne!(old, current);
+    std::fs::write(&path, old).unwrap();
+    b.settings.send_modify(|d| d.auto_repair = false);
+    let task = b.start();
+    b.until("the daemon with a dim time", |b| {
+        b.fake.read("/etc/tuxthing-sleepd.sh").as_ref() == Some(&current)
+            && b.store.pending(SERIAL).unwrap().is_none()
+    })
+    .await;
+    b.finish(task).await;
 }
 
 #[tokio::test]
@@ -1613,4 +1779,159 @@ async fn forgetting_during_the_attach_check_sticks() {
     .await;
     assert!(b.store.enrolled().unwrap().is_empty());
     b.finish(task).await;
+}
+
+impl Bench {
+    fn adb_calls(&self) -> Vec<Vec<String>> {
+        self.fake.state().calls.clone()
+    }
+
+    fn lists(&self) -> usize {
+        self.adb_calls()
+            .iter()
+            .filter(|call| call[0] == "devices")
+            .count()
+    }
+
+    async fn polls(&self, count: usize) {
+        for _ in 0..count {
+            let key = Secret::generate().unwrap();
+            self.store.enroll_with_key(SERIAL, &key).unwrap();
+            let stored = Credential::Key(key);
+            self.until("a poll", |b| {
+                b.manager.enrolled.borrow().get(SERIAL) == Some(&stored)
+            })
+            .await;
+        }
+    }
+
+    async fn idle(&self) {
+        for _ in 0..50 {
+            let before = self.adb_calls().len();
+            self.polls(5).await;
+            if self.adb_calls().len() == before {
+                return;
+            }
+        }
+        panic!("still running adb on every poll: {:?}", self.adb_calls());
+    }
+}
+
+#[tokio::test]
+async fn an_idle_attached_device_costs_no_adb_calls() {
+    let b = tracked("idle-attached", NEVER);
+    b.settings.send_modify(|d| d.auto_repair = false);
+    b.fake.plug(SERIAL, true);
+    b.store.enroll(SERIAL).unwrap();
+    let task = b.start();
+    b.until("forwarding", |b| b.manager.forwarding() == [SERIAL])
+        .await;
+    b.until("the attach work", |b| {
+        b.count("echo loader=1") == 1 && b.manager.busy.try_lock().is_ok()
+    })
+    .await;
+    b.idle().await;
+    let calls = b.adb_calls();
+    b.polls(10).await;
+    assert_eq!(b.adb_calls(), calls);
+    b.fake.unplug(SERIAL);
+    b.until("the unplug", |b| b.manager.forwarding().is_empty())
+        .await;
+    b.fake.plug(SERIAL, true);
+    b.until("the replug", |b| b.manager.forwarding() == [SERIAL])
+        .await;
+    b.finish(task).await;
+}
+
+#[tokio::test]
+async fn an_idle_unplugged_device_costs_no_adb_calls() {
+    let b = tracked("idle-unplugged", NEVER);
+    b.store.enroll(SERIAL).unwrap();
+    let task = b.start();
+    b.idle().await;
+    let calls = b.adb_calls();
+    assert!(calls.iter().any(|call| call[0] == "devices"));
+    b.polls(10).await;
+    assert_eq!(b.adb_calls(), calls);
+    b.fake.plug(SERIAL, true);
+    b.until("forwarding", |b| b.manager.forwarding() == [SERIAL])
+        .await;
+    b.finish(task).await;
+}
+
+#[tokio::test]
+async fn a_change_the_tracker_missed_is_found_by_the_safety_listing() {
+    let b = tracked("missed-change", Duration::from_millis(200));
+    b.fake.plug(SERIAL, true);
+    b.store.enroll(SERIAL).unwrap();
+    let task = b.start();
+    b.until("forwarding", |b| b.manager.forwarding() == [SERIAL])
+        .await;
+    b.fake.state().unlisted.insert(SERIAL.into());
+    b.until("the loss", |b| b.manager.forwarding().is_empty())
+        .await;
+    b.finish(task).await;
+}
+
+#[tokio::test]
+async fn a_tracked_car_thing_adb_lost_is_forwarded_again_after_a_server_restart() {
+    let b = tracked("tracked-stuck", NEVER);
+    b.fake.plug(SERIAL, true);
+    b.usb.plug(SERIAL, 34);
+    b.store.enroll(SERIAL).unwrap();
+    let task = b.start();
+    b.until("forwarding", |b| b.manager.forwarding() == [SERIAL])
+        .await;
+    b.until("the attach work", |b| {
+        b.count("echo loader=1") > 0 && b.manager.busy.try_lock().is_ok()
+    })
+    .await;
+    b.idle().await;
+    b.fake.lose(SERIAL);
+    b.until("adb loses it", |b| b.manager.forwarding().is_empty())
+        .await;
+    b.until("forwarding again", |b| b.manager.forwarding() == [SERIAL])
+        .await;
+    let b = b.finish(task).await;
+    assert_eq!(kills(&b.fake), 1);
+}
+
+#[tokio::test]
+async fn an_install_that_dies_on_an_idle_connection_is_recovered() {
+    let b = tracked("idle-recover", NEVER);
+    b.settings.send_modify(|d| d.auto_repair = false);
+    b.fake.plug(SERIAL, true);
+    b.store.enroll(SERIAL).unwrap();
+    let task = b.start();
+    b.until("the attach work", |b| {
+        b.count("echo loader=1") == 1 && b.manager.busy.try_lock().is_ok()
+    })
+    .await;
+    b.idle().await;
+    let died = Pending {
+        transport: Some(1),
+        mount: Mount::Ro,
+        phase: Phase::Installing,
+        slot: None,
+    };
+    b.store.set_pending(SERIAL, died).unwrap();
+    b.until("recovered", |b| b.store.pending(SERIAL).unwrap().is_none())
+        .await;
+    b.finish(task).await;
+}
+
+#[tokio::test]
+async fn the_device_list_is_answered_from_a_listing_under_two_seconds_old() {
+    let b = bench("recent-list", None, true);
+    b.fake.plug(SERIAL, true);
+    let first = b.manager.admin("device.list", json!({})).await.unwrap();
+    let second = b.manager.admin("device.list", json!({})).await.unwrap();
+    assert_eq!(first, second);
+    assert_eq!(first["devices"][0]["serial"], SERIAL);
+    assert_eq!(b.lists(), 1);
+    if let Some((at, _)) = &mut *guard(&b.manager.recent) {
+        *at -= RECENT_LIST;
+    }
+    b.manager.admin("device.list", json!({})).await.unwrap();
+    assert_eq!(b.lists(), 2);
 }

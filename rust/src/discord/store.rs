@@ -8,6 +8,11 @@ pub const LABEL: &str = "TuxThing Discord login";
 const KEYRING_LIMIT: Duration = Duration::from_secs(60);
 const IO_POLL: Duration = Duration::from_millis(20);
 const WORKER_GRACE: Duration = Duration::from_secs(1);
+const WRITE_RETRIES: [Duration; 3] = [
+    Duration::from_secs(60),
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(30 * 60),
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreError(pub String);
@@ -59,6 +64,7 @@ struct Inner {
     keyring: Option<Box<dyn Keyring>>,
     memory: Mutex<Memory>,
     io: Mutex<()>,
+    retries: Vec<Duration>,
 }
 
 #[derive(Clone)]
@@ -104,6 +110,10 @@ impl Store {
     }
 
     pub fn with_keyring(keyring: Option<Box<dyn Keyring>>) -> Self {
+        Self::with_retries(keyring, WRITE_RETRIES.to_vec())
+    }
+
+    fn with_retries(keyring: Option<Box<dyn Keyring>>, retries: Vec<Duration>) -> Self {
         Self(Arc::new(Inner {
             keyring,
             memory: Mutex::new(Memory {
@@ -114,6 +124,7 @@ impl Store {
                 read_failed: false,
             }),
             io: Mutex::default(),
+            retries,
         }))
     }
 
@@ -136,6 +147,11 @@ impl Store {
 
     pub fn keyring(&self) -> bool {
         self.available() && !lock(&self.0.memory).write_failed
+    }
+
+    pub fn unsaved(&self) -> bool {
+        let memory = lock(&self.0.memory);
+        memory.write_failed && matches!(memory.login, Login::Held(_))
     }
 
     async fn blocking<T: Send + 'static>(
@@ -243,29 +259,67 @@ impl Store {
             memory.change
         };
         let blob = token.to_json();
-        self.blocking(move |store, keyring| store.save(keyring, change, &blob), ())
-            .await;
+        let first = blob.clone();
+        self.blocking(
+            move |store, keyring| store.save(keyring, change, &first),
+            (),
+        )
+        .await;
+        if self.still_unsaved(change) {
+            tokio::spawn(self.clone().save_later(change, blob));
+        }
         true
     }
 
+    fn still_unsaved(&self, change: u64) -> bool {
+        let memory = lock(&self.0.memory);
+        memory.write_failed && memory.change == change
+    }
+
     fn save(&self, keyring: &dyn Keyring, change: u64, blob: &[u8]) {
-        let write_failed = {
-            let memory = lock(&self.0.memory);
-            if memory.change != change {
+        if lock(&self.0.memory).change != change {
+            return;
+        }
+        let written = keyring.write(blob);
+        lock(&self.0.memory).write_failed = written.is_err();
+        if let Err(e) = written {
+            log(format_args!(
+                "keyring write failed ({e}); keeping the login in memory and trying again later"
+            ));
+            let _ = keyring.delete(within_limit());
+        }
+    }
+
+    async fn save_later(self, change: u64, blob: Vec<u8>) {
+        for delay in self.0.retries.clone() {
+            tokio::time::sleep(delay).await;
+            if !self.still_unsaved(change) {
                 return;
             }
-            memory.write_failed
-        };
-        if !write_failed {
-            let Err(e) = keyring.write(blob) else {
-                return;
-            };
-            lock(&self.0.memory).write_failed = true;
-            log(format_args!(
-                "keyring write failed ({e}); keeping the login in memory only"
-            ));
+            let blob = blob.clone();
+            self.blocking(
+                move |store, keyring| store.save_again(keyring, change, &blob),
+                (),
+            )
+            .await;
         }
-        let _ = keyring.delete(within_limit());
+    }
+
+    fn save_again(&self, keyring: &dyn Keyring, change: u64, blob: &[u8]) {
+        let locked = matches!(
+            keyring.read_without_prompt(within_limit()),
+            Ok(Found::Locked)
+        );
+        if locked || !self.still_unsaved(change) {
+            return;
+        }
+        match keyring.write(blob) {
+            Ok(()) => {
+                lock(&self.0.memory).write_failed = false;
+                log("login saved in the keyring");
+            }
+            Err(e) => log(format_args!("keyring write failed again ({e})")),
+        }
     }
 
     pub async fn reject(&self, epoch: u64) -> Result<(), StoreError> {
@@ -287,6 +341,7 @@ impl Store {
                 return Ok(());
             }
             memory.login = Login::Gone;
+            memory.write_failed = false;
             memory.epoch += u64::from(only.is_none());
             memory.change += 1;
             memory.change
@@ -675,6 +730,48 @@ mod tests {
         s.set(&token("new")).await;
         assert!(!s.keyring());
         assert_eq!(s.get().await, Some(token("new")));
+        assert_eq!(*lock(&fake.blob), None);
+    }
+
+    #[tokio::test]
+    async fn the_next_login_is_saved_after_a_failed_write() {
+        let fake = Arc::new(Fake::default());
+        fake.fail_write.store(true, Ordering::SeqCst);
+        let s = store(&fake);
+        s.set(&token("first")).await;
+        assert!(s.unsaved());
+        fake.fail_write.store(false, Ordering::SeqCst);
+        s.set(&token("second")).await;
+        assert!(!s.unsaved() && s.keyring());
+        assert_eq!(store(&fake).get().await, Some(token("second")));
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_is_tried_again_later() {
+        let fake = Arc::new(Fake::default());
+        fake.fail_write.store(true, Ordering::SeqCst);
+        let soon = vec![Duration::from_millis(20); 200];
+        let s = Store::with_retries(Some(Box::new(Shared(fake.clone()))), soon.clone());
+        s.set(&token("acc")).await;
+        assert!(s.unsaved());
+        fake.fail_write.store(false, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while s.unsaved() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!s.unsaved());
+        assert_eq!(store(&fake).get().await, Some(token("acc")));
+
+        fake.fail_write.store(true, Ordering::SeqCst);
+        let s = Store::with_retries(Some(Box::new(Shared(fake.clone()))), soon);
+        s.set(&token("gone")).await;
+        assert_eq!(s.delete().await, Ok(()));
+        fake.fail_write.store(false, Ordering::SeqCst);
+        while Arc::strong_count(&s.0) > 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(Arc::strong_count(&s.0), 1, "the retry has given up");
+        assert!(!s.unsaved());
         assert_eq!(*lock(&fake.blob), None);
     }
 

@@ -1,14 +1,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    fs,
+    io::{self, Write},
+    os::unix::{fs::MetadataExt, net::UnixStream},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    process::Stdio,
+    sync::{Arc, Mutex, MutexGuard, Once, Weak},
     time::Duration,
 };
 
 use super::{
-    adb::{Adb, BoxFuture, Output, Runner},
+    adb::{
+        Adb, BoxFuture, Output, Runner, STATUS_MARK, Tracking, take_status, timed_out, with_status,
+    },
     store::tests::Scratch,
 };
 
@@ -16,6 +20,21 @@ use super::{
 pub enum Fail {
     Before,
     After,
+}
+
+#[derive(Clone, Debug)]
+pub enum Step {
+    Next(usize),
+    Script(String),
+}
+
+impl Step {
+    fn is(&self, count: usize, args: &[String]) -> bool {
+        match self {
+            Step::Next(at) => *at == count,
+            Step::Script(text) => args[2] == "shell" && args[3].contains(text),
+        }
+    }
 }
 
 pub struct Plugged {
@@ -39,7 +58,7 @@ pub struct State {
     pub calls: Vec<Vec<String>>,
     pub fail: Option<(usize, Fail)>,
     pub unplug_on_fail: bool,
-    pub hang: Option<(usize, Fail)>,
+    pub hang: Option<(Step, Fail)>,
     pub hung: bool,
     pub list_failures: usize,
     pub count: usize,
@@ -53,14 +72,59 @@ pub struct State {
     pub push_delay: Duration,
     pub mappings: BTreeMap<String, (u64, String)>,
     pub listeners: BTreeMap<String, Listener>,
+    trackers: Vec<UnixStream>,
     next_transport: u64,
+}
+
+impl State {
+    fn announce(&mut self) {
+        let list = Fake::listing(self);
+        let frame = format!("{:04x}{list}", list.len());
+        self.trackers
+            .retain_mut(|tracker| tracker.write_all(frame.as_bytes()).is_ok());
+    }
 }
 
 pub struct Fake {
     _scratch: Scratch,
     pub root: PathBuf,
     bin: PathBuf,
+    applets: Option<Arc<Scratch>>,
     state: Mutex<State>,
+}
+
+fn busybox_applets() -> Option<Arc<Scratch>> {
+    static SHARED: Mutex<Weak<Scratch>> = Mutex::new(Weak::new());
+    static SAID: Once = Once::new();
+    let mut shared = SHARED.lock().unwrap();
+    if let Some(applets) = shared.upgrade() {
+        return Some(applets);
+    }
+    let applets = Scratch::new("applets");
+    let installed = std::process::Command::new("busybox")
+        .args(["--install", "-s"])
+        .arg(&applets.0)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+        && applets.0.join("sh").exists();
+    SAID.call_once(|| {
+        let shell = if installed {
+            "busybox sh".into()
+        } else {
+            format!("{} (busybox is not installed)", posix_shell().display())
+        };
+        let _ = writeln!(
+            io::stderr(),
+            "the fake Car Thing runs its scripts in {shell}"
+        );
+    });
+    installed.then(|| {
+        let applets = Arc::new(applets);
+        *shared = Arc::downgrade(&applets);
+        applets
+    })
 }
 
 const STUBS: [(&str, &str); 6] = [
@@ -94,7 +158,7 @@ esac
 if [ -f "$ROOT/grep-blind" ]; then
   case "$*" in *SLEEPD_BUILD*) exit 1 ;; esac
 fi
-exec /bin/grep "$@"
+exec "${APPLETS:-/bin}/grep" "$@"
 "#;
 
 const SUPERVISORCTL: &str = r#"#!/bin/sh
@@ -154,6 +218,22 @@ pub const SUPERVISORD: &str = "[supervisord]\nlogfile=/var/log/supervisord.log\n
 [program:backlight]\ncommand=/usr/bin/backlight\nautostart=true\n\n\
 [program:chromium]\ncommand=/usr/bin/chromium\nautostart=true\n";
 
+const WRITE_PROGRAMS: &str = r#"
+while [ $# -gt 0 ]; do
+  printf '%s' "$2" > "$1" && chmod 755 "$1" || exit 1
+  shift 2
+done
+"#;
+
+pub fn write_programs<'a>(dir: &Path, programs: impl IntoIterator<Item = (&'a str, &'a str)>) {
+    let mut writer = std::process::Command::new("/bin/sh");
+    writer.args(["-c", WRITE_PROGRAMS, "write"]);
+    for (name, text) in programs {
+        writer.arg(dir.join(name)).arg(text);
+    }
+    assert!(writer.status().unwrap().success());
+}
+
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
@@ -165,15 +245,12 @@ impl Fake {
         let root = scratch.0.join("root");
         let bin = scratch.0.join("bin");
         fs::create_dir_all(&bin).unwrap();
-        for (name, text) in STUBS {
-            let path = bin.join(name);
-            fs::write(&path, text).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_programs(&bin, STUBS);
         let fake = Arc::new(Self {
             root,
             bin,
             _scratch: scratch,
+            applets: busybox_applets(),
             state: Mutex::new(State {
                 run_shell: true,
                 restart_helps: true,
@@ -249,6 +326,17 @@ impl Fake {
         }
     }
 
+    pub fn become_copy_of(&self, other: &Fake) {
+        fs::remove_dir_all(&self.root).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg("-a")
+            .args([&other.root, &self.root])
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        self.reboot();
+    }
+
     pub fn boot_slot(&self, suffix: &str) {
         write(
             &self.path("/proc/cmdline"),
@@ -295,12 +383,20 @@ impl Fake {
             transport,
             car_thing,
         });
+        state.announce();
     }
 
     pub fn unplug(&self, serial: &str) {
         let mut state = self.state();
         state.devices.retain(|d| d.serial != serial);
         state.mappings.remove(serial);
+        state.announce();
+    }
+
+    pub fn lose(&self, serial: &str) {
+        let mut state = self.state();
+        state.unlisted.insert(serial.into());
+        state.announce();
     }
 
     pub fn map(&self, serial: &str, local: &str) {
@@ -364,10 +460,7 @@ impl Fake {
         };
         Some(match listener {
             None => failed("wget: can't connect to remote host (127.0.0.1): Connection refused"),
-            Some(listener) if listener(path) => Output {
-                success: true,
-                ..Output::default()
-            },
+            Some(listener) if listener(path) => done(""),
             Some(_) => failed("wget: server returned error: HTTP/1.1 404 Not Found"),
         })
     }
@@ -417,7 +510,7 @@ impl Fake {
         text
     }
 
-    async fn device_call(&self, args: &[String]) -> io::Result<Output> {
+    async fn device_call(&self, args: &[String], limit: Duration) -> io::Result<Output> {
         let fail = failed;
         let serial = &args[1];
         let (injected, hang, delay, hooked, run_shell) = {
@@ -434,8 +527,10 @@ impl Fake {
                         state.devices.retain(|d| &d.serial != serial);
                     }
                 }
-                if state.hang.is_some_and(|(at, _)| at == state.count) {
-                    hang = state.hang.map(|(_, mode)| mode);
+                if let Some((step, mode)) = &state.hang
+                    && step.is(state.count, args)
+                {
+                    hang = Some(*mode);
                 }
                 state.count += 1;
             }
@@ -453,29 +548,22 @@ impl Fake {
             (injected, hang, delay, hooked, state.run_shell)
         };
         if hang == Some(Fail::Before) {
-            return self.never().await;
+            return self.never(limit).await;
         }
         if injected == Some(Fail::Before) {
             return Ok(fail("error: injected failure"));
         }
         let output = match args[2].as_str() {
             "shell" => {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
+                pause(delay, limit).await?;
                 match hooked.or_else(|| self.wget(serial, &args[3])) {
-                    Some(output) => output,
-                    None if run_shell => self.dash(&args[3]).await?,
-                    None => Output {
-                        success: true,
-                        ..Output::default()
-                    },
+                    Some(output) => reported(&output),
+                    None if run_shell => self.sh(&args[3]).await?,
+                    None => reported(&done("")),
                 }
             }
             "push" => {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
+                pause(delay, limit).await?;
                 let target = PathBuf::from(&args[4]);
                 fs::create_dir_all(target.parent().unwrap())?;
                 fs::copy(&args[3], &target)?;
@@ -488,7 +576,7 @@ impl Fake {
             other => fail(&format!("unexpected adb command {other}")),
         };
         if hang.is_some() {
-            return self.never().await;
+            return self.never(limit).await;
         }
         Ok(match injected {
             Some(_) => fail("error: injected failure"),
@@ -496,30 +584,73 @@ impl Fake {
         })
     }
 
-    async fn never(&self) -> io::Result<Output> {
+    async fn never(&self, limit: Duration) -> io::Result<Output> {
         self.state().hung = true;
-        std::future::pending().await
+        tokio::time::sleep(limit).await;
+        Err(timed_out(limit))
     }
 
-    async fn dash(&self, script: &str) -> io::Result<Output> {
-        let path = format!(
-            "{}:{}",
-            self.bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let output = tokio::process::Command::new(posix_shell())
+    async fn sh(&self, script: &str) -> io::Result<Output> {
+        let mut shell = match &self.applets {
+            Some(applets) => {
+                let mut shell = tokio::process::Command::new("busybox");
+                shell.arg("sh").env("APPLETS", &applets.0);
+                shell
+            }
+            None => tokio::process::Command::new(posix_shell()),
+        };
+        let mut path: Vec<PathBuf> = vec![self.bin.clone()];
+        path.extend(self.applets.iter().map(|applets| applets.0.clone()));
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let stubs: String = STUBS
+            .iter()
+            .map(|(name, _)| format!("{name}() {{ \"$STUBS/{name}\" \"$@\"; }}\n"))
+            .collect();
+        let output = shell
             .arg("-c")
-            .arg(script)
-            .env("PATH", path)
+            .arg(format!("exec 2>&1\n{stubs}{}", with_status(script)))
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .env("STUBS", &self.bin)
             .env("ROOT", &self.root)
             .current_dir(&self.root)
             .output()
             .await?;
-        Ok(Output {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        Ok(received(&String::from_utf8_lossy(&output.stdout)))
+    }
+}
+
+fn received(text: &str) -> Output {
+    take_status(done(&text.replace('\n', "\r\n")))
+}
+
+fn reported(output: &Output) -> Output {
+    received(&format!(
+        "{}{}\n{STATUS_MARK}{}\n",
+        output.stdout,
+        output.stderr,
+        i32::from(!output.success)
+    ))
+}
+
+async fn pause(delay: Duration, limit: Duration) -> io::Result<()> {
+    if delay.is_zero() {
+        return Ok(());
+    }
+    tokio::time::sleep(delay.min(limit)).await;
+    if delay < limit {
+        Ok(())
+    } else {
+        Err(timed_out(limit))
+    }
+}
+
+fn done(stdout: &str) -> Output {
+    Output {
+        success: true,
+        stdout: stdout.into(),
+        stderr: String::new(),
     }
 }
 
@@ -560,7 +691,7 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, Vec<u8>)>) {
 }
 
 impl Runner for Fake {
-    fn run<'a>(&'a self, args: Vec<String>, _limit: Duration) -> BoxFuture<'a, io::Result<Output>> {
+    fn run<'a>(&'a self, args: Vec<String>, limit: Duration) -> BoxFuture<'a, io::Result<Output>> {
         Box::pin(async move {
             let shown = args.clone();
             self.state().calls.push(shown);
@@ -577,6 +708,7 @@ impl Runner for Fake {
                 ["kill-server"] => {
                     let mut state = self.state();
                     state.mappings.clear();
+                    state.trackers.clear();
                     if state.restart_helps {
                         state.unlisted.clear();
                     }
@@ -611,11 +743,84 @@ impl Runner for Fake {
                             .is_some_and(|a| *a == "--list" || a.starts_with("--remove")),
                         "adb reverse {rest:?} crashes adbd on the Car Thing"
                     );
-                    self.device_call(&args).await
+                    self.device_call(&args, limit).await
                 }
-                ["-s", _, "shell" | "push", ..] => self.device_call(&args).await,
+                ["-s", _, "shell" | "push", ..] => self.device_call(&args, limit).await,
                 other => panic!("unexpected adb arguments: {other:?}"),
             }
         })
+    }
+
+    fn track(&self) -> anyhow::Result<Tracking> {
+        let (writer, output) = UnixStream::pair()?;
+        output.set_nonblocking(true)?;
+        let mut state = self.state();
+        state.trackers.push(writer);
+        state.announce();
+        Ok(Tracking {
+            output: Box::new(tokio::net::UnixStream::from_std(output)?),
+            running: Box::new(()),
+        })
+    }
+}
+
+mod tests {
+    use super::*;
+
+    const SERIAL: &str = "SB1";
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    fn plugged(name: &str) -> Arc<Fake> {
+        let fake = Fake::new(name);
+        fake.plug(SERIAL, true);
+        fake
+    }
+
+    #[tokio::test]
+    async fn scripts_answer_the_way_adb_shell_does() {
+        let fake = plugged("fake-shell");
+        let adb = fake.adb();
+        let text = adb
+            .shell(SERIAL, "echo out; echo problem >&2; echo end", LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(text, "out\r\nproblem\r\nend\r\n");
+        let error = adb
+            .shell(SERIAL, "echo no space >&2; exit 7", LIMIT)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("exit status 7: no space"),
+            "{error:#}"
+        );
+        fake.state().hook = Some(Box::new(|_, _| Some(done("from a hook\n"))));
+        let text = adb.shell(SERIAL, "true", LIMIT).await.unwrap();
+        assert_eq!(text, "from a hook\r\n");
+    }
+
+    #[tokio::test]
+    async fn dangerous_commands_reach_the_stand_ins() {
+        let fake = plugged("fake-stubs");
+        let script = "mount -o remount,rw / && sync && (reboot) && echo | poweroff";
+        fake.adb().shell(SERIAL, script, LIMIT).await.unwrap();
+        assert!(!fake.mounted_ro());
+        assert_eq!(
+            fake.read("/power.log").as_deref(),
+            Some("reboot\npoweroff\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_and_hanging_commands_time_out() {
+        let fake = plugged("fake-timeout");
+        let limit = Duration::from_millis(20);
+        fake.state().shell_delay = Duration::from_secs(60);
+        let slow = fake.adb().shell(SERIAL, "true", limit).await.unwrap_err();
+        fake.state().shell_delay = Duration::ZERO;
+        fake.state().hang = Some((Step::Script("true".into()), Fail::After));
+        let hung = fake.adb().shell(SERIAL, "true", limit).await.unwrap_err();
+        for error in [slow, hung] {
+            assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+        }
     }
 }

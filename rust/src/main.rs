@@ -400,7 +400,7 @@ async fn serve(options: Serve) -> anyhow::Result<i32> {
     let scores = sports_source(options.demo)?;
     let avatars = art.clone();
     let discord = discord::Hub::with_default_factory(
-        Arc::new(move |url: &str| avatars.allow(url)),
+        Arc::new(move |url: &str| avatars.allow_avatar(url)),
         options.demo,
     );
     let service = web::Service {

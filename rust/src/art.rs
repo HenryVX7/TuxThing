@@ -20,10 +20,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 
+mod shrink;
+
 pub const INLINE_SCHEME: &str = "tuxthing-art:";
 pub const MAX_BYTES: usize = 15 * 1024 * 1024;
 pub const CACHE_BUDGET: usize = 32 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 4096 * 4096;
+pub const MAX_SIDE: u32 = 800;
 const MAX_URL_LEN: usize = 16 * 1024;
 const SVG_HEAD: usize = 4096;
 const MAX_REDIRECTS: usize = 5;
@@ -34,7 +37,9 @@ pub type Image = (Bytes, String);
 pub struct Limits {
     pub max_bytes: usize,
     pub budget: usize,
+    pub side: u32,
     pub allow_max: usize,
+    pub avatars_max: usize,
     pub fetches: usize,
     pub timeout: Duration,
     pub retry_after: Duration,
@@ -46,7 +51,9 @@ impl Default for Limits {
         Self {
             max_bytes: MAX_BYTES,
             budget: CACHE_BUDGET,
+            side: MAX_SIDE,
             allow_max: 50,
+            avatars_max: 200,
             fetches: 2,
             timeout: Duration::from_secs(10),
             retry_after: Duration::from_secs(30),
@@ -63,6 +70,7 @@ struct Inner {
     client: reqwest::Client,
     outside: reqwest::Client,
     permits: Semaphore,
+    shrinks: Semaphore,
     state: Mutex<State>,
 }
 
@@ -78,12 +86,14 @@ struct State {
 
 struct Allowed {
     source: Source,
+    avatar: bool,
     used: u64,
     failed_at: Option<Instant>,
 }
 
 struct Cached {
     image: Image,
+    too_large: bool,
     used: u64,
 }
 
@@ -97,6 +107,7 @@ enum Source {
     Http(String),
     File(PathBuf),
     Inline,
+    Cached(Image),
 }
 
 impl Default for Art {
@@ -125,6 +136,7 @@ impl Art {
             .unwrap_or_default();
         Self(Arc::new(Inner {
             permits: Semaphore::new(limits.fetches.max(1)),
+            shrinks: Semaphore::new(1),
             limits,
             client,
             outside,
@@ -140,12 +152,20 @@ impl Art {
     }
 
     pub fn allow(&self, url: &str) -> Option<String> {
+        self.allow_as(url, false, self.0.limits.allow_max)
+    }
+
+    pub fn allow_avatar(&self, url: &str) -> Option<String> {
+        self.allow_as(url, true, self.0.limits.avatars_max)
+    }
+
+    fn allow_as(&self, url: &str, avatar: bool, max: usize) -> Option<String> {
         let url = url.trim();
         if url.is_empty() || url.len() > MAX_URL_LEN {
             return None;
         }
         let source = source_for(url)?;
-        self.lock().admit(url, source, self.0.limits.allow_max);
+        self.lock().admit(url, source, avatar, max);
         Some(art_path(url))
     }
 
@@ -156,11 +176,12 @@ impl Art {
         let content_type = image_type(data)?;
         let key = format!("{INLINE_SCHEME}{hash}");
         let mut state = self.lock();
-        state.admit(&key, Source::Inline, self.0.limits.allow_max);
+        state.admit(&key, Source::Inline, false, self.0.limits.allow_max);
         if !state.cache.contains_key(&key) {
             state.store(
                 &key,
                 (data.clone(), content_type.to_owned()),
+                shrink::too_large(data, self.0.limits.side),
                 self.0.limits.budget,
             );
         }
@@ -176,13 +197,16 @@ impl Art {
             let mut state = self.lock();
             let tick = state.next_tick();
             let allowed = state.allowed.get(key)?;
-            let source = allowed.source.clone();
+            let mut source = allowed.source.clone();
             let recently_failed = allowed
                 .failed_at
                 .is_some_and(|at| at.elapsed() < self.0.limits.retry_after);
             if let Some(hit) = state.cache.get_mut(key) {
                 hit.used = tick;
-                return Some(hit.image.clone());
+                if !hit.too_large {
+                    return Some(hit.image.clone());
+                }
+                source = Source::Cached(hit.image.clone());
             }
             if state.closed || recently_failed || source == Source::Inline {
                 return None;
@@ -238,18 +262,38 @@ impl Art {
             Err(_) => None,
         }
         .filter(|(data, _)| fits(data));
+        let image = match image {
+            Some(image) => Some(self.shrunk(image).await),
+            None => None,
+        };
         let mut state = self.lock();
         state.loading.remove(&key);
         if let Some(allowed) = state.allowed.get_mut(&key) {
             match &image {
                 Some(image) => {
                     allowed.failed_at = None;
-                    state.store(&key, image.clone(), self.0.limits.budget);
+                    state.store(&key, image.clone(), false, self.0.limits.budget);
                 }
                 None => allowed.failed_at = Some(Instant::now()),
             }
         }
         image
+    }
+
+    async fn shrunk(&self, image: Image) -> Image {
+        let side = self.0.limits.side;
+        if !shrink::too_large(&image.0, side) {
+            return image;
+        }
+        let Ok(_turn) = self.0.shrinks.acquire().await else {
+            return image;
+        };
+        let data = image.0.clone();
+        let small = tokio::task::spawn_blocking(move || shrink::shrink(&data, side)).await;
+        match small {
+            Ok(Some(small)) => (small.into(), "image/png".into()),
+            _ => image,
+        }
     }
 
     async fn fetch(&self, source: &Source) -> Option<Image> {
@@ -271,6 +315,7 @@ impl Art {
                     .flatten()
             }
             Source::Inline => None,
+            Source::Cached(image) => Some(image.clone()),
         }
     }
 
@@ -401,7 +446,7 @@ impl State {
         self.tick
     }
 
-    fn admit(&mut self, key: &str, source: Source, allow_max: usize) {
+    fn admit(&mut self, key: &str, source: Source, avatar: bool, max: usize) {
         let tick = self.next_tick();
         if let Some(cached) = self.cache.get_mut(key) {
             cached.used = tick;
@@ -414,12 +459,17 @@ impl State {
             key.to_owned(),
             Allowed {
                 source,
+                avatar,
                 used: tick,
                 failed_at: None,
             },
         );
-        while self.allowed.len() > allow_max.max(1) {
-            let Some(oldest) = oldest(self.allowed.iter().map(|(k, a)| (k, a.used))) else {
+        loop {
+            let group = self.allowed.iter().filter(|(_, a)| a.avatar == avatar);
+            if group.clone().count() <= max.max(1) {
+                break;
+            }
+            let Some(oldest) = oldest(group.map(|(k, a)| (k, a.used))) else {
                 break;
             };
             self.allowed.remove(&oldest);
@@ -427,7 +477,7 @@ impl State {
         }
     }
 
-    fn store(&mut self, key: &str, image: Image, budget: usize) {
+    fn store(&mut self, key: &str, image: Image, too_large: bool, budget: usize) {
         let size = image.0.len();
         self.evict(key);
         if size > budget {
@@ -441,7 +491,14 @@ impl State {
         }
         let used = self.next_tick();
         self.cached_bytes += size;
-        self.cache.insert(key.to_owned(), Cached { image, used });
+        self.cache.insert(
+            key.to_owned(),
+            Cached {
+                image,
+                too_large,
+                used,
+            },
+        );
     }
 
     fn evict(&mut self, key: &str) {
@@ -968,6 +1025,51 @@ mod tests {
         assert_eq!(art.publish(&player(Artwork::inline(oversized))), None);
     }
 
+    const COVER: &[u8] = include_bytes!("art/fixtures/baseline.jpg");
+
+    #[tokio::test]
+    async fn large_images_are_handed_out_small() {
+        let dir = std::env::temp_dir().join(format!("tuxthing-art-large-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cover = dir.join("cover.jpg");
+        std::fs::write(&cover, COVER).unwrap();
+        let cover = cover.display().to_string().replace('\\', "/");
+        let art = Art::with_limits(Limits {
+            side: 16,
+            ..Limits::default()
+        });
+        let file = format!("file:///{}", cover.trim_start_matches('/'));
+        art.allow(&file).unwrap();
+        let inline = Artwork::inline(Bytes::from_static(COVER));
+        art.publish(&player(inline.clone())).unwrap();
+        for key in [file, inline.key()] {
+            let (data, content_type) = art.get(&key).await.unwrap();
+            assert_eq!(dimensions(&data), Some((16, 8)), "{key}");
+            assert_eq!(content_type, "image/png");
+            assert_eq!(art.get(&key).await.unwrap().0, data);
+        }
+        let kept: usize = art.lock().cache.values().map(|c| c.image.0.len()).sum();
+        assert_eq!(art.cached_bytes(), kept);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_large_image_that_cannot_be_shrunk_is_handed_out_as_it_is() {
+        let art = Art::with_limits(Limits {
+            side: 16,
+            ..Limits::default()
+        });
+        for data in [
+            Bytes::from(png(300, 200)),
+            Bytes::from_static(include_bytes!("art/fixtures/cmyk.jpg")),
+            Bytes::from_static(b"GIF89a\x40\0\x40\0"),
+        ] {
+            let image = Artwork::inline(data.clone());
+            art.publish(&player(image.clone())).unwrap();
+            assert_eq!(art.get(&image.key()).await.unwrap().0, data);
+        }
+    }
+
     #[tokio::test]
     async fn allow_list_eviction_drops_cached_bytes() {
         let art = Art::with_limits(Limits {
@@ -981,6 +1083,30 @@ mod tests {
         assert!(!art.is_allowed(&first.key()));
         assert_eq!(art.cached_bytes(), 0);
         assert_eq!(art.get(&first.key()).await, None);
+    }
+
+    #[test]
+    fn covers_and_avatars_do_not_push_each_other_out() {
+        let art = Art::with_limits(Limits {
+            allow_max: 2,
+            avatars_max: 3,
+            ..Limits::default()
+        });
+        let person = |n: u32| format!("https://a.test/person/{n}");
+        let cover = |n: u32| format!("https://a.test/cover/{n}");
+        for n in 0..3 {
+            art.allow_avatar(&person(n)).unwrap();
+        }
+        for n in 0..9 {
+            art.allow(&cover(n)).unwrap();
+        }
+        assert!((0..3).all(|n| art.is_allowed(&person(n))));
+        assert!(!art.is_allowed(&cover(6)));
+        for n in 3..9 {
+            art.allow_avatar(&person(n)).unwrap();
+        }
+        assert!((7..9).all(|n| art.is_allowed(&cover(n))));
+        assert!(!art.is_allowed(&person(5)) && art.is_allowed(&person(6)));
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 use super::*;
 use crate::device::{
-    fake::{Fail, Fake},
+    fake::{Fail, Fake, Step, write_programs},
     store::{Credential, tests::Scratch},
 };
 use std::sync::Arc;
@@ -8,6 +8,7 @@ use std::sync::Arc;
 const SERIAL: &str = "SB1";
 const TIMINGS: Timings = Timings {
     sleep_after_s: 600,
+    dim_after_s: 180,
     wake_for_s: 15,
 };
 
@@ -31,6 +32,28 @@ fn bench(name: &str) -> Bench {
         fake,
         installer,
         _state: state,
+    }
+}
+
+impl Bench {
+    async fn prepared(name: &str, first: Option<Kind>) -> Self {
+        let b = bench(name);
+        if let Some(first) = first {
+            b.installer.run(SERIAL, first, &never()).await.unwrap();
+            std::fs::remove_file(b.fake.path("/supervisorctl.log")).unwrap();
+        }
+        b
+    }
+
+    fn copy(&self) -> Self {
+        let b = bench("copy");
+        b.fake.become_copy_of(&self.fake);
+        for entry in std::fs::read_dir(&self._state.0).unwrap().flatten() {
+            if entry.path().is_file() {
+                std::fs::copy(entry.path(), b._state.0.join(entry.file_name())).unwrap();
+            }
+        }
+        b
     }
 }
 
@@ -86,14 +109,17 @@ fn renders_the_device_port_key_and_timings_explicitly() {
     let script = render_sleepd(TIMINGS).unwrap();
     assert!(script.contains("TUXTHING_PORT=\"${TUXTHING_PORT:-8780}\""));
     assert!(script.contains("SLEEP_AFTER=\"${SLEEP_AFTER:-600}\""));
+    assert!(script.contains("DIM_AFTER=\"${DIM_AFTER:-180}\""));
     assert!(script.contains("WAKE_FOR=\"${WAKE_FOR:-15}\""));
     assert!(!script.contains(":-1800}"));
     let zero = render_sleepd(Timings {
         sleep_after_s: 0,
+        dim_after_s: 0,
         wake_for_s: 0,
     })
     .unwrap();
     assert!(zero.contains("SLEEP_AFTER=\"${SLEEP_AFTER:-0}\""));
+    assert!(zero.contains("DIM_AFTER=\"${DIM_AFTER:-0}\""));
     assert!(zero.contains("WAKE_FOR=\"${WAKE_FOR:-1}\""));
     assert!(set_default("A=1;\nA=2;\n", "A=", ";", 3).is_err());
     assert!(set_default("B=1;\n", "A=", ";", 3).is_err());
@@ -101,7 +127,8 @@ fn renders_the_device_port_key_and_timings_explicitly() {
 
 #[test]
 fn timings_follow_the_settings() {
-    let device = config::Device {
+    let device = config::CarThing {
+        dim_min: 3,
         sleep_after_min: 10,
         wake_for_s: 0,
         auto_repair: true,
@@ -111,6 +138,7 @@ fn timings_follow_the_settings() {
         Timings::from_settings(&device),
         Timings {
             sleep_after_s: 600,
+            dim_after_s: 180,
             wake_for_s: 1
         }
     );
@@ -147,6 +175,7 @@ fn reads_probes_and_mount_states() {
             sleepd: false,
             key: false,
             timings: None,
+            lacks_dim_time: false,
             current: None,
         })
     );
@@ -157,6 +186,12 @@ fn reads_probes_and_mount_states() {
     assert!(probe.contains(&secret.id()) && !probe.contains(&secret.hex()));
     assert!(!Layout::default().probe(None).contains("key="));
     assert_eq!(parse_probe("loader=1\n"), None);
+    let timed = "loader=1\nsleepd=1\nsleep_after=600\ndim_after=180\nwake_for=15\n";
+    let probed = parse_probe(timed).unwrap();
+    assert_eq!(probed.timings, Some(TIMINGS));
+    assert!(!probed.lacks_dim_time);
+    let old = parse_probe(&timed.replace("dim_after=180\n", "")).unwrap();
+    assert!(old.lacks_dim_time && old.timings.is_none());
     assert_eq!(parse_mount("ro,relatime\n"), Mount::Ro);
     assert_eq!(parse_mount("rw,relatime"), Mount::Rw);
     assert_eq!(parse_mount("rw"), Mount::Rw);
@@ -667,10 +702,8 @@ async fn never_lists_or_removes_reverse_mappings() {
 }
 
 async fn interrupted(kind: Kind, prepare: Option<Kind>) {
-    let probe = bench("count");
-    if let Some(first) = prepare {
-        probe.installer.run(SERIAL, first, &never()).await.unwrap();
-    }
+    let start = Bench::prepared("matrix", prepare).await;
+    let probe = start.copy();
     let before = probe.fake.state().count;
     probe.installer.run(SERIAL, kind, &never()).await.unwrap();
     let steps = probe.fake.state().count - before;
@@ -678,11 +711,7 @@ async fn interrupted(kind: Kind, prepare: Option<Kind>) {
     for mode in [Fail::Before, Fail::After] {
         for unplug in [false, true] {
             for at in 0..steps {
-                let b = bench("matrix");
-                if let Some(first) = prepare {
-                    b.installer.run(SERIAL, first, &never()).await.unwrap();
-                    std::fs::remove_file(b.fake.path("/supervisorctl.log")).unwrap();
-                }
+                let b = start.copy();
                 let original = b.fake.snapshot();
                 let enrolled = b.installer.store.devices().unwrap();
                 {
@@ -765,16 +794,11 @@ fn sleepd_wake(level_file: Option<&str>) -> (String, String) {
     std::fs::write(dir.join("bl/brightness"), "0\n").unwrap();
     std::fs::write(dir.join("bl/bl_power"), "4\n").unwrap();
     std::fs::create_dir_all(dir.join("bin")).unwrap();
-    std::fs::write(
-        dir.join("bin/supervisorctl"),
-        format!("#!/bin/sh\necho \"$*\" >> {}/calls\n", dir.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        dir.join("bin/supervisorctl"),
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
+    let supervisorctl = format!("#!/bin/sh\necho \"$*\" >> {}/calls\n", dir.display());
+    write_programs(
+        &dir.join("bin"),
+        [("supervisorctl", supervisorctl.as_str())],
+    );
     if let Some(text) = level_file {
         std::fs::write(dir.join("level"), text).unwrap();
     }
@@ -837,12 +861,10 @@ fn alive(pid: &str) -> bool {
 #[tokio::test]
 async fn a_killed_installer_frees_its_lock_and_takes_its_adb_command_with_it() {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::fs::PermissionsExt;
     let b = bench("killed-holder");
     let bin = b._state.0.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("adb"), "#!/bin/sh\nexec sleep 60\n").unwrap();
-    std::fs::set_permissions(bin.join("adb"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_programs(&bin, [("adb", "#!/bin/sh\nexec sleep 60\n")]);
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -891,11 +913,21 @@ async fn a_killed_installer_frees_its_lock_and_takes_its_adb_command_with_it() {
     assert_eq!(recovery, Recovery::Recovered);
 }
 
-async fn killed_at<T>(fake: &Fake, step: usize, mode: Fail, work: impl Future<Output = T>) -> bool {
+fn next_step(fake: &Fake, step: usize) -> Step {
+    Step::Next(fake.state().count + step)
+}
+
+async fn killed_at<T>(
+    fake: &Fake,
+    step: Step,
+    mode: Fail,
+    work: impl Future<Output = Result<T>>,
+) -> bool {
+    let named = format!("{step:?}");
     {
         let mut state = fake.state();
         state.hung = false;
-        state.hang = Some((state.count + step, mode));
+        state.hang = Some((step, mode));
     }
     let hung = async {
         while !fake.state().hung {
@@ -905,7 +937,10 @@ async fn killed_at<T>(fake: &Fake, step: usize, mode: Fail, work: impl Future<Ou
     let killed = tokio::select! {
         biased;
         () = hung => true,
-        _ = work => false,
+        ended = work => match ended {
+            Ok(_) => false,
+            Err(error) => panic!("failed before {named}: {error:#}"),
+        },
     };
     fake.state().hang = None;
     killed
@@ -939,16 +974,14 @@ fn assert_whole(b: &Bench, original: &[(String, Vec<u8>)], enrolled: bool, case:
 }
 
 async fn killed(kind: Kind, prepare: Option<Kind>) {
+    let start = Bench::prepared("killed", prepare).await;
     for (mode, reboot) in [(Fail::Before, false), (Fail::After, true)] {
         for at in 0.. {
-            let b = bench("killed");
-            if let Some(first) = prepare {
-                b.installer.run(SERIAL, first, &never()).await.unwrap();
-            }
+            let b = start.copy();
             let original = b.fake.snapshot();
             let cancel = never();
             let run = b.installer.run(SERIAL, kind, &cancel);
-            if !killed_at(&b.fake, at, mode, run).await {
+            if !killed_at(&b.fake, next_step(&b.fake, at), mode, run).await {
                 assert!(at > 5);
                 break;
             }
@@ -990,53 +1023,91 @@ async fn being_killed_at_any_uninstall_step_is_recoverable() {
     killed(Kind::Uninstall, Some(Kind::Loader(TIMINGS))).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn being_killed_during_the_recovery_or_the_next_install_is_recoverable() {
-    let steps = {
-        let b = bench("killed-steps");
-        let before = b.fake.state().count;
-        b.installer
-            .run(SERIAL, Kind::Loader(TIMINGS), &never())
-            .await
-            .unwrap();
-        b.fake.state().count - before
-    };
-    for first in [8, steps - 5, steps - 2] {
-        for install in [false, true] {
-            for at in 0..12 {
-                let b = bench("killed-twice");
-                b.installer
-                    .run(SERIAL, Kind::Loader(Timings::default()), &never())
-                    .await
-                    .unwrap();
-                let original = b.fake.snapshot();
-                let cancel = never();
-                let run = b.installer.run(SERIAL, Kind::Loader(TIMINGS), &cancel);
-                assert!(killed_at(&b.fake, first, Fail::After, run).await);
-                let case = format!("step {first}, then install={install} step {at}");
-                if install {
-                    let again = b.installer.run(SERIAL, Kind::Sleepd(TIMINGS), &cancel);
-                    killed_at(&b.fake, at, Fail::After, again).await;
-                } else {
-                    killed_at(&b.fake, at, Fail::After, b.installer.recover(SERIAL)).await;
-                }
-                b.installer.recover(SERIAL).await.unwrap();
-                assert_whole(&b, &original, true, &case);
+const VERIFY: &str = "wc -c < ";
+const RESTART_CHROMIUM: &str = "supervisorctl restart chromium";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Second {
+    Recovery,
+    Install,
+}
+
+fn remove_the_backup(b: &Bench) -> String {
+    b.installer.layout.commit()
+}
+
+async fn upgrade_killed_after(b: &Bench, script: String) {
+    let cancel = never();
+    let run = b.installer.run(SERIAL, Kind::Loader(TIMINGS), &cancel);
+    let step = Step::Script(script);
+    assert!(
+        killed_at(&b.fake, step.clone(), Fail::After, run).await,
+        "no install step ran {step:?}"
+    );
+}
+
+async fn killed_twice(script: impl Fn(&Bench) -> String, second: Second) {
+    let first = Kind::Loader(Timings::default());
+    let start = Bench::prepared("killed-twice", Some(first)).await;
+    let original = start.fake.snapshot();
+    for at in 0..12 {
+        let b = start.copy();
+        upgrade_killed_after(&b, script(&b)).await;
+        let step = next_step(&b.fake, at);
+        let cancel = never();
+        let killed = match second {
+            Second::Install => {
+                let again = b.installer.run(SERIAL, Kind::Sleepd(TIMINGS), &cancel);
+                killed_at(&b.fake, step, Fail::After, again).await
             }
+            Second::Recovery => {
+                killed_at(&b.fake, step, Fail::After, b.installer.recover(SERIAL)).await
+            }
+        };
+        b.installer.recover(SERIAL).await.unwrap();
+        assert_whole(&b, &original, true, &format!("then {second:?} step {at}"));
+        if !killed {
+            assert!(at > 2);
+            break;
         }
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killed_after_the_verification_and_during_the_recovery_is_recoverable() {
+    killed_twice(|_| VERIFY.into(), Second::Recovery).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killed_after_the_verification_and_during_the_next_install_is_recoverable() {
+    killed_twice(|_| VERIFY.into(), Second::Install).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killed_after_the_chromium_restart_and_during_the_recovery_is_recoverable() {
+    killed_twice(|_| RESTART_CHROMIUM.into(), Second::Recovery).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killed_after_the_chromium_restart_and_during_the_next_install_is_recoverable() {
+    killed_twice(|_| RESTART_CHROMIUM.into(), Second::Install).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killed_after_the_backup_removal_and_during_the_recovery_is_recoverable() {
+    killed_twice(remove_the_backup, Second::Recovery).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killed_after_the_backup_removal_and_during_the_next_install_is_recoverable() {
+    killed_twice(remove_the_backup, Second::Install).await;
+}
+
 #[tokio::test]
 async fn retrying_a_recovery_that_only_lacks_the_remount_leaves_the_screen_alone() {
-    let b = bench("retry-remount");
-    b.installer
-        .run(SERIAL, Kind::Loader(Timings::default()), &never())
-        .await
-        .unwrap();
-    let cancel = never();
-    let run = b.installer.run(SERIAL, Kind::Loader(TIMINGS), &cancel);
-    assert!(killed_at(&b.fake, 8, Fail::After, run).await);
+    let first = Kind::Loader(Timings::default());
+    let b = Bench::prepared("retry-remount", Some(first)).await;
+    upgrade_killed_after(&b, VERIFY.into()).await;
     std::fs::write(b.fake.path("/mount-busy"), "7").unwrap();
     std::fs::write(b.fake.path("/supervisorctl.log"), "").unwrap();
     assert!(b.installer.recover(SERIAL).await.is_err());
@@ -1054,12 +1125,35 @@ struct Daemon {
     child: std::process::Child,
 }
 
+const DASH: &str = "/usr/bin/dash";
+const BUSYBOX: &str = "/usr/bin/busybox";
+
+fn on_each_shell(test: impl Fn(&str)) {
+    for shell in [DASH, "/bin/sh"] {
+        if std::path::Path::new(shell).exists() {
+            test(shell);
+            break;
+        }
+    }
+    if std::path::Path::new(BUSYBOX).exists() {
+        test(BUSYBOX);
+    }
+}
+
 impl Daemon {
     fn start(name: &str, reachable: bool, sleep_after: u32) -> Self {
-        use std::os::unix::fs::PermissionsExt;
+        let shell = [DASH, "/bin/sh"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+            .unwrap();
+        let sleep_after = sleep_after.to_string();
+        Self::start_in(shell, name, reachable, &[("SLEEP_AFTER", &sleep_after)])
+    }
+
+    fn start_in(shell: &str, name: &str, reachable: bool, env: &[(&str, &str)]) -> Self {
         let scratch = Scratch::new(name);
         let dir = &scratch.0;
-        for folder in ["bl", "bin", "state"] {
+        for folder in ["bl", "bin", "state", "ffs", "udc/dwc2"] {
             std::fs::create_dir_all(dir.join(folder)).unwrap();
         }
         for (file, text) in [
@@ -1070,10 +1164,13 @@ impl Daemon {
             ("checks", ""),
             ("chromium", "chromium STOPPED\n"),
             ("uptime", "10.00 5.00\n"),
+            ("gadget", "dwc2\n"),
+            ("adbd-runs", ""),
+            ("ffs/ep1", ""),
         ] {
             std::fs::write(dir.join(file), text).unwrap();
         }
-        for (stub, text) in [
+        let stubs = [
             (
                 "date",
                 "#!/bin/sh\n[ \"$1\" = +%s ] || exit 1\n\
@@ -1087,24 +1184,47 @@ impl Daemon {
             ),
             (
                 "supervisorctl",
-                "#!/bin/sh\n[ \"$1\" != status ] || cat \"$TEST_DIR/chromium\"\nexit 0\n",
+                "#!/bin/sh\necho \"$1 $2\" >> \"$TEST_DIR/calls\"\n\
+                 [ \"$1\" != status ] || cat \"$TEST_DIR/chromium\"\nexit 0\n",
             ),
             ("phb", "#!/bin/sh\necho \"$*\" >> \"$TEST_DIR/phb\"\n"),
-        ] {
-            let path = dir.join("bin").join(stub);
-            std::fs::write(&path, text).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            ("pidof", "#!/bin/sh\n[ -f \"$TEST_DIR/adbd-runs\" ]\n"),
+            (
+                "adbd",
+                "#!/bin/sh\necho x >> \"$TEST_DIR/adbd-starts\"\n\
+                 [ ! -f \"$TEST_DIR/adbd-broken\" ] || exit 1\n\
+                 : > \"$TEST_DIR/adbd-runs\"\n: > \"$TEST_DIR/ffs/ep1\"\n",
+            ),
+            (
+                "dd",
+                "#!/bin/sh\necho x >> \"$TEST_DIR/reads\"\nexec /bin/dd \"$@\"\n",
+            ),
+            (
+                "cut",
+                "#!/bin/sh\necho cut >> \"$TEST_DIR/helpers\"\nexec /usr/bin/cut \"$@\"\n",
+            ),
+            (
+                "head",
+                "#!/bin/sh\necho head >> \"$TEST_DIR/helpers\"\nexec /usr/bin/head \"$@\"\n",
+            ),
+        ];
+        write_programs(&dir.join("bin"), stubs);
         if reachable {
             std::fs::write(dir.join("reachable"), "").unwrap();
         }
         let script = dir.join("sleepd.sh");
-        std::fs::write(&script, render_sleepd(TIMINGS).unwrap()).unwrap();
-        let shell = ["/usr/bin/dash", "/bin/sh"]
-            .into_iter()
-            .find(|path| std::path::Path::new(path).exists())
-            .unwrap();
-        let child = std::process::Command::new(shell)
+        let mut command = std::process::Command::new(shell);
+        let mut program = String::new();
+        if shell == BUSYBOX {
+            command.arg("sh");
+            for name in ["date", "wget", "pidof", "dd", "cut", "head"] {
+                let run = if name == "dd" { "exec " } else { "" };
+                program += &format!("{name}() {{ {run}\"$TEST_DIR/bin/{name}\" \"$@\"; }}\n");
+            }
+        }
+        program += &render_sleepd(TIMINGS).unwrap();
+        std::fs::write(&script, program).unwrap();
+        let child = command
             .arg(&script)
             .env(
                 "PATH",
@@ -1117,10 +1237,14 @@ impl Daemon {
             .env("STATE_DIR", dir.join("state"))
             .env("MISC_DEVICE", "misc")
             .env("UPTIME_FILE", dir.join("uptime"))
+            .env("ADBD", dir.join("bin/adbd"))
+            .env("ADB_ENDPOINTS", dir.join("ffs"))
+            .env("GADGET_UDC", dir.join("gadget"))
+            .env("UDC_DIR", dir.join("udc"))
             .env("INPUT_GLOB", dir.join("no-input"))
             .env("TICK", "0.02")
             .env("CHECK_EVERY", "1")
-            .env("SLEEP_AFTER", sleep_after.to_string())
+            .envs(env.iter().copied())
             .stdout(std::fs::File::create(dir.join("log")).unwrap())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -1165,8 +1289,43 @@ impl Daemon {
     }
 }
 
+impl Daemon {
+    fn pass(&self, seconds: u32) {
+        let skew: u32 = self.read("skew").trim().parse().unwrap();
+        self.write("skew.new", &format!("{}\n", skew + seconds));
+        let dir = &self.scratch.0;
+        std::fs::rename(dir.join("skew.new"), dir.join("skew")).unwrap();
+    }
+
+    fn shows(&self, raw: u32) {
+        let level = format!("{raw}\n");
+        self.until(&format!("level {raw}"), |d| {
+            d.read("bl/brightness") == level
+        });
+    }
+
+    fn keeps(&self, raw: u32) {
+        self.more_checks(2);
+        assert_eq!(
+            self.read("bl/brightness"),
+            format!("{raw}\n"),
+            "{}",
+            self.read("log")
+        );
+    }
+}
+
 impl Drop for Daemon {
     fn drop(&mut self) {
+        let _ = std::process::Command::new("kill")
+            .arg(self.child.id().to_string())
+            .status();
+        for _ in 0..250 {
+            if self.child.try_wait().is_ok_and(|status| status.is_some()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -1178,6 +1337,47 @@ fn the_sleep_daemon_names_its_build_and_the_dim_level_of_the_service() {
     assert_eq!(script.matches(&sleepd_build()).count(), 1);
     assert!(!script.contains(SLEEPD_BUILD));
     assert!(script.contains(&format!("\nBACKLIGHT_DIM={BACKLIGHT_DIM}\n")));
+}
+
+#[test]
+fn a_dead_adbd_is_started_again_and_usb_connected() {
+    let daemon = Daemon::start("sleepd-adbd", false, 0);
+    daemon.write("uptime", "30.00 5.00\n");
+    daemon.more_checks(2);
+    assert_eq!(
+        daemon.read("adbd-starts"),
+        "",
+        "a running adbd is left alone"
+    );
+    assert_eq!(daemon.read("gadget"), "dwc2\n");
+
+    // What the Car Thing looks like once adbd has exited.
+    for file in ["adbd-runs", "ffs/ep1"] {
+        std::fs::remove_file(daemon.scratch.0.join(file)).unwrap();
+    }
+    daemon.write("gadget", "\n");
+    daemon.write("uptime", "60.00 5.00\n");
+    daemon.until("USB", |d| d.read("log").contains("USB connected again"));
+    assert_eq!(daemon.read("gadget"), "dwc2\n");
+    assert_eq!(daemon.read("adbd-starts"), "x\n");
+}
+
+#[test]
+fn usb_is_not_connected_before_adbd_is_ready() {
+    let daemon = Daemon::start("sleepd-adbd-broken", false, 0);
+    daemon.write("adbd-broken", "");
+    for file in ["adbd-runs", "ffs/ep1"] {
+        std::fs::remove_file(daemon.scratch.0.join(file)).unwrap();
+    }
+    daemon.write("gadget", "\n");
+    daemon.write("uptime", "60.00 5.00\n");
+    daemon.until("a start", |d| d.read("adbd-starts") == "x\n");
+    daemon.more_checks(2);
+    assert_eq!(daemon.read("gadget"), "\n");
+    assert_eq!(daemon.read("adbd-starts"), "x\n", "one try per interval");
+    std::fs::remove_file(daemon.scratch.0.join("adbd-broken")).unwrap();
+    daemon.write("uptime", "80.00 5.00\n");
+    daemon.until("USB", |d| d.read("gadget") == "dwc2\n");
 }
 
 #[test]
@@ -1228,4 +1428,237 @@ fn a_boot_is_marked_as_good_once_and_only_when_chromium_runs() {
     daemon.write("uptime", "500.00 5.00\n");
     daemon.more_checks(2);
     assert_eq!(daemon.read("phb"), "-r 1 misc\n");
+}
+
+const DAY: (&str, &str) = ("CLOCK_JUMP", "86400");
+
+fn dimming(shell: &str, name: &str, dim_after: &str, sleep_after: &str) -> Daemon {
+    Daemon::start_in(
+        shell,
+        name,
+        false,
+        &[DAY, ("DIM_AFTER", dim_after), ("SLEEP_AFTER", sleep_after)],
+    )
+}
+
+#[test]
+fn without_the_pc_the_screen_dims_and_input_restarts_the_dim_time() {
+    on_each_shell(|shell| {
+        let daemon = dimming(shell, "sleepd-dim", "600", "0");
+        daemon.pass(500);
+        daemon.keeps(128);
+        assert_eq!(daemon.read("calls"), "", "the light sensor is left alone");
+        daemon.pass(100);
+        daemon.shows(243);
+        assert_eq!(daemon.read("calls"), "stop backlight\n");
+        daemon.pass(5000);
+        daemon.keeps(243);
+        daemon.touch();
+        daemon.shows(128);
+        daemon.pass(300);
+        daemon.keeps(128);
+        daemon.touch();
+        daemon.pass(500);
+        daemon.keeps(128);
+        daemon.pass(100);
+        daemon.shows(243);
+
+        daemon.write("reachable", "");
+        daemon.keeps(243);
+        daemon.write("bl/brightness", "128\n");
+        daemon.pass(5000);
+        daemon.keeps(128);
+        assert!(!daemon.read("log").contains("full wake"));
+    });
+}
+
+#[test]
+fn a_screen_dimmed_without_the_pc_wakes_before_the_next_check() {
+    on_each_shell(|shell| {
+        let daemon = Daemon::start_in(
+            shell,
+            "sleepd-dim-wake",
+            false,
+            &[DAY, ("SLEEP_AFTER", "0"), ("CHECK_EVERY", "80000")],
+        );
+        daemon.pass(600);
+        daemon.shows(243);
+        let checks = daemon.checks();
+        daemon.touch();
+        daemon.shows(128);
+        assert_eq!(daemon.checks(), checks);
+    });
+}
+
+#[test]
+fn a_pc_that_is_back_since_the_last_check_keeps_the_screen_on() {
+    on_each_shell(|shell| {
+        let daemon = Daemon::start_in(
+            shell,
+            "sleepd-dim-back",
+            false,
+            &[DAY, ("SLEEP_AFTER", "0"), ("CHECK_EVERY", "80000")],
+        );
+        let checks = daemon.checks();
+        daemon.write("reachable", "");
+        daemon.pass(600);
+        daemon.until("the check before dimming", |d| d.checks() > checks);
+        daemon.touch();
+        assert_eq!(daemon.read("bl/brightness"), "128\n");
+        assert!(!daemon.read("log").contains("dimming"));
+    });
+}
+
+#[test]
+fn a_dimmed_screen_still_goes_to_sleep_on_time() {
+    on_each_shell(|shell| {
+        let daemon = dimming(shell, "sleepd-dim-sleep", "600", "1800");
+        daemon.pass(600);
+        daemon.shows(243);
+        daemon.pass(1150);
+        daemon.keeps(243);
+        daemon.pass(50);
+        daemon.shows(0);
+        daemon.touch();
+        daemon.shows(128);
+        daemon.pass(30);
+        daemon.shows(0);
+        daemon.write("reachable", "");
+        daemon.shows(128);
+    });
+}
+
+#[test]
+fn a_screen_the_returning_pc_dimmed_stays_dim_after_a_sleep() {
+    on_each_shell(|shell| {
+        let daemon = dimming(shell, "sleepd-dim-return", "600", "1800");
+        daemon.pass(1800);
+        daemon.shows(0);
+        daemon.write("bl/brightness", "243\n");
+        daemon.write("reachable", "");
+        daemon.until("the full wake", |d| d.read("log").contains("full wake"));
+        daemon.keeps(243);
+    });
+}
+
+#[test]
+fn a_dim_time_of_never_or_past_the_sleep_time_does_not_dim() {
+    on_each_shell(|shell| {
+        let never = dimming(shell, "sleepd-dim-never", "0", "0");
+        never.pass(50000);
+        never.keeps(128);
+        for dim_after in ["1800", "3600"] {
+            let daemon = dimming(shell, "sleepd-dim-late", dim_after, "1800");
+            daemon.pass(1750);
+            daemon.keeps(128);
+            daemon.pass(50);
+            daemon.shows(0);
+            daemon.pass(5000);
+            daemon.keeps(0);
+            assert!(!daemon.read("log").contains("dimming"));
+        }
+    });
+}
+
+#[test]
+fn dimming_never_makes_a_darker_screen_brighter() {
+    on_each_shell(|shell| {
+        let own = dimming(shell, "sleepd-dim-own", "600", "0");
+        own.write("level", "250\n");
+        own.write("bl/brightness", "250\n");
+        own.pass(700);
+        own.keeps(250);
+        own.touch();
+        own.keeps(250);
+
+        let page = dimming(shell, "sleepd-dim-page", "600", "0");
+        page.write("bl/brightness", "243\n");
+        page.pass(700);
+        page.keeps(243);
+        assert!(!page.read("log").contains("dimming"));
+        page.touch();
+        page.shows(128);
+        page.pass(600);
+        page.shows(243);
+        page.touch();
+        page.shows(128);
+    });
+}
+
+#[test]
+fn a_clock_step_does_not_count_as_time_without_input() {
+    on_each_shell(|shell| {
+        let daemon = Daemon::start_in(shell, "sleepd-dim-step", false, &[("SLEEP_AFTER", "0")]);
+        for (skew, step) in [("3600\n", "stepped by 3"), ("0\n", "stepped by -3")] {
+            daemon.write("skew.new", skew);
+            let dir = &daemon.scratch.0;
+            std::fs::rename(dir.join("skew.new"), dir.join("skew")).unwrap();
+            daemon.until("the step", |d| d.read("log").contains(step));
+            daemon.keeps(128);
+        }
+        for _ in 0..6 {
+            daemon.pass(100);
+            daemon.more_checks(1);
+        }
+        daemon.shows(243);
+    });
+}
+
+#[test]
+fn an_idle_second_reads_the_uptime_and_the_level_without_a_helper() {
+    on_each_shell(|shell| {
+        let daemon = Daemon::start_in(shell, "sleepd-idle", true, &[("SLEEP_AFTER", "0")]);
+        daemon.write("helpers", "");
+        daemon.more_checks(2);
+        daemon.touch();
+        daemon.more_checks(1);
+        assert_eq!(daemon.read("helpers"), "");
+    });
+}
+
+#[test]
+fn a_drag_is_read_once_per_rest_and_leaves_nothing_behind() {
+    use std::io::Write;
+    on_each_shell(|shell| {
+        let input = Scratch::new("sleepd-input");
+        std::fs::create_dir_all(&input.0).unwrap();
+        let device = input.0.join("event");
+        let made = std::process::Command::new("mkfifo").arg(&device).status();
+        assert!(made.unwrap().success());
+        let mut finger = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&device)
+            .unwrap();
+        let daemon = Daemon::start_in(
+            shell,
+            "sleepd-drag",
+            false,
+            &[
+                DAY,
+                ("SLEEP_AFTER", "1800"),
+                ("DIM_AFTER", "0"),
+                ("INPUT_GLOB", device.to_str().unwrap()),
+            ],
+        );
+        let reads = |d: &Daemon| d.read("reads").lines().count();
+        daemon.pass(1800);
+        daemon.shows(0);
+        daemon.until("the reader", |d| reads(d) == 1);
+        for _ in 0..100 {
+            finger.write_all(&[0; 48]).unwrap();
+        }
+        daemon.shows(128);
+        finger.write_all(&[0; 48]).unwrap();
+        daemon.until("the input during the rest", |d| {
+            reads(d) >= 3 && d.read("state/tuxthing-sleepd.input").is_empty()
+        });
+        assert!(reads(&daemon) <= 4, "{} reads", reads(&daemon));
+        let after = reads(&daemon);
+        daemon.pass(30);
+        daemon.shows(0);
+        daemon.pass(100);
+        daemon.keeps(0);
+        assert_eq!(reads(&daemon), after);
+    });
 }

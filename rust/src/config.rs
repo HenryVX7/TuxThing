@@ -56,6 +56,15 @@ pub struct Device {
     pub brightness: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarThing {
+    pub dim_min: u32,
+    pub sleep_after_min: u32,
+    pub wake_for_s: u32,
+    pub auto_repair: bool,
+    pub brightness: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Mic {
     #[serde(rename = "match")]
@@ -332,6 +341,16 @@ fn coerce(spec: Spec, value: &Value) -> Result<Scalar, String> {
 }
 
 impl Values {
+    pub fn car_thing(&self) -> CarThing {
+        CarThing {
+            dim_min: self.idle.dim_min,
+            sleep_after_min: self.device.sleep_after_min,
+            wake_for_s: self.device.wake_for_s,
+            auto_repair: self.device.auto_repair,
+            brightness: self.device.brightness,
+        }
+    }
+
     fn get(&self, section: &str, key: &str) -> Option<Scalar> {
         Some(match (section, key) {
             ("knob", "volume_step") => Scalar::Int(self.knob.volume_step),
@@ -556,8 +575,8 @@ impl Settings {
             return Ok(self.replace(Values::default(), Vec::new()));
         };
         self.mtime = modified(&path);
-        let (values, warnings) = read(&path)?.unwrap_or_default();
-        Ok(self.replace(values, warnings))
+        let file = read(&path)?.unwrap_or_default();
+        Ok(self.replace(file.values, file.warnings))
     }
 
     pub fn reload_if_changed(&mut self) -> Result<bool> {
@@ -603,13 +622,16 @@ impl Settings {
     pub fn apply_patch(&mut self, patch: Value) -> Result<Changed> {
         let previous = self.values.clone();
         let mut current = previous.clone();
+        let mut on_disk = None;
+        let read_at = self.path.as_deref().and_then(modified);
         if let Some(path) = &self.path {
             match read(path) {
-                Ok(Some((values, warnings))) => {
-                    for warning in warnings {
+                Ok(Some(file)) => {
+                    for warning in file.warnings {
                         log::warn!("Settings: {warning}");
                     }
-                    current = values;
+                    on_disk = file.exact.then(|| file.values.clone());
+                    current = file.values;
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -623,11 +645,15 @@ impl Settings {
         }
         let (values, warnings) = current.merged(&patch);
         self.values = values;
-        if let Err(e) = self.save() {
-            self.values = previous;
-            return Err(e);
+        if on_disk.as_ref() == Some(&self.values) {
+            self.mtime = read_at;
+        } else {
+            if let Err(e) = self.save() {
+                self.values = previous;
+                return Err(e);
+            }
+            self.mtime = self.path.as_deref().and_then(modified);
         }
-        self.mtime = self.path.as_deref().and_then(modified);
         Ok(Changed {
             changed: self.values != previous,
             warnings,
@@ -647,7 +673,25 @@ impl Settings {
     }
 }
 
-fn read(path: &Path) -> Result<Option<(Values, Vec<String>)>> {
+#[derive(Default)]
+struct OnDisk {
+    values: Values,
+    warnings: Vec<String>,
+    exact: bool,
+}
+
+fn says_only(raw: &Value, values: &Value) -> bool {
+    match (raw, values) {
+        (Value::Object(raw), Value::Object(values)) => raw.iter().all(|(key, value)| {
+            values
+                .get(key)
+                .is_some_and(|expected| says_only(value, expected))
+        }),
+        _ => raw == values,
+    }
+}
+
+fn read(path: &Path) -> Result<Option<OnDisk>> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -657,10 +701,15 @@ fn read(path: &Path) -> Result<Option<(Values, Vec<String>)>> {
         .with_context(|| format!("cannot parse {}", path.display()))?;
     let raw = serde_json::to_value(table)
         .with_context(|| format!("cannot convert {}", path.display()))?;
-    Ok(Some(Values::default().merged(&raw)))
+    let (values, warnings) = Values::default().merged(&raw);
+    Ok(Some(OnDisk {
+        exact: says_only(&raw, &values.to_json()),
+        values,
+        warnings,
+    }))
 }
 
-fn keep_copy(path: &Path) -> Result<PathBuf> {
+pub(crate) fn keep_copy(path: &Path) -> Result<PathBuf> {
     let mut name = path.file_name().map(OsString::from).unwrap_or_default();
     name.push(".bak");
     let copy = path.with_file_name(name);
@@ -1333,6 +1382,51 @@ mod tests {
         assert!(s.apply_patch(json!({"seek": {"step_s": 9}})).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "[knob\nmine = 3");
         assert_eq!(s.values().seek.step_s, 8);
+    }
+
+    #[test]
+    fn a_save_that_changes_nothing_leaves_the_file_alone() {
+        let scratch = Scratch::new("same");
+        let path = scratch.join("config.toml");
+        let mine = "# mine\n[knob]\nvolume_step = 6\n";
+        dated(&path, mine, 1_000);
+        let written = modified(&path);
+        let mut s = Settings::load(&path).unwrap();
+        for patch in [json!({"knob": {"volume_step": 6}}), json!({})] {
+            assert!(!s.apply_patch(patch).unwrap().changed);
+            assert_eq!(fs::read_to_string(&path).unwrap(), mine);
+            assert_eq!(modified(&path), written);
+        }
+        dated(&path, "# mine\n[knob]\nvolume_step = 7\n", 2_000);
+        let saved = s.apply_patch(json!({"knob": {"volume_step": 7}}));
+        assert!(saved.unwrap().changed);
+        assert_eq!(s.values().knob.volume_step, 7);
+        assert!(fs::read_to_string(&path).unwrap().starts_with("# mine"));
+        assert!(!s.reload_if_changed().unwrap());
+        dated(&path, "[knob]\nvolume_step = 8\n", 3_000);
+        assert!(s.reload_if_changed().unwrap());
+    }
+
+    #[test]
+    fn a_save_replaces_what_the_file_says_wrongly() {
+        let scratch = Scratch::new("wrong");
+        let path = scratch.join("config.toml");
+        for (wrong, step) in [
+            ("[knob]\nvolume_step = \"lots\"\n", 2),
+            ("[knob]\nvolume_step = 50\n", 10),
+            ("[knob]\nvolume_step = 4\nwheel = 1\n", 4),
+            ("knob = 1\n", 2),
+        ] {
+            dated(&path, wrong, 1_000);
+            let mut s = Settings::load(&path).unwrap();
+            assert_eq!(s.values().knob.volume_step, step, "{wrong}");
+            let saved = s.apply_patch(json!({"knob": {"volume_step": step}}));
+            assert!(!saved.unwrap().changed);
+            let text = fs::read_to_string(&path).unwrap();
+            assert_eq!(text, s.values().to_toml(), "{wrong}");
+            assert!(Settings::load(&path).unwrap().load_warnings().is_empty());
+            assert!(!s.reload_if_changed().unwrap());
+        }
     }
 
     #[test]

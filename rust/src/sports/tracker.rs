@@ -26,6 +26,9 @@ const WATCH_REFRESH: u64 = 10 * MINUTE;
 const TEAMS_PAUSE: u64 = 5 * SECOND;
 const RETRY_FIRST: u64 = MINUTE;
 const RETRY_MAX: u64 = 10 * MINUTE;
+const OUTAGE_PAUSE_MAX: u64 = MINUTE;
+const REFUSAL_PAUSE_MAX: u64 = 5 * MINUTE;
+const FAILURES_FORGOTTEN: u64 = 5 * MINUTE;
 const LATE_START_SHOWN: u64 = 3 * HOUR;
 const START_WATCHED: u64 = 24 * HOUR;
 const PLAY_WATCHED: u64 = 36 * HOUR;
@@ -34,6 +37,8 @@ const STALE_WHEN_SILENT: u64 = 90 * SECOND;
 const DAY_OFFSET: u64 = 5 * HOUR;
 const LOOK_BACK: u64 = 12 * HOUR;
 const LOOK_AHEAD: u64 = 7 * HOUR;
+
+const _: () = assert!(super::TIMEOUT.as_secs() + 1 < LEAGUE_SPACING / SECOND);
 
 // ---- polling policy ----
 
@@ -232,12 +237,60 @@ impl Attempts {
 }
 
 #[derive(Default)]
+pub struct Failure {
+    pub error: String,
+    pub refused: bool,
+    pub told_to_wait: Option<u64>,
+}
+
+fn doubled(times: u32, longest: u64) -> u64 {
+    (LEAGUE_SPACING << times.min(8)).min(longest)
+}
+
+#[derive(Default)]
+struct Pause {
+    failures: u32,
+    refusals: u32,
+    scoreboards_until: u64,
+    everything_until: u64,
+}
+
+impl Pause {
+    fn grow(&mut self, asked_at: u64, refused: bool) {
+        let ended = self.scoreboards_until.max(self.everything_until);
+        if asked_at > ended + FAILURES_FORGOTTEN {
+            self.forget_failures();
+        }
+        let mut wait = doubled(self.failures, OUTAGE_PAUSE_MAX);
+        self.failures = self.failures.saturating_add(1);
+        if refused {
+            wait = wait.max(doubled(self.refusals, REFUSAL_PAUSE_MAX));
+            self.refusals = self.refusals.saturating_add(1);
+        }
+        self.scoreboards_until = asked_at + wait;
+    }
+
+    fn forget_failures(&mut self) {
+        *self = Self {
+            everything_until: self.everything_until,
+            ..Self::default()
+        };
+    }
+
+    fn obey(&mut self, asked_at: u64, told_to_wait: u64) {
+        let until = asked_at + told_to_wait.min(REFUSAL_PAUSE_MAX);
+        self.everything_until = self.everything_until.max(until);
+    }
+}
+
+#[derive(Default)]
 pub struct Tracker {
     followed: Vec<TeamKey>,
     teams: HashMap<League, Listing>,
     games: HashMap<(League, String), Tracked>,
     attempts: HashMap<Target, Attempts>,
     asked_at: HashMap<League, u64>,
+    pauses: HashMap<League, Pause>,
     refused: HashMap<League, (u64, String)>,
     time: Timeline,
 }
@@ -254,6 +307,11 @@ impl Tracker {
         for (target, attempts) in &mut self.attempts {
             if !leagues.contains(&target.league()) {
                 attempts.forget_failure();
+            }
+        }
+        for (league, pause) in &mut self.pauses {
+            if !leagues.contains(league) {
+                pause.forget_failures();
             }
         }
     }
@@ -330,8 +388,11 @@ impl Tracker {
         let games: Vec<_> = self.followed_games().collect();
         let polled = self.polled_days(now);
         for league in self.leagues() {
+            let pause = self.pauses.get(&league);
+            let (paused_until, held_until) =
+                pause.map_or((0, 0), |p| (p.scoreboards_until, p.everything_until));
             needs.push(Need {
-                at: self.teams_due(league),
+                at: self.teams_due(league).max(held_until),
                 target: Target::Teams(league),
                 window_open: false,
             });
@@ -341,7 +402,10 @@ impl Tracker {
                 _ => None,
             }));
             let asked_at = self.asked_at.get(&league);
-            let league_free_at = asked_at.map_or(0, |at| at + LEAGUE_SPACING);
+            let league_free_at = asked_at
+                .map_or(0, |at| at + LEAGUE_SPACING)
+                .max(paused_until)
+                .max(held_until);
             for day in days {
                 let on_day: Vec<&Tracked> = games
                     .iter()
@@ -494,12 +558,22 @@ impl Tracker {
         attempts.error = error;
     }
 
-    pub fn failed(&mut self, target: Target, error: String, asked_at: u64) {
+    pub fn failed(&mut self, target: Target, failure: Failure, asked_at: u64) {
+        if self.wanted(target) {
+            let pause = self.pauses.entry(target.league()).or_default();
+            if matches!(target, Target::Scoreboard(..)) {
+                pause.grow(asked_at, failure.refused);
+            }
+            if let Some(wait) = failure.told_to_wait {
+                pause.obey(asked_at, wait);
+            }
+        }
         if let Target::Teams(league) = target {
             let refused_at = self.elapsed();
-            self.refused.insert(league, (refused_at, error.clone()));
+            self.refused
+                .insert(league, (refused_at, failure.error.clone()));
         }
-        self.settle(target, Some(error), asked_at);
+        self.settle(target, Some(failure.error), asked_at);
     }
 
     pub fn teams_loaded(&mut self, league: League, teams: Vec<TeamEntry>, asked_at: u64) {
@@ -521,6 +595,7 @@ impl Tracker {
             return;
         }
         self.settle(target, None, asked_at);
+        self.pauses.remove(&league);
         let now = self.time.wall();
         let listed: BTreeSet<String> = events.iter().map(|e| e.id.clone()).collect();
         self.games.retain(|(l, id), game| {

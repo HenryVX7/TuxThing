@@ -1,4 +1,4 @@
-%global tag 1.0.0-alpha.3
+%global tag 1.0.0-alpha.6
 
 Name:           tuxthing-desktop
 Version:        %{lua: print((rpm.expand("%{tag}"):gsub("-", "~")))}
@@ -93,6 +93,15 @@ fi
 
 
 %changelog
+* Thu Dec 24 2026 Henry <github@henrythephan.com> - 1.0.0~alpha.6-1
+- Release 1.0.0-alpha.6
+
+* Thu Dec 24 2026 Henry <github@henrythephan.com> - 1.0.0~alpha.5-1
+- Release 1.0.0-alpha.5
+
+* Tue Dec 22 2026 Henry <github@henrythephan.com> - 1.0.0~alpha.4-1
+- Release 1.0.0-alpha.4
+
 * Tue Dec 22 2026 Henry <github@henrythephan.com> - 1.0.0~alpha.3-1
 - Release 1.0.0-alpha.3
 

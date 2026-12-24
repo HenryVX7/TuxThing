@@ -6,12 +6,31 @@ use futures_util::{
     StreamExt,
     future::{BoxFuture, FutureExt},
 };
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
-use serde_json::Value;
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, HeaderMap, RETRY_AFTER};
+use std::fmt;
 use std::io::Read;
 use std::time::Duration;
 
 const MAX_REPLY: usize = 2 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct Refused {
+    pub status: u16,
+    pub retry_after: Option<Duration>,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ESPN answered {}", self.status)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let seconds = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    Some(Duration::from_secs(seconds.trim().parse().ok()?))
+}
 
 pub struct GzipFetch {
     client: reqwest::Client,
@@ -38,7 +57,11 @@ impl Fetch for GzipFetch {
             let response = request.send().await?;
             let status = response.status().as_u16();
             if status != 200 {
-                return Ok((status, Value::Null));
+                let retry_after = retry_after(response.headers());
+                bail!(Refused {
+                    status,
+                    retry_after
+                });
             }
             let encoding = response.headers().get(CONTENT_ENCODING).cloned();
             let mut body = Vec::new();
@@ -128,7 +151,37 @@ mod tests {
         let (reply, _) = ask(200, None, b"{\"events\":[]}".to_vec()).await;
         assert_eq!(reply.unwrap(), (200, json!({"events": []})));
         let (reply, _) = ask(503, Some("gzip"), Vec::new()).await;
-        assert_eq!(reply.unwrap(), (503, Value::Null));
+        assert_eq!(reply.unwrap_err().to_string(), "ESPN answered 503");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_says_when_to_come_back() {
+        for (header, seconds) in [
+            (Some("120"), Some(120)),
+            (Some(" 7 "), Some(7)),
+            (Some("-1"), None),
+            (Some("Wed, 23 Dec 2026 10:00:00 GMT"), None),
+            (None, None),
+        ] {
+            let app = Router::new().fallback(move || async move {
+                let mut reply = axum::http::Response::new(axum::body::Body::empty());
+                *reply.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                if let Some(header) = header {
+                    let header = header.parse().unwrap();
+                    reply.headers_mut().insert(RETRY_AFTER, header);
+                }
+                reply
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/scoreboard", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let fetch = GzipFetch::new(Duration::from_secs(8)).unwrap();
+            let error = fetch.fetch(url, Vec::new()).await.unwrap_err();
+            server.abort();
+            let refused = error.downcast_ref::<Refused>().unwrap();
+            assert_eq!(refused.status, 429);
+            assert_eq!(refused.retry_after.map(|wait| wait.as_secs()), seconds);
+        }
     }
 
     #[tokio::test]

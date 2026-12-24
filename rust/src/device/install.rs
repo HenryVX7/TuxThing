@@ -67,11 +67,13 @@ const LOCK_POLL: Duration = Duration::from_millis(250);
 const LOCK_WAIT: Duration = Duration::from_secs(180);
 
 pub const SLEEP_AFTER_S: u32 = 1800;
+pub const DIM_AFTER_S: u32 = 600;
 pub const WAKE_FOR_S: u32 = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timings {
     pub sleep_after_s: u32,
+    pub dim_after_s: u32,
     pub wake_for_s: u32,
 }
 
@@ -79,15 +81,17 @@ impl Default for Timings {
     fn default() -> Self {
         Self {
             sleep_after_s: SLEEP_AFTER_S,
+            dim_after_s: DIM_AFTER_S,
             wake_for_s: WAKE_FOR_S,
         }
     }
 }
 
 impl Timings {
-    pub fn from_settings(device: &config::Device) -> Self {
+    pub fn from_settings(device: &config::CarThing) -> Self {
         Self {
             sleep_after_s: device.sleep_after_min.saturating_mul(60),
+            dim_after_s: device.dim_min.saturating_mul(60),
             wake_for_s: device.wake_for_s.max(1),
         }
     }
@@ -188,6 +192,7 @@ pub fn render_sleepd(timings: Timings) -> Result<String> {
     for (name, value) in [
         ("TUXTHING_PORT", u32::from(DEVICE_PORT)),
         ("SLEEP_AFTER", timings.sleep_after_s),
+        ("DIM_AFTER", timings.dim_after_s),
         ("WAKE_FOR", timings.wake_for_s.max(1)),
     ] {
         script = set_default(&script, &format!("{name}=\"${{{name}:-"), "}\"", value)?;
@@ -379,6 +384,7 @@ impl Layout {
             "if grep -q {} {index} 2>/dev/null; then echo loader=1; else echo loader=0; fi; \
              if [ -f {} ] && [ -f {script} ]; then echo sleepd=1; else echo sleepd=0; fi; \
              sed -n 's/^SLEEP_AFTER=\"${{SLEEP_AFTER:-\\([0-9]*\\)}}\".*/sleep_after=\\1/p; \
+             s/^DIM_AFTER=\"${{DIM_AFTER:-\\([0-9]*\\)}}\".*/dim_after=\\1/p; \
              s/^WAKE_FOR=\"${{WAKE_FOR:-\\([0-9]*\\)}}\".*/wake_for=\\1/p' {script} 2>/dev/null; \
              if grep -q {} {script} 2>/dev/null; then echo build=1; else echo build=0; fi",
             quote(LOADER_MARK),
@@ -476,6 +482,7 @@ pub struct Probe {
     pub sleepd: bool,
     pub key: bool,
     pub timings: Option<Timings>,
+    pub lacks_dim_time: bool,
     pub current: Option<bool>,
 }
 
@@ -484,12 +491,15 @@ pub fn parse_probe(text: &str) -> Option<Probe> {
     let mut sleepd = None;
     let mut key = false;
     let mut sleep_after = None;
+    let mut dim_after = None;
     let mut wake_for = None;
     let mut current = None;
     for line in text.lines() {
         let line = line.trim();
         if let Some(value) = line.strip_prefix("sleep_after=") {
             sleep_after = value.parse().ok();
+        } else if let Some(value) = line.strip_prefix("dim_after=") {
+            dim_after = value.parse().ok();
         } else if let Some(value) = line.strip_prefix("wake_for=") {
             wake_for = value.parse().ok();
         }
@@ -508,12 +518,14 @@ pub fn parse_probe(text: &str) -> Option<Probe> {
         loader: loader?,
         sleepd: sleepd?,
         key,
-        timings: sleep_after
-            .zip(wake_for)
-            .map(|(sleep_after_s, wake_for_s)| Timings {
+        timings: sleep_after.zip(dim_after).zip(wake_for).map(
+            |((sleep_after_s, dim_after_s), wake_for_s)| Timings {
                 sleep_after_s,
+                dim_after_s,
                 wake_for_s,
-            }),
+            },
+        ),
+        lacks_dim_time: sleep_after.is_some() && dim_after.is_none(),
         current,
     })
 }

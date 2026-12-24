@@ -30,6 +30,7 @@
   var MIC_TOAST_NAME_MAX = 32;
   var SEEK_THROTTLE_MS = 150;
   var SEEK_HOLD_MS = 1500;
+  var REPORT_GRACE_MS = 1000;
   var VOLUME_PENDING_TTL_MS = 4000;
 
   var PAGES = ['nowplaying', 'lyrics'];
@@ -46,7 +47,7 @@
   var DISCORD_CAPS = ['selfMute', 'deafen', 'leave', 'move'];
 
   var SPORTS_TAP_CYCLES = false;
-  var SPORTS_SCORE_SLOTS = { nba: 3, wnba: 3 };
+  var SPORTS_ALWAYS_WIDE = { nba: true, wnba: true };
   var SPORTS_ROLL_MS = 560;
   var SPORTS_ROLL_STEP_MS = 120;
   var SPORTS_ROLL_SHIFT_MS = 120;
@@ -57,8 +58,10 @@
   var LINE_GAP_PX = 18;
   var LINE_LABEL_MAX = 4;
   var SPORTS_IDLE_TURN_MS = 10000;
-  var SPORTS_OFFLINE_GREY_MS = 15000;
+  var OFFLINE_GRACE_MS = 15000;
+  var SILENCE_MS = 30000;
   var SPORTS_OFFLINE_DROP_MS = 300000;
+  var CALL_RETURN_MS = 60000;
   var SPORTS_STATES = ['pre', 'in', 'post', 'delayed'];
   var TINT_STRENGTH = 0.5;
   var TINT_MIN_CONTRAST = 5.5;
@@ -546,9 +549,9 @@
     return at(k);
   }
 
-  function scoreRoll(from, to, slots) {
+  function scoreRoll(from, to, sameSize) {
     if (from === to || !/^\d{1,3}$/.test(from) || !/^\d{1,3}$/.test(to)) return null;
-    var length = Math.max(from.length, to.length, slots || 0);
+    var length = Math.max(from.length, to.length);
     var digits = [];
     var rolling = 0;
     for (var i = 0; i < length; i++) {
@@ -562,10 +565,10 @@
       up: Number(to) > Number(from),
       digits: digits,
       rollMs: SPORTS_ROLL_MS,
-      shift: slots || from.length === to.length ? null : {
-        short: Math.min(from.length, to.length), back: shrinks, delay: shrinks ? rolled : 0, ms: SPORTS_ROLL_SHIFT_MS
+      shift: from.length === to.length ? null : {
+        short: Math.min(from.length, to.length), sameSize: !!sameSize, back: shrinks, delay: shrinks ? rolled : 0, ms: SPORTS_ROLL_SHIFT_MS
       },
-      ms: rolled + (shrinks && !slots ? SPORTS_ROLL_SHIFT_MS : 0)
+      ms: rolled + (shrinks ? SPORTS_ROLL_SHIFT_MS : 0)
     };
   }
 
@@ -596,12 +599,14 @@
     var device = !!opts.device;
     var connected = false;
     var offlineSince = t0;
-    var lastStateAt = t0;
+    var heardAt = t0;
     var offset = typeof opts.timeOffset === 'number' && isFinite(opts.timeOffset) ? opts.timeOffset : 0;
     var tzOffsetMin = typeof opts.tzOffsetMinutes === 'number' && isFinite(opts.tzOffsetMinutes) ? opts.tzOffsetMinutes : null;
 
     var hasState = false;
     var volume = { level: 0, muted: false, target: 'system', playerId: null, name: 'System', iconUrl: null };
+    var volumeKnown = false;
+    var volumeCompared = false;
     var volumeAck = 0;
     var players = [];
     var pinned = null;
@@ -622,6 +627,8 @@
       rosterPage: 0,
       returnTo: 'nowplaying',
       holdAt: -Infinity,
+      returning: resume.page === 'discord',
+      returnUntil: Infinity,
       sel: null,
       selSlot: -1,
       opt: {},
@@ -636,6 +643,7 @@
     var lyricsReturn = false;
     var clockAuto = resume.clockAuto === true;
     var dimmed = resume.dimmed === true;
+    var relight = false;
     var notPlayingSince = t0;
     var lastInputAt = t0;
 
@@ -646,6 +654,7 @@
     var armTouchEndAt = 0;
     var seekOut = { target: 0, pending: false, lastSentAt: -Infinity, lastSentMs: null };
     var positionHoldUntil = -Infinity;
+    var reported = null;
     var gesture = null;
 
     var pendingVol = [];
@@ -698,6 +707,16 @@
       player.positionAt = serverNow(now);
     }
 
+    function positionHeld(now) {
+      return !!(seek || scrub) || now < positionHoldUntil;
+    }
+
+    function showReportedPosition(now) {
+      if (!player || !reported || positionHeld(now - REPORT_GRACE_MS)) return;
+      player.positionMs = reported.positionMs;
+      player.positionAt = reported.positionAt;
+    }
+
     function updateOffset(msg, now) {
       if (msg && typeof msg.serverTime === 'number' && isFinite(msg.serverTime)) {
         offset = msg.serverTime - now;
@@ -710,6 +729,7 @@
     function setDimmed(v) {
       if (dimmed === v) return;
       dimmed = v;
+      relight = false;
       if (device) emit({ type: 'backlight', on: !v });
     }
 
@@ -725,7 +745,7 @@
     }
 
     function volumeVisible(now) {
-      return now - volumeShownAt < VOLUME_OVERLAY_MS;
+      return volumeKnown && now - volumeShownAt < VOLUME_OVERLAY_MS;
     }
 
     function playerName(id) {
@@ -940,7 +960,10 @@
     }
 
     function goPage(name, now, dir, auto) {
-      if (!auto) lyricsReturn = false;
+      if (!auto) {
+        lyricsReturn = false;
+        dc.returning = false;
+      }
       if (pages.indexOf(name) < 0) return false;
       clockAuto = false;
       if (name === page) return false;
@@ -1068,6 +1091,14 @@
         dc.rosterPage = clamp(dc.rosterPage, 0, rosterPageCount() - 1);
       }
       rebuildPages(now, false);
+      if (connected && dc.returning && dc.call) {
+        dc.returning = false;
+        if (now <= dc.returnUntil) goPage('discord', now, 0, true);
+      }
+      if (connected && page === 'discord' && discordActive()) {
+        clockAuto = false;
+        setDimmed(false);
+      }
       validateSelection();
       validateControls();
     }
@@ -1442,7 +1473,7 @@
       var from = before[side].score;
       var to = after[side].score;
       if (from === null || to === null || from === to) return;
-      sp.rolls[side] = { at: now, turn: ++sp.turns, roll: scoreRoll(String(from), String(to), SPORTS_SCORE_SLOTS[after.league]) };
+      sp.rolls[side] = { at: now, turn: ++sp.turns, roll: scoreRoll(String(from), String(to), SPORTS_ALWAYS_WIDE[after.league]) };
     }
 
     function rollModel(side, now) {
@@ -1488,13 +1519,19 @@
       return stepGame(dir > 0 ? 1 : -1);
     }
 
+    function stopOfflinePlayer(now) {
+      if (connected || !isPlaying() || now - offlineSince < OFFLINE_GRACE_MS) return;
+      setLocalPosition(positionMs(now), now);
+      player.status = 'Stopped';
+    }
+
     function dropOfflineGames(now) {
       if (connected || !sp.games.length || now - offlineSince < SPORTS_OFFLINE_DROP_MS) return;
       onSports({ games: [] }, now);
     }
 
     function gameAge(g, now) {
-      if (!connected && now - offlineSince >= SPORTS_OFFLINE_GREY_MS) {
+      if (!connected && now - offlineSince >= OFFLINE_GRACE_MS) {
         return Math.max(now - offlineSince, g.staleSince === null ? 0 : serverNow(now) - g.staleSince);
       }
       return g.staleSince === null ? null : Math.max(0, serverNow(now) - g.staleSince);
@@ -1511,7 +1548,7 @@
         record: g.state === 'pre' ? t.record || '' : '',
         lost: g.state === 'post' && other.winner && !t.winner,
         ball: g.state === 'in' && !!g.situation && g.situation.possession === side,
-        slots: SPORTS_SCORE_SLOTS[g.league] || 0,
+        wide: !!SPORTS_ALWAYS_WIDE[g.league],
         roll: rollModel(side, now)
       };
     }
@@ -1994,6 +2031,7 @@
         disarm(now);
       }
       if (seek && !scrub && now - seek.lastDetentAt >= cfg.seekIdleMs) exitSeek('keep', now);
+      showReportedPosition(now);
 
       if (pendingVol.length && now - pendingVol[0].at > VOLUME_PENDING_TTL_MS) {
         var keep = [];
@@ -2005,18 +2043,24 @@
 
       expireOptimistic(now);
       validateControls();
+      if (relight && connected) {
+        relight = false;
+        emit({ type: 'backlight', on: !dimmed });
+      }
+      stopOfflinePlayer(now);
       dropOfflineGames(now);
       if (dc.leaveHold && !dc.leaveHold.fired && gesture && gesture.leave &&
           now - dc.leaveHold.at >= DISCORD_LEAVE_HOLD_MS) {
         fireLeave(now);
       }
       if (dc.sheet && dc.sheet.mode === 'loading' && now - dc.sheet.at >= DISCORD_SHEET_LOAD_MS) closeSheet();
-      if ((page === 'discord' && discordActive()) || selectedPerson()) dc.holdAt = now;
+      var away = !connected && now - offlineSince >= OFFLINE_GRACE_MS;
+      if ((page === 'discord' && discordActive() && !away) || selectedPerson()) dc.holdAt = now;
 
       if (!isPlaying()) {
         if (notPlayingSince === null) notPlayingSince = now;
         var idleFrom = Math.max(notPlayingSince, lastInputAt, dc.holdAt);
-        if (page === 'nowplaying' && !clockAuto && !seek && !scrub && !gesture &&
+        if ((page === 'nowplaying' || (page === 'discord' && away)) && !clockAuto && !seek && !scrub && !gesture &&
             now - idleFrom >= cfg.autoClockMs) {
           clockAuto = true;
         }
@@ -2028,32 +2072,41 @@
 
     function onHello(msg, now) {
       updateOffset(msg, now);
-      lastStateAt = now;
+      heardAt = now;
       if (msg && msg.config) cfg = mergeConfig(cfg, msg.config);
       connected = true;
+      dc.returnUntil = now + CALL_RETURN_MS;
       pendingVol = [];
       if (device) emit({ type: 'backlight', on: !dimmed });
       if (msg && msg.config) setPages(msg.config.pages, now);
       sendSubscription();
     }
 
+    function heard(now) {
+      if (device && connected && now - heardAt >= SILENCE_MS) relight = true;
+      heardAt = now;
+    }
+
     function onState(msg, now) {
       if (!msg) return;
-      lastStateAt = now;
+      heard(now);
       updateOffset(msg, now);
-      var before = hasState ? volumeDisplay() : null;
+      var before = volumeCompared ? volumeDisplay() : null;
+      var volumeRead = msg.audioAvailable !== false;
 
       var targetChanged = false;
-      if (msg.volume) {
+      if (msg.volume && volumeRead) {
         var nv = normalizeVolume(msg.volume, volume.level);
-        targetChanged = hasState && (nv.target !== volume.target || nv.playerId !== volume.playerId);
+        targetChanged = volumeKnown && (nv.target !== volume.target || nv.playerId !== volume.playerId);
         if (targetChanged) pendingVol = [];
         volume = nv;
+        volumeKnown = true;
+        volumeCompared = true;
       }
       volumeAck = typeof msg.volumeAck === 'number' ? msg.volumeAck : 0;
       var keep = [];
       for (var i = 0; i < pendingVol.length; i++) {
-        if (pendingVol[i].id > volumeAck) keep.push(pendingVol[i]);
+        if (!volumeRead || pendingVol[i].id > volumeAck) keep.push(pendingVol[i]);
       }
       pendingVol = keep;
       players = Array.isArray(msg.players) ? msg.players : [];
@@ -2087,7 +2140,8 @@
           seekOut.pending = false;
         }
       }
-      if (next && prev && samePlayerTrack && (seek || scrub || now < positionHoldUntil)) {
+      reported = next && { positionMs: next.positionMs, positionAt: next.positionAt };
+      if (samePlayerTrack && positionHeld(now)) {
         next.positionMs = prev.positionMs;
         next.positionAt = prev.positionAt;
         if (!seek && !scrub && prev.status !== next.status) {
@@ -2166,6 +2220,7 @@
       switch (msg.type) {
         case 'hello': onHello(msg, now); return true;
         case 'state': onState(msg, now); return true;
+        case 'alive': heard(now); updateOffset(msg, now); return true;
         case 'lyrics': onLyrics(msg, now); return true;
         case 'macro_result': onMacroResult(msg, now); return true;
         case 'discord': onDiscord(msg, now); return true;
@@ -2182,7 +2237,10 @@
     function onDisconnect(now) {
       if (connected) offlineSince = now;
       connected = false;
+      dc.returning = (page === 'discord' && discordActive()) || (dc.returning && now <= dc.returnUntil);
       pendingVol = [];
+      volumeCompared = false;
+      reported = null;
       seek = null;
       scrub = null;
       seekOut.pending = false;
@@ -2290,7 +2348,9 @@
         lyrics: lyricsModel(pos, now),
         discord: discordModel(now),
         sports: sportsModel(now),
-        quiet: !isPlaying() && !gesture && !toastOn && !volumeVisible(now) && (dimmed || currentView() === 'clock' || currentView() === 'sports')
+        quiet: !isPlaying() && !gesture && !toastOn && !volumeVisible(now) &&
+          (dimmed || currentView() === 'clock' || currentView() === 'sports' ||
+            (currentView() === 'lyrics' && !connected && lsc.mode === 'follow'))
       };
     }
 
@@ -2330,7 +2390,7 @@
       isArmed: function () { return armed; },
       isConnected: function () { return connected; },
       recoveryDue: function (now) {
-        return device && (connected ? now - lastStateAt >= 30000 : now - offlineSince >= 15000);
+        return device && (connected ? now - heardAt >= SILENCE_MS : now - offlineSince >= OFFLINE_GRACE_MS);
       },
       recoveryState: function () { return { page: page, clockAuto: clockAuto, dimmed: dimmed }; },
       pendingVolume: function () { return pendingVol.slice(); },
@@ -2421,7 +2481,7 @@
     lineScoreModel: lineScoreModel,
     LINE_COLUMNS_MAX: LINE_COLUMNS_MAX,
     SPORTS_IDLE_TURN_MS: SPORTS_IDLE_TURN_MS,
-    SPORTS_OFFLINE_GREY_MS: SPORTS_OFFLINE_GREY_MS,
+    OFFLINE_GRACE_MS: OFFLINE_GRACE_MS,
     SPORTS_OFFLINE_DROP_MS: SPORTS_OFFLINE_DROP_MS,
     normalizeCaps: normalizeCaps,
     normalizeChannels: normalizeChannels,

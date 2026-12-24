@@ -18,6 +18,9 @@ trap 'rm -rf "$key"' EXIT
 pfx=${WINDOWS_SIGNING_PFX:-}
 password=${WINDOWS_SIGNING_PASSWORD:-}
 unset WINDOWS_SIGNING_PFX WINDOWS_SIGNING_PASSWORD
+if [[ -z "${CI_COMMIT_TAG:-}" ]]; then
+  pfx="" password=""
+fi
 [[ -n "$pfx" && -n "$password" || -z "$pfx$password" ]] || fail "set both WINDOWS_SIGNING_PFX and WINDOWS_SIGNING_PASSWORD"
 
 options=()
@@ -33,7 +36,7 @@ if [[ -n "$pfx" ]]; then
   export TUXTHING_SIGN_PFX=$key/key.pfx TUXTHING_SIGN_PASSWORD_FILE=$key/password
 else
   [[ -z "${CI_COMMIT_TAG:-}" ]] || fail "a release needs WINDOWS_SIGNING_PFX and WINDOWS_SIGNING_PASSWORD (RELEASING.md, CI secrets)"
-  echo "windows-installer: no signing key here, so this installer is unsigned and only for testing"
+  echo "windows-installer: not a tag, so this installer is unsigned and only for testing"
   options=(--no-sign)
 fi
 

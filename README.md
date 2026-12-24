@@ -1,16 +1,10 @@
 # TuxThing
 
-TuxThing turns a Spotify Car Thing into a desk screen for your Linux PC, with [experimental Windows support](#windows-experimental). A small service written in Rust on the PC drives the Car Thing over USB, so it keeps working after Spotify's shutdown and needs no account.
+TuxThing turns a Spotify Car Thing into a desk screen for your Linux or Windows PC. A small service written in Rust on the PC drives the Car Thing over USB, so it keeps working after Spotify's shutdown and needs no account.
 
 | Now Playing | Lyrics |
 |---|---|
 | ![Now Playing](docs/screenshots/now-playing.png) | ![Synced lyrics](docs/screenshots/lyrics.png) |
-
-| Sports |
-|---|
-| ![Sports page with two made-up teams and their scores](docs/screenshots/sports.png) |
-
-The team names and logos in the Sports screenshot are fictional. They were made for this README and the demo.
 
 - **Now Playing** for any MPRIS player: Spotify, Firefox and YouTube, mpv. The screen shows album art and progress, and follows a track change within about a second.
 - **Volume knob** that follows the player on screen (Spotify's volume, Firefox's volume) and falls back to system volume. On Windows that is the app's level in the volume mixer.
@@ -27,12 +21,12 @@ The team names and logos in the Sports screenshot are fictional. They were made 
 
 - A Car Thing flashed with DeskThing or ThingLabs firmware. TuxThing does not flash firmware; follow the [DeskThing guide](https://deskthing.app) or [superbird-tool](https://github.com/Car-Thing-Hax-Community/superbird-tool) first.
 - Linux with PipeWire, a systemd user session, `pactl` and `adb`. The packages pull in `pactl` and `adb`.
-- Windows 10 or 11 for an experimental build. See [Windows (experimental)](#windows-experimental).
+- Or Windows 10 or 11. See [Windows](#windows).
 - Close the DeskThing desktop app before you start. It ships its own `adb`, and the two fight over the device.
 
 ## Install
 
-TuxThing 1.0 is in pre-release. There are packages for Arch and Fedora, and an [experimental Windows installer](#windows-experimental).
+TuxThing 1.0 is in pre-release. There are packages for Arch and Fedora, and a [Windows installer](#windows).
 
 ### Arch
 
@@ -97,7 +91,7 @@ Open **TuxThing** from your app menu for the tray app. Its menu has **Start at s
 
 Lyrics, Sports and the Discord page are off until you turn them on in Settings.
 
-## Windows (experimental)
+## Windows
 
 The Windows build is a per-user installer with the tray app and the service, in `%LOCALAPPDATA%\Programs\TuxThing`. Download `TuxThing_<version>_x64-setup.exe` from the [releases](https://github.com/HenryVX7/TuxThing/releases). It was tested on one Windows 10 PC with a Car Thing: playback, volume, mic mute, macros, the tray app, and the installer's upgrade and uninstall. Windows 11, a second Windows account and the icon of the Spotify desktop app have not been tested.
 
@@ -203,6 +197,12 @@ Set `demo = true` under `[discord]` in `config.toml` to try the page without Dis
 
 Turn on **Sports** in Settings and pick your teams from the NFL, NBA, MLB, NHL, MLS and WNBA. Their order is the order of the games on the Car Thing.
 
+| Live game | Final, with runs by inning |
+|---|---|
+| ![A football game in the 4th quarter with the score, the clock and the down](docs/screenshots/sports.png) | ![A finished baseball game with runs per inning, hits and errors](docs/screenshots/sports-mlb.png) |
+
+The teams and logos in the pictures are made up, for this README and the demo.
+
 - The page joins the carousel 30 minutes before a followed team's game, with the start time, each team's record and the channel. It leaves 15 minutes after the final. Preseason games count.
 - During the game it shows the score, the period and clock, and one line about the play: down and distance in the NFL, runners, outs and count in MLB, the last play elsewhere, and the last goal or card in MLS.
 - When there is no such line, at halftime, between periods, in a delay or after the final, a line score takes its place: points per quarter, period, inning or half, with runs, hits and errors in baseball.
@@ -216,7 +216,7 @@ The scores come from ESPN's public scoreboards, which ESPN doesn't document and 
 ## Idle, dim and sleep
 
 - Pause for 30 s on Now Playing and the Car Thing shows a full-screen clock.
-- Leave it idle for 10 minutes with nothing playing and the PC dims the backlight. The Discord page stays lit during a call.
+- Leave it idle for 10 minutes with nothing playing and the PC dims the backlight. The Discord page stays lit during a call. The screen also dims after the same 10 minutes when the PC is away.
 - Shut down or unplug the PC and the Car Thing turns its backlight off after 30 minutes. A button, knob turn or touch lights up the clock for 30 s. The screen wakes for good when the PC comes back.
 
 ## Privacy
@@ -261,7 +261,7 @@ make dev      # the service in demo mode on port 8781, with an invented player, 
 - `make test` skips the MPRIS test without `dbus-daemon`. The desktop window tests are separate: `npm test` in `desktop/`, after a build, with Chrome or Chromium installed.
 - Open <http://127.0.0.1:8781/> for the desktop preview. Arrow keys or the mouse wheel act as the knob, Enter presses it, 1 to 4, M and Esc map to the buttons, PageUp/PageDown change pages, and J/K change the game on the Sports page. Mouse drags act as touch. The demo plays invented NFL, MLB and MLS games in a loop, with fictional teams and logos, and never contacts ESPN.
 - `cd desktop && npm ci && npm run dev` runs the desktop app against the running service.
-- The Car Thing runs Chromium 69. Keep the files in `web/` to ES2018: no `?.`, `??`, class fields or `globalThis`. In CSS, skip flexbox `gap`, `inset`, `aspect-ratio` and `backdrop-filter`, and animate only `transform` and `opacity`. `make test` runs `scripts/check-es2018.js`, which flags newer syntax in that code.
+- The Car Thing runs Chromium 69. Keep the files in `web/` to ES2018: no `?.`, `??`, class fields or `globalThis`. In CSS, skip flexbox `gap`, `inset`, `aspect-ratio` and `backdrop-filter`, and animate only `transform` and `opacity`. `make test` runs `scripts/check-es2018.js`, which flags newer syntax, interfaces and CSS in `web/` and the loader. To run it by itself, install its parser first: `npm ci --prefix scripts`.
 - The service has the files in `web/` built in, so rebuild and restart it after an edit. Then reload the Car Thing's page: run `adb forward tcp:9222 tcp:2222` and send `Page.reload` over the Chrome DevTools Protocol at `http://127.0.0.1:9222/json`. The same connection takes screenshots of the real screen.
 - `docs/plans/rust-pilot.md` documents the service, the desktop app and the hardware checklist, `docs/known-gaps.md` what is still open, and [SPEC.md](SPEC.md) the WebSocket protocol and the Car Thing's behaviour.
 - `packaging/rust/README.md` explains the packages and the Windows installer, and [RELEASING.md](RELEASING.md) the releases and the CI pipeline, which tests every merge request and builds the Arch and Fedora packages for each tag.
