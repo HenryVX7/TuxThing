@@ -79,7 +79,7 @@ It is tied to `graphical-session.target`, which niri reaches only when started w
 
 The RPM downloads npm packages and crates during the build, so it needs a build host with network access (for COPR, see [COPR](#copr)). The service RPM builds offline from the vendored crates tarball. Doing the same here would mean a second, larger vendor tarball with the crates of `desktop/src-tauri` plus an npm cache that has to carry the platform builds of Rollup and esbuild for every architecture, for a frontend that is a few hundred kB of built files. If COPR's network option ever has to go, that is the way: `scripts/release.sh` would build `tuxthing-desktop-<version>-vendor.tar.xz` and the spec would use `%cargo_prep -v` and `npm ci --offline`.
 
-It depends on `gtk-layer-shell` (the RPM only recommends it, which dnf installs by default), which the app loads at run time to show its flyout as a layer surface on niri, sway, Hyprland and KDE. Without it the flyout is a normal undecorated window, which a tiling compositor would tile. The tray icon talks StatusNotifierItem over D-Bus itself, so `libappindicator` is not needed. See Desktop in `docs/plans/rust-pilot.md` for the Linux tray, start at sign-in and why the app never starts the service.
+It depends on `gtk-layer-shell` (the RPM only recommends it, which dnf installs by default), which the app loads at run time to show its flyout as a layer surface on niri, sway, Hyprland and KDE. Without it the flyout is a normal undecorated window, which a tiling compositor would tile. The tray icon talks StatusNotifierItem over D-Bus itself, so `libappindicator` is not needed. `xdg-utils` opens the two web pages of the first setup. See Desktop in `docs/plans/rust-pilot.md` for the Linux tray, start at sign-in and why the app never starts the service.
 
 ## Windows
 
@@ -201,7 +201,7 @@ The GitHub branch is the variable `GITHUB_BRANCH` at the top of the script; chan
 
 `--dry-run` prints every push and `gh` command without running them, creating refs or calling `gh`. `X.Y.Z --publish` releases, pushes to `origin` and stops until the tag pipeline has passed; when the Windows installer should be on the release, release first, build it from the tag, then `--publish`. Step by step in `RELEASING.md`.
 
-`--artefacts` builds and scans the artefacts for the version in `rust/Cargo.toml` from HEAD, with no tests, bump, tag or push. `--publish --from-ci` takes the artefacts from the tag pipeline instead of rebuilding them. The tag pipeline also builds and installs these packages in Arch and Fedora containers. Both are described in `RELEASING.md`, CI.
+`--artefacts` builds and scans the artefacts for the version in `rust/Cargo.toml` from HEAD, with no tests, bump, tag or push. `--publish --from-ci` takes the artefacts from the tag pipeline instead of rebuilding them. The tag pipeline also builds the Arch packages and installs them in a clean container; a release test does the same with the RPMs. Both are described in `RELEASING.md`, CI.
 
 The Fedora service build is offline: it needs the vendored crates tarball attached to the GitHub release. The desktop RPM and the AUR builds fetch crates (and the desktop ones npm packages) in `%prep` and `prepare()`.
 

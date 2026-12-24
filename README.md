@@ -19,10 +19,38 @@ TuxThing turns a Spotify Car Thing into a desk screen for your Linux or Windows 
 
 ## Requirements
 
-- A Car Thing flashed with DeskThing or ThingLabs firmware. TuxThing does not flash firmware; follow the [DeskThing guide](https://deskthing.app) or [superbird-tool](https://github.com/Car-Thing-Hax-Community/superbird-tool) first.
+- A Car Thing with Thing Labs firmware 8.9.2. If yours still runs Spotify's software, start with [New Car Thing](#new-car-thing). One you flashed for DeskThing should work as it is.
 - Linux with PipeWire, a systemd user session, `pactl` and `adb`. The packages pull in `pactl` and `adb`.
 - Or Windows 10 or 11. See [Windows](#windows).
 - Close the DeskThing desktop app before you start. It ships its own `adb`, and the two fight over the device.
+
+## New Car Thing
+
+A Car Thing on Spotify's own software doesn't show up on the PC at all, so it needs other firmware first. If yours no longer starts Spotify because you flashed Thing Labs or DeskThing firmware, skip this part. Other firmware, such as Nocturne, has to be replaced the same way.
+
+You flash it with [Terbium](https://terbium.app), a community project that isn't part of TuxThing. **Flashing wipes the Car Thing.**
+
+You need the Car Thing, a USB cable that carries data, and Chrome, Edge or another Chromium-based browser. Firefox can't do it.
+
+On Windows, first [install adb](#adb-on-windows). TuxThing can't reach the Car Thing without it. The Linux packages bring it along.
+
+1. Download `8.9.2-thinglabs.zip` (307 MB) from [thingify.tools](https://thingify.tools/firmware/P3QZbZIDWnp5m_azQFQqP/Sn_vBLpPfJjic6DZtCj6k). Leave it zipped.
+2. Open <https://terbium.app> in Chrome or Edge. The firmware isn't in Terbium's own list: pick the option to use a .zip from your computer and choose the file.
+3. Unplug the Car Thing. Hold preset buttons 1 and 4, and plug it in while you hold both. A black screen means it worked. If Spotify starts, try again.
+4. Choose **GX-CHIP** in the browser's list. Terbium asks a second time, and the Car Thing then has another name.
+5. When Terbium is done, unplug the Car Thing and plug it in again without holding anything.
+
+Then [install TuxThing](#install) and set the Car Thing up. If you install TuxThing first, its desktop app takes you through these steps.
+
+If the browser doesn't list the Car Thing, open **Don't see your device?** in Terbium. Windows may need a driver and Linux a udev rule. On Windows, that step runs an installer as administrator.
+
+To check the download, compare its SHA-256 (`sha256sum` on Linux, `Get-FileHash` in PowerShell). This is what the file had on 2026-12-24:
+
+```
+b79282e98dcb375a9d696f0be048307b87b1c31eb544b068910b71b45a0873d3
+```
+
+To go back to Spotify's software, flash **Factory Reset to Spotify** from Terbium's list the same way.
 
 ## Install
 
@@ -85,7 +113,7 @@ Plug in the Car Thing, then run setup:
 tuxthing setup
 ```
 
-Setup waits for the Car Thing, installs the loader page and sleep daemon on it, turns off the unused stock apps, enrolls it with this PC and checks that the screen connects. With more than one Car Thing plugged in, add `--serial SERIAL` (from `adb devices`). TuxThing only talks to Car Things you set up, here or with **Install** in the desktop app's Settings. Run `tuxthing doctor` when something looks wrong; it explains each problem and how to fix it.
+Setup waits for the Car Thing, installs the loader page and sleep daemon on it, turns off the unused stock apps, enrolls it with this PC and checks that the screen connects. With more than one Car Thing plugged in, add `--serial SERIAL` (from `adb devices`). TuxThing only talks to Car Things you set up, here or in the desktop app, which opens its setup by itself the first time. Run `tuxthing doctor` when something looks wrong; it explains each problem and how to fix it.
 
 Open **TuxThing** from your app menu for the tray app. Its menu has **Start at sign-in**.
 
@@ -101,10 +129,30 @@ The Windows build is a per-user installer with the tray app and the service, in 
 
 - Now Playing comes from apps that show up in the Windows media overlay, such as Spotify and Firefox. The knob turns that app's level in the Windows volume mixer; the volume slider inside the app stays where it is. If Windows has no audio session for the app, the knob turns the system volume.
 - The Car Thing's buttons, knob and macros control the PC, and any program on the PC can send those controls and run your macros too. To make it read-only, turn off **Controls** at the top of Settings; TuxThing restarts the service and remembers the choice.
-- You need [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools) with the folder on your `PATH`, so `adb` works in a new terminal. Windows 10 lists the Car Thing in `adb devices` with its built-in WinUSB driver. If yours doesn't, install the [Google USB driver](https://developer.android.com/studio/run/win-usb), or use [Zadig](https://zadig.akeo.ie/) to install WinUSB for the device with USB ID `1d6b:1014`.
-- Set the Car Thing up with **Install** in Settings → Car Thing, or with `tuxthing.exe setup` from the install folder.
+- You need `adb`, see [adb on Windows](#adb-on-windows). Windows 10 lists the Car Thing in `adb devices` with its built-in WinUSB driver. If yours doesn't, install the [Google USB driver](https://developer.android.com/studio/run/win-usb), or use [Zadig](https://zadig.akeo.ie/) to install WinUSB for the device with USB ID `1d6b:1014`.
+- Set the Car Thing up in the app with **Set up a Car Thing**, or with `tuxthing.exe setup` from the install folder.
 
 TuxThing keeps its settings in `%APPDATA%\tuxthing` and its Car Things in `%LOCALAPPDATA%\tuxthing`.
+
+### adb on Windows
+
+`adb` is Google's tool that TuxThing uses to talk to the Car Thing over USB. Open **Terminal** or **PowerShell** from the Start menu and run:
+
+```powershell
+winget install Google.PlatformTools
+```
+
+Then open a new terminal and run `adb version`. If it prints a version, you're done.
+
+If Windows doesn't know `winget`, install it by hand:
+
+1. Download [SDK Platform-Tools for Windows](https://developer.android.com/tools/releases/platform-tools) from Google.
+2. Right-click the zip, choose **Extract All…** and enter your user folder, for example `C:\Users\you`. The files are then in `C:\Users\you\platform-tools`. Leave them there.
+3. Press Start, type `environment variables` and open **Edit environment variables for your account**.
+4. In the upper list, select **Path** and click **Edit…**, then **New**. Enter the folder from step 2, `C:\Users\you\platform-tools`, and click **OK** in both windows.
+5. Open a new terminal and run `adb version`.
+
+TuxThing finds `adb` within a few seconds, without a restart.
 
 ## Controls
 
@@ -139,7 +187,7 @@ When the screen shows the idle clock or sits dimmed, your first touch or press w
 
 ## Settings
 
-Open **TuxThing** from your app menu or the tray icon, then **Settings**. It covers lyrics, sports, the knob, seek, idle, the microphone, Discord, the Car Thing and button macros, and saves each change at once. The Car Thing section installs and uninstalls TuxThing on it, shows its firmware version, USID and Bluetooth MAC, and sets brightness, sleep times and automatic repair. You can restart it or power it off there too. **Controls** can be switched on Windows; on Linux it shows the current state. **Details** in the main window lists the service's checks with fixes, and **Logs** inside it the recent log.
+Open **TuxThing** from your app menu or the tray icon, then **Settings**. It covers lyrics, sports, the knob, seek, idle, the microphone, Discord, the Car Thing and button macros, and saves each change at once. The Car Thing section installs and uninstalls TuxThing on a Car Thing, shows its firmware version, USID and Bluetooth MAC, sets brightness, sleep times and automatic repair, and starts the setup of another one. You can restart it or power it off there too. **Controls** can be switched on Windows; on Linux it shows the current state. **Details** in the main window lists the service's checks with fixes, and **Logs** inside it the recent log.
 
 TuxThing stores settings in `~/.config/tuxthing/config.toml` and macros in `~/.config/tuxthing/macros.toml`. You can edit both by hand; the service picks up changes within 2 seconds. Macros run unless the service is read-only (`--read-only`, or Controls off in Settings on Windows).
 
@@ -240,7 +288,7 @@ sudo dnf remove tuxthing-desktop tuxthing     # Fedora
 
 The Car Thing keeps the TuxThing loader page until you reflash it or reinstall DeskThing.
 
-Turn off **Start at sign-in** in the tray menu before you remove the tray app. Your settings stay in `~/.config/tuxthing` and the list of Car Things in `~/.local/state/tuxthing`; delete both folders if you don't want them. **Disconnect** in Settings → Discord removes the Discord login.
+Turn off **Start at sign-in** in the tray menu before you remove the tray app. Your settings stay in `~/.config/tuxthing` and the list of Car Things in `~/.local/state/tuxthing`, along with a note that you closed the first setup (`desktop-setup-closed`); delete both folders if you don't want them. **Disconnect** in Settings → Discord removes the Discord login.
 
 On Windows, run `tuxthing.exe uninstall-device` from the install folder, then uninstall TuxThing in Windows Settings. Tick "Delete the application data" to remove the settings and the Discord login too.
 
@@ -264,7 +312,7 @@ make dev      # the service in demo mode on port 8781, with an invented player, 
 - The Car Thing runs Chromium 69. Keep the files in `web/` to ES2018: no `?.`, `??`, class fields or `globalThis`. In CSS, skip flexbox `gap`, `inset`, `aspect-ratio` and `backdrop-filter`, and animate only `transform` and `opacity`. `make test` runs `scripts/check-es2018.js`, which flags newer syntax, interfaces and CSS in `web/` and the loader. To run it by itself, install its parser first: `npm ci --prefix scripts`.
 - The service has the files in `web/` built in, so rebuild and restart it after an edit. Then reload the Car Thing's page: run `adb forward tcp:9222 tcp:2222` and send `Page.reload` over the Chrome DevTools Protocol at `http://127.0.0.1:9222/json`. The same connection takes screenshots of the real screen.
 - `docs/plans/rust-pilot.md` documents the service, the desktop app and the hardware checklist, `docs/known-gaps.md` what is still open, and [SPEC.md](SPEC.md) the WebSocket protocol and the Car Thing's behaviour.
-- `packaging/rust/README.md` explains the packages and the Windows installer, and [RELEASING.md](RELEASING.md) the releases and the CI pipeline, which tests every merge request and builds the Arch and Fedora packages for each tag.
+- `packaging/rust/README.md` explains the packages and the Windows installer, and [RELEASING.md](RELEASING.md) the releases and the CI pipeline, which tests every merge request and builds the Arch packages and the Windows installer for each tag.
 
 ### Hardware notes
 

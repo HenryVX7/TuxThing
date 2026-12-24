@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { mdiChevronUp, mdiLink, mdiLinkOff, mdiMicrophone, mdiMicrophoneOff, mdiVolumeHigh, mdiVolumeOff } from "@mdi/js";
-  import { admin, desktopChecks, readStatus, serviceHelp, takeDevicePrompt, withoutSid, type Check, type Help, type Power, type Reply } from "./status";
+  import { admin, desktopChecks, keepSetup, neverOffer, readSetup, readStatus, serviceHelp, takeDevicePrompt, withoutSid, type Check, type Flow, type Help, type Power, type Reply } from "./status";
   import Copyable from "./Copyable.svelte";
   import Icon from "./Icon.svelte";
   import Settings from "./Settings.svelte";
   import Logs from "./Logs.svelte";
+  import Setup from "./Setup.svelte";
 
   let result = $state<Awaited<ReturnType<typeof readStatus>>>();
   let status = $derived(result && "status" in result ? result.status : null);
@@ -20,7 +21,7 @@
   let help = $state<Help | null>(null);
   let busy = $state(false);
   let checked = $state("");
-  let view = $state<"glance" | "settings" | "logs">("glance");
+  let view = $state<"glance" | "settings" | "logs" | "setup">("glance");
   let detailsOpen = $state(false);
   let arrival = $state<"" | "back" | "down">("");
   let lyricsUnchosen = $state(false);
@@ -33,6 +34,14 @@
   let settingsButton = $state<HTMLButtonElement>();
   let logsButton = $state<HTMLButtonElement>();
   let serials = $derived([...new Set([...(status?.enrolled ?? []), ...(status?.forwarding ?? [])])]);
+  let newcomer = $derived(!!status && !status.device && !serials.length && status.mode !== "demo");
+  let flow = $state<Flow | null>(null);
+  let opened = $state(false);
+  let offered = true;
+  let remembered = true;
+  let fromSettings = false;
+  let carThing = $state(false);
+  let setupButton = $state<HTMLButtonElement>();
   let prompt = $state<{ action: Power; at: number } | null>(null);
 
   async function readPrompt() {
@@ -50,6 +59,13 @@
     result = reply;
     checked = new Date().toLocaleTimeString();
     busy = false;
+    if (!remembered && status?.enrolled.length) {
+      remembered = true;
+      void neverOffer();
+    }
+    if (offered || !status) return;
+    offered = true;
+    if (newcomer && view === "glance" && !detailsOpen) startSetup();
   }
 
   async function readConsent() {
@@ -70,8 +86,38 @@
     if (detailsOpen) void runChecks();
   }
 
+  function moveSetup(next: Flow | null) {
+    flow = next;
+    void keepSetup(next);
+  }
+
+  function startSetup(serial?: string) {
+    fromSettings = view === "settings";
+    moveSetup({ step: serial ? "install" : "start", flashing: false, serial: serial ?? null, refused: null, known: null, used: [], prior: null });
+    view = "setup";
+  }
+
+  async function leaveSetup() {
+    remembered = true;
+    const back = fromSettings && flow?.step !== "done";
+    fromSettings = false;
+    moveSetup(null);
+    arrival = "back";
+    carThing = back;
+    view = back ? "settings" : "glance";
+    if (back) return;
+    await refresh();
+    await tick();
+    (setupButton ?? settingsButton)?.focus();
+  }
+
   async function closeSettings() {
     prompt = null;
+    carThing = false;
+    if (flow) {
+      view = "setup";
+      return;
+    }
     arrival = "back";
     view = "glance";
     void refresh();
@@ -88,8 +134,18 @@
     logsButton?.focus();
   }
 
-  onMount(() => {
+  async function open() {
+    const kept = await readSetup();
+    offered = kept.dismissed || !!kept.flow;
+    remembered = kept.dismissed;
+    flow = kept.flow;
+    if (flow && view === "glance") view = "setup";
+    opened = true;
     void refresh();
+  }
+
+  onMount(() => {
+    void open();
     void readConsent();
     void readPrompt();
     window.addEventListener("focus", readPrompt);
@@ -108,16 +164,19 @@
 </script>
 
 {#if view === "settings"}
-  <Settings onback={closeSettings} {prompt} />
+  <Settings onback={closeSettings} onsetup={startSetup} {prompt} {carThing} />
 {:else if view === "logs"}
   <Logs onback={closeLogs} {serials} />
-{:else}
+{:else if view === "setup" && flow}
+  <Setup {flow} onmove={moveSetup} onleave={leaveSetup} />
+{:else if opened}
 <main class={arrival}>
   {#if status}
     <header class="connection" role="status">
       <span class={["badge", { on: status.device }]}><Icon path={status.device ? mdiLink : mdiLinkOff} /></span>
       <h1>{status.device ? "Connected" : "Car Thing not connected"}</h1>
     </header>
+    {#if newcomer}<button type="button" bind:this={setupButton} onclick={() => startSetup()}>Set up a Car Thing</button>{/if}
 
     <section class="plate" aria-label="Now playing" hidden={detailsOpen}>
       {#if !status.mediaAvailable}

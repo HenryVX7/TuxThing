@@ -72,7 +72,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 pub fn command(args: &[&str]) -> Command {
-    let mut command = Command::new("adb");
+    let mut command = Command::new(tuxthing::doctor::adb_program());
     command.args(args).stdin(Stdio::null()).kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
@@ -368,7 +368,10 @@ impl Adb {
         let output = self
             .run(args, limit)
             .await
-            .with_context(|| format!("adb {shown}"))?;
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => anyhow!(tuxthing::doctor::missing_adb()),
+                _ => anyhow!(error).context(format!("adb {shown}")),
+            })?;
         if !output.success {
             return Err(anyhow!("adb {shown}: {}", output.message()));
         }
@@ -540,6 +543,25 @@ impl ServerWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoAdb;
+
+    impl Runner for NoAdb {
+        fn run<'a>(&'a self, _: Vec<String>, _: Duration) -> BoxFuture<'a, io::Result<Output>> {
+            Box::pin(async { Err(io::ErrorKind::NotFound.into()) })
+        }
+
+        fn track(&self) -> Result<Tracking> {
+            Err(anyhow!("no adb"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_adb_is_named_with_how_to_install_it() {
+        let error = Adb::new(Arc::new(NoAdb)).devices().await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.starts_with("adb not found. Install"), "{text}");
+    }
 
     #[test]
     fn parses_device_lists() {

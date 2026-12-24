@@ -281,6 +281,26 @@ fn install_hint(manager: Option<&str>, tool: &str) -> String {
     }
 }
 
+fn package_manager() -> Option<&'static str> {
+    PACKAGE_MANAGERS
+        .into_iter()
+        .find(|manager| which(manager).is_some())
+}
+
+fn adb_hint(os: Os, manager: Option<&str>) -> String {
+    match os {
+        Os::Windows => "Run winget install Google.PlatformTools in a terminal, or see \"adb on Windows\" in the README".into(),
+        _ => install_hint(manager, "adb"),
+    }
+}
+
+pub fn missing_adb() -> String {
+    format!(
+        "adb not found. {}",
+        adb_hint(Os::current(), package_manager())
+    )
+}
+
 fn start_hint(os: Os) -> String {
     match os {
         Os::Windows => "Open the TuxThing app".into(),
@@ -297,10 +317,7 @@ fn dependency_checks(facts: &Facts, checks: &mut Vec<Check>) {
         None => checks.push(Check::fail(
             "adb",
             "adb not found",
-            Some(match facts.os {
-                Os::Windows => "Install Android Platform-Tools and add adb.exe to PATH".into(),
-                _ => install_hint(facts.package_manager, "adb"),
-            }),
+            Some(adb_hint(facts.os, facts.package_manager)),
         )),
     }
     if facts.os != Os::Linux {
@@ -1081,6 +1098,75 @@ pub fn which(tool: &str) -> Option<PathBuf> {
     })
 }
 
+fn find_adb() -> Option<PathBuf> {
+    which("adb").or_else(newly_installed_adb)
+}
+
+pub fn adb_program() -> PathBuf {
+    match which("adb") {
+        Some(_) => None,
+        None => newly_installed_adb(),
+    }
+    .unwrap_or_else(|| "adb".into())
+}
+
+#[cfg(not(windows))]
+fn newly_installed_adb() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+fn newly_installed_adb() -> Option<PathBuf> {
+    use winreg::{RegKey, enums::*};
+    const SYSTEM: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+    [
+        (HKEY_LOCAL_MACHINE, SYSTEM),
+        (HKEY_CURRENT_USER, "Environment"),
+    ]
+    .into_iter()
+    .filter_map(|(root, key)| {
+        let key = RegKey::predef(root).open_subkey_with_flags(key, KEY_READ);
+        key.ok()?.get_value::<String, _>("Path").ok()
+    })
+    .find_map(|path| listed_program(&path, "adb.exe", |name| env::var(name).ok()))
+}
+
+#[cfg(any(windows, test))]
+fn listed_program(
+    path: &str,
+    program: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    path.split(';')
+        .map(|dir| PathBuf::from(expanded(dir.trim().trim_matches('"'), &env)))
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(program))
+        .find(|file| executable(file))
+}
+
+#[cfg(any(windows, test))]
+fn expanded(text: &str, env: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('%') {
+        out.push_str(before);
+        let value = after
+            .split_once('%')
+            .and_then(|(name, tail)| Some((env(name)?, tail)));
+        match value {
+            Some((value, tail)) => {
+                out.push_str(&value);
+                rest = tail;
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out + rest
+}
+
 fn executable(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -1254,7 +1340,7 @@ async fn devices(adb: Option<&Path>) -> Devices {
 pub async fn gather(port: u16, inside: Option<Link>, prober: &dyn Prober) -> Facts {
     config::refuse_in_tests("adb, systemd and config");
     let os = Os::current();
-    let adb = which("adb");
+    let adb = find_adb();
     let config_path = config::config_path();
     let state_dir = inside.is_none().then(config::state_dir);
     let channel = match inside {
@@ -1267,9 +1353,7 @@ pub async fn gather(port: u16, inside: Option<Link>, prober: &dyn Prober) -> Fac
         port,
         pactl: which("pactl"),
         wpctl: which("wpctl"),
-        package_manager: PACKAGE_MANAGERS
-            .into_iter()
-            .find(|manager| which(manager).is_some()),
+        package_manager: package_manager(),
         udev_rule: (os == Os::Linux)
             .then(|| find_udev_rule(&UDEV_DIRS.map(PathBuf::from)))
             .flatten(),
@@ -1362,6 +1446,39 @@ pub async fn cli(port: u16, prober: &dyn Prober) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_windows_adb_steps_exist_in_the_readme() {
+        assert!(adb_hint(Os::Windows, None).contains("\"adb on Windows\" in the README"));
+        let readme = include_str!("../../README.md");
+        assert!(readme.lines().any(|line| line == "### adb on Windows"));
+        assert!(readme.contains("winget install Google.PlatformTools"));
+    }
+
+    #[test]
+    fn a_program_is_found_in_a_path_written_with_variables() {
+        let home = scratch_dir("listed-program");
+        let tools = home.join("platform-tools");
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(tools.join("adb.exe"), "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(tools.join("adb.exe"), mode).unwrap();
+        }
+        let env = |name: &str| (name == "HOME_DIR").then(|| home.display().to_string());
+        let found = |path: &str| listed_program(path, "adb.exe", env);
+        assert_eq!(
+            found("relative;;%HOME_DIR%/none;\"%HOME_DIR%/platform-tools\""),
+            Some(tools.join("adb.exe"))
+        );
+        for path in ["", ".", "%MISSING%/platform-tools", "%HOME_DIR%/none"] {
+            assert_eq!(found(path), None, "{path}");
+        }
+        assert_eq!(expanded("100% %HOME_DIR", env), "100% %HOME_DIR");
+        fs::remove_dir_all(home).unwrap();
+    }
 
     fn healthy(os: Os) -> Facts {
         Facts {
@@ -1546,7 +1663,7 @@ mod tests {
                 .fix
                 .as_deref()
                 .unwrap()
-                .contains("Platform-Tools")
+                .contains("winget install Google.PlatformTools")
         );
     }
 

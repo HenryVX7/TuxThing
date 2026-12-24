@@ -3,45 +3,53 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 root=$PWD
 
-dist=${1:-dist}
-out=${2:-packages/arch}
-version=$(ci/release-version.sh | sed -n 's/^TUXTHING_VERSION=//p')
-source_tarball="$dist/tuxthing-$version.tar.gz"
-[[ -f "$source_tarball" ]] || { echo "arch-packages: $source_tarball is missing" >&2; exit 1; }
+usage() { echo "usage: ci/arch-packages.sh build tuxthing|tuxthing-desktop [DIST [OUT]] | check [OUT]" >&2; exit 2; }
 
-makedeps() {
-  (
-    source "$1"
-    printf '%s\n' "${makedepends[@]}" "${depends[@]}"
-  ) | grep -vx tuxthing
+build() {
+  local name=$1 dist=$2 out=$3 recipe=packaging/rust/arch version source_tarball work
+  [[ "$name" == tuxthing ]] || recipe=packaging/rust/arch-desktop
+  version=$(ci/release-version.sh | sed -n 's/^TUXTHING_VERSION=//p')
+  source_tarball="$dist/tuxthing-$version.tar.gz"
+  [[ -f "$source_tarball" ]] || { echo "arch-packages: $source_tarball is missing" >&2; exit 1; }
+
+  mapfile -t needed < <(
+    source "$recipe/PKGBUILD"
+    if [[ "$name" == tuxthing ]]; then
+      printf '%s\n' "${makedepends[@]}"
+    else
+      printf '%s\n' "${makedepends[@]}" "${depends[@]}" | grep -vx tuxthing
+    fi
+  )
+  pacman -Syu --noconfirm --needed base-devel "${needed[@]}"
+
+  ci/as-builder.sh true
+  work=/home/builder/arch-build
+  rm -rf "$work" "$out"
+  mkdir -p "$work" "$out"
+  cp "$recipe"/* "$source_tarball" "$work/"
+  chown -R builder:builder "$work" "$out"
+  (cd "$work" && "$root/ci/as-builder.sh" env CARGO_HOME=/home/builder/.cargo PKGDEST="$root/$out" \
+    makepkg --nodeps --nocheck --noconfirm)
 }
 
-pacman -Syu --noconfirm --needed base-devel namcap
-mapfile -t service_build < <(source packaging/rust/arch/PKGBUILD; printf '%s\n' "${makedepends[@]}")
-mapfile -t desktop_build < <(makedeps packaging/rust/arch-desktop/PKGBUILD)
-pacman -S --noconfirm --needed "${service_build[@]}" "${desktop_build[@]}"
+check() {
+  local out=$1 pkg
+  pacman -Syu --noconfirm --needed namcap
+  pacman -U --noconfirm "$out"/tuxthing-[0-9]*.pkg.tar.zst "$out"/tuxthing-desktop-[0-9]*.pkg.tar.zst
+  tuxthing --version
+  pacman -Qi tuxthing tuxthing-desktop | grep -E '^(Name|Version|Depends On)'
+  for pkg in "$out"/*.pkg.tar.zst; do
+    if tar --zstd -xOf "$pkg" | grep -aF "$root" >/dev/null; then
+      echo "arch-packages: ${pkg##*/} contains the CI path $root" >&2
+      exit 1
+    fi
+    namcap "$pkg" || true
+  done
+  ci/verify-units.sh
+}
 
-ci/as-builder.sh true
-build=/home/builder/arch-build
-rm -rf "$build" "$out"
-mkdir -p "$build/arch" "$build/arch-desktop" "$out"
-cp packaging/rust/arch/PKGBUILD packaging/rust/arch/tuxthing.install "$source_tarball" "$build/arch/"
-cp packaging/rust/arch-desktop/PKGBUILD "$source_tarball" "$build/arch-desktop/"
-chown -R builder:builder "$build"
-build_env=(CARGO_HOME=/home/builder/.cargo PKGDEST="$root/$out")
-
-(cd "$build/arch" && "$root/ci/as-builder.sh" env "${build_env[@]}" makepkg --nodeps --noconfirm)
-pacman -U --noconfirm "$out"/tuxthing-[0-9]*.pkg.tar.zst
-(cd "$build/arch-desktop" && "$root/ci/as-builder.sh" env "${build_env[@]}" makepkg --noconfirm)
-pacman -U --noconfirm "$out"/tuxthing-desktop-[0-9]*.pkg.tar.zst
-
-tuxthing --version
-pacman -Qi tuxthing tuxthing-desktop | grep -E '^(Name|Version|Depends On)'
-for pkg in "$out"/*.pkg.tar.zst; do
-  if tar --zstd -xOf "$pkg" | grep -aF "$root" >/dev/null; then
-    echo "arch-packages: ${pkg##*/} contains the CI path $root" >&2
-    exit 1
-  fi
-  namcap "$pkg" || true
-done
-ci/verify-units.sh
+case "${1:-} ${2:-}" in
+  "build tuxthing"|"build tuxthing-desktop") build "$2" "${3:-dist}" "${4:-packages/arch}" ;;
+  check\ *) check "${2:-packages/arch}" ;;
+  *) usage ;;
+esac

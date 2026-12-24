@@ -12,11 +12,13 @@ mod jobs;
 mod linux;
 #[cfg(all(target_os = "linux", test))]
 mod model;
+mod pages;
 #[cfg(any(windows, target_os = "linux"))]
 mod resident;
 #[cfg(any(windows, test))]
 mod saved;
 mod saves;
+mod setup;
 #[cfg(windows)]
 mod tray;
 #[cfg(target_os = "linux")]
@@ -139,8 +141,7 @@ const OBJECT_OPS: [&str; 5] = [
     "macros.test",
     "sports.teams",
 ];
-const DEVICE_OPS: [&str; 7] = [
-    "device.enroll",
+const DEVICE_OPS: [&str; 6] = [
     "device.forget",
     "device.install",
     "device.uninstall",
@@ -162,7 +163,7 @@ fn limit(op: &str) -> Duration {
         "discord.connect" => 130,
         "discord.disconnect" => 70,
         "macros.test" => 5,
-        "device.list" | "device.enroll" => 6,
+        "device.list" => 6,
         "doctor" => 20,
         "device.info" => 15,
         "sports.teams" => 12,
@@ -313,8 +314,11 @@ fn take_device_prompt(prompt: tauri::State<DevicePrompt>) -> Option<&'static str
 }
 
 #[tauri::command]
-fn take_device_job(jobs: tauri::State<jobs::Jobs>) -> Option<jobs::Job> {
-    jobs.collect(Instant::now())
+fn take_device_job(jobs: tauri::State<jobs::Jobs>, setup: Option<String>) -> Option<jobs::Job> {
+    match setup {
+        Some(serial) => jobs.collect_setup(&serial, Instant::now()),
+        None => jobs.collect(Instant::now()),
+    }
 }
 
 #[tauri::command]
@@ -404,6 +408,70 @@ async fn switch_controls(_: &tauri::AppHandle, _: bool) -> Result<(), String> {
 #[tauri::command]
 fn service_help(app: tauri::AppHandle) -> Help {
     help(&app)
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn open_page(page: String) -> Result<(), Failure> {
+    show_page(&page)
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+async fn open_page(page: String) -> Result<(), Failure> {
+    tauri::async_runtime::spawn_blocking(move || show_page(&page))
+        .await
+        .unwrap_or_else(|error| Err(failure(None, error.to_string())))
+}
+
+fn show_page(page: &str) -> Result<(), Failure> {
+    let address = pages::address(page)
+        .ok_or_else(|| failure(None, format!("{page:?} is not a page of this app.")))?;
+    pages::open(address).map_err(|error| {
+        eprintln!("Could not open {address}: {error}");
+        failure(
+            None,
+            "Could not open the browser. Copy the link instead.".into(),
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+use linux::closed::{dismiss_setup, setup_dismissed};
+#[cfg(windows)]
+use tray::{dismiss_setup, setup_dismissed};
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn setup_dismissed() -> bool {
+    false
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn dismiss_setup() {}
+
+#[tauri::command]
+async fn read_setup(setup: tauri::State<'_, setup::Setup>) -> Result<setup::Kept, Failure> {
+    let dismissed = tauri::async_runtime::spawn_blocking(setup_dismissed)
+        .await
+        .unwrap_or_default();
+    Ok(setup.read(dismissed))
+}
+
+#[tauri::command]
+fn keep_setup(setup: tauri::State<setup::Setup>, flow: setup::Flow) {
+    setup.keep(flow);
+}
+
+#[tauri::command]
+fn skip_setup(setup: tauri::State<setup::Setup>) {
+    setup.skip();
+    std::thread::spawn(dismiss_setup);
+}
+
+#[tauri::command]
+fn leave_setup(setup: tauri::State<setup::Setup>) {
+    setup.leave();
+    std::thread::spawn(dismiss_setup);
 }
 
 #[tauri::command]
@@ -501,10 +569,16 @@ fn main() {
             pointer_entered,
             take_device_prompt,
             take_device_job,
-            service_help
+            service_help,
+            open_page,
+            read_setup,
+            keep_setup,
+            leave_setup,
+            skip_setup
         ])
         .manage(jobs::Jobs::default())
         .manage(saves::Saves::default())
+        .manage(setup::Setup::default())
         .manage(DevicePrompt::default())
         .setup(|app| {
             #[cfg(windows)]
@@ -568,6 +642,7 @@ mod tests {
             "status",
             "shell",
             "sports.status",
+            "device.enroll",
             "device.screenshot",
             "device.mirror.start",
             "",

@@ -826,6 +826,10 @@ impl Manager {
                 }
             }
             Ok(Recovery::OtherSlot(message)) => log::warn!("Car Thing {serial}: {message}"),
+            Ok(Recovery::OtherFirmware) => log::warn!(
+                "Car Thing {serial}: it runs other firmware now, so the interrupted install is \
+                 forgotten"
+            ),
             Ok(Recovery::Nothing | Recovery::Busy) => {}
             Err(error) => {
                 log::warn!(

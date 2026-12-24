@@ -429,6 +429,64 @@ async fn refuses_an_unknown_or_missing_serial_without_touching_anything() {
 }
 
 #[tokio::test]
+async fn other_firmware_is_named_as_the_reason_and_left_untouched() {
+    for kind in [
+        Kind::Loader(TIMINGS),
+        Kind::Sleepd(TIMINGS),
+        Kind::Uninstall,
+    ] {
+        let b = bench("other-firmware");
+        b.fake.other_firmware();
+        let original = b.fake.snapshot();
+        let error = b.installer.run(SERIAL, kind, &never()).await.unwrap_err();
+        assert!(error.is::<WrongFirmware>(), "{kind:?}: {error:#}");
+        assert!(format!("{error:#}").contains("firmware"), "{error:#}");
+        assert_eq!(b.fake.snapshot(), original, "{kind:?}");
+        assert!(b.fake.mounted_ro(), "{kind:?}");
+        assert!(
+            !b.fake
+                .shells()
+                .iter()
+                .any(|script| script.contains("remount")),
+            "{kind:?}: the root was never made writable"
+        );
+        assert_eq!(b.installer.store.pending(SERIAL).unwrap(), None);
+        assert!(!b.installer.store.enrolled().unwrap().contains(SERIAL));
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_install_is_forgotten_on_other_firmware() {
+    let b = bench("other-firmware-recovery");
+    let pending = Pending {
+        transport: None,
+        mount: Mount::Ro,
+        phase: Phase::Installing,
+        slot: Some("_a".into()),
+    };
+    b.installer.store.set_pending(SERIAL, pending).unwrap();
+    b.fake.other_firmware();
+    let original = b.fake.snapshot();
+    let recovery = b.installer.recover(SERIAL).await.unwrap();
+    assert_eq!(recovery, Recovery::OtherFirmware);
+    assert_eq!(b.fake.snapshot(), original);
+    let shells = b.fake.shells();
+    assert!(!shells.iter().any(|script| script.contains("remount")));
+    assert_eq!(b.installer.store.pending(SERIAL).unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_car_thing_without_its_web_page_folder_can_still_be_repaired() {
+    let b = bench("no-webapp");
+    std::fs::remove_dir_all(b.fake.path(WEBAPP)).unwrap();
+    b.installer
+        .run(SERIAL, Kind::Loader(TIMINGS), &never())
+        .await
+        .unwrap();
+    assert!(installed(&b.fake));
+}
+
+#[tokio::test]
 async fn disconnecting_the_device_stops_the_install() {
     let b = bench("disconnect");
     let original = b.fake.snapshot();

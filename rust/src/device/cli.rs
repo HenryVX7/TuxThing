@@ -7,11 +7,13 @@ use tuxthing::{admin, config};
 
 use super::{
     adb::{Adb, Listing, NO_PERMISSIONS},
-    install::{Cancelled, Done, Installer, Kind, STOCK_DAEMONS, Timings, describe},
+    install::{Cancelled, Done, Installer, Kind, STOCK_DAEMONS, Timings, WrongFirmware, describe},
     store::Store,
 };
 
 const WAIT_POLL: Duration = Duration::from_secs(1);
+const FIRST_SETUP_AFTER: Duration = Duration::from_secs(15);
+const NEW_CAR_THING: &str = "https://github.com/HenryVX7/TuxThing#new-car-thing";
 const VERIFY_WAIT: Duration = Duration::from_secs(25);
 const FORWARD_WAIT: Duration = Duration::from_secs(10);
 const SERVICE_INSTALL_WAIT: Duration = Duration::from_secs(180);
@@ -88,14 +90,26 @@ fn hints(listing: &Listing, shown: &mut BTreeSet<String>, out: &Out) {
     }
 }
 
+fn first_setup_hint(waited: Duration, store: &Store) -> Option<String> {
+    (waited >= FIRST_SETUP_AFTER && store.enrolled().is_ok_and(|known| known.is_empty())).then(
+        || {
+            format!(
+                "Still running Spotify's software? It needs other firmware first: {NEW_CAR_THING}"
+            )
+        },
+    )
+}
+
 async fn wait_for_device(
     adb: &Adb,
+    store: &Store,
     serial: Option<&str>,
     wait: bool,
     cancel: &mut watch::Receiver<bool>,
     out: &Out,
 ) -> Result<Option<String>> {
     let mut shown = BTreeSet::new();
+    let started = tokio::time::Instant::now();
     loop {
         match adb.devices().await {
             Err(error) => {
@@ -122,6 +136,11 @@ async fn wait_for_device(
         }
         if shown.insert("wait".into()) {
             out.info("Waiting for the Car Thing; plug it into a USB port (Ctrl+C to cancel)");
+        }
+        if let Some(hint) = first_setup_hint(started.elapsed(), store)
+            && shown.insert(hint.clone())
+        {
+            out.info(&hint);
         }
         tokio::select! {
             _ = cancel.wait_for(|stop| *stop) => return Err(Cancelled.into()),
@@ -358,8 +377,15 @@ pub async fn run(command: Command, port: u16) -> i32 {
         match command {
             Command::Setup { serial, wait } => {
                 println!("== Car Thing");
-                let Some(serial) =
-                    wait_for_device(&adb, serial.as_deref(), wait, &mut cancel, &out).await?
+                let Some(serial) = wait_for_device(
+                    &adb,
+                    &installer.store,
+                    serial.as_deref(),
+                    wait,
+                    &mut cancel,
+                    &out,
+                )
+                .await?
                 else {
                     return Ok(1);
                 };
@@ -405,6 +431,9 @@ pub async fn run(command: Command, port: u16) -> i32 {
         }
         Err(error) => {
             out.fail(&format!("{error:#}"));
+            if error.is::<WrongFirmware>() {
+                out.info(&format!("How to flash it: {NEW_CAR_THING}"));
+            }
             1
         }
     }
@@ -439,6 +468,26 @@ pub fn pick(listing: &Listing, serial: Option<&str>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::store::tests::Scratch;
+
+    #[test]
+    fn a_long_first_wait_points_to_the_firmware_steps() {
+        let state = Scratch::new("first-setup");
+        let store = Store::new(&state.0);
+        let early = FIRST_SETUP_AFTER - Duration::from_millis(1);
+        assert_eq!(first_setup_hint(early, &store), None);
+        let hint = first_setup_hint(FIRST_SETUP_AFTER, &store).unwrap();
+        assert!(hint.contains(NEW_CAR_THING), "{hint}");
+        store.enroll("SB1").unwrap();
+        assert_eq!(first_setup_hint(FIRST_SETUP_AFTER, &store), None);
+    }
+
+    #[test]
+    fn the_firmware_steps_exist_in_the_readme() {
+        let readme = include_str!("../../../README.md");
+        assert!(readme.lines().any(|line| line == "## New Car Thing"));
+        assert!(NEW_CAR_THING.ends_with("#new-car-thing"));
+    }
 
     #[test]
     fn the_service_status_names_its_key_store_and_running_installs() {

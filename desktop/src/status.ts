@@ -65,6 +65,18 @@ export type Job = {
   reply: { ok: true; value: Installed } | { ok: false; message: string } | null;
 };
 
+export type Step = "start" | "firmware" | "flash" | "plug" | "install" | "done";
+
+export type Flow = {
+  step: Step;
+  flashing: boolean;
+  serial: string | null;
+  refused: string | null;
+  known: string[] | null;
+  used: string[];
+  prior: "found" | "asked" | null;
+};
+
 export type Brightness = { percent: number; raw: number; max: number; auto: boolean; dimmed?: boolean };
 
 export type DeviceInfo = {
@@ -161,9 +173,9 @@ export async function takeDevicePrompt(): Promise<Power | null> {
   }
 }
 
-export async function takeDeviceJob(): Promise<Job | null> {
+export async function takeDeviceJob(setup: string | null = null): Promise<Job | null> {
   try {
-    return await invoke<Job | null>("take_device_job");
+    return await invoke<Job | null>("take_device_job", { setup });
   } catch {
     return null;
   }
@@ -175,6 +187,49 @@ export async function serviceHelp(): Promise<Help | null> {
   } catch {
     return null;
   }
+}
+
+export const PAGES = {
+  firmware: "https://thingify.tools/firmware/P3QZbZIDWnp5m_azQFQqP/Sn_vBLpPfJjic6DZtCj6k",
+  terbium: "https://terbium.app",
+};
+
+export async function openPage(page: keyof typeof PAGES): Promise<string | null> {
+  try {
+    await invoke("open_page", { page });
+    return null;
+  } catch (error) {
+    return isFailure(error) ? error.message : UNREACHABLE;
+  }
+}
+
+export async function readSetup(): Promise<{ flow: Flow | null; dismissed: boolean }> {
+  try {
+    return await invoke<{ flow: Flow | null; dismissed: boolean }>("read_setup");
+  } catch {
+    return { flow: null, dismissed: true };
+  }
+}
+
+export async function keepSetup(flow: Flow | null) {
+  try {
+    await (flow ? invoke("keep_setup", { flow }) : invoke("leave_setup"));
+  } catch {
+    return;
+  }
+}
+
+export async function neverOffer() {
+  try {
+    await invoke("skip_setup");
+  } catch {
+    return;
+  }
+}
+
+export function elapsed(started: number, now: number) {
+  const seconds = Math.max(0, Math.floor((now - started) / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
 export async function desktopChecks(): Promise<Check[]> {
@@ -232,7 +287,6 @@ export const admin = {
   saveMacro: (slot: number, value: Slot) => call<Macros>("macros.set", { [slot]: value }),
   testMacro: (slot: number, expected: string) => call<MacroRun>("macros.test", { slot, expected }),
   devices: () => call<Devices>("device.list"),
-  enroll: (serial: string) => call<unknown>("device.enroll", { serial }),
   forget: (serial: string) => call<unknown>("device.forget", { serial }),
   install: (serial: string) => call<Installed>("device.install", { serial, part: "loader" }),
   uninstall: (serial: string) => call<Installed>("device.uninstall", { serial }),

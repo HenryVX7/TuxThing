@@ -15,6 +15,7 @@ const LOADER_HTML: &str = include_str!("../../../device/loader/index.html");
 const SLEEPD_SCRIPT: &str = include_str!("../../../device/sleepd/tuxthing-sleepd.sh");
 const SLEEPD_CONF: &str = include_str!("../../../device/sleepd/tuxthing-sleepd.conf");
 
+const SPOTIFY_APP: &str = "/usr/share/qt-superbird-app";
 const WEBAPP: &str = "/usr/share/qt-superbird-app/webapp";
 const STAGE: &str = "/usr/share/qt-superbird-app/tuxthing-stage";
 const BACKUP: &str = "/usr/share/qt-superbird-app/tuxthing-backup";
@@ -26,6 +27,7 @@ const SUPERVISORD_CONF: &str = "/etc/supervisord.conf";
 const PROC_MOUNTS: &str = "/proc/mounts";
 pub(super) const PROC_CMDLINE: &str = "/proc/cmdline";
 const SLOT_MARK: &str = "slot=";
+const OTHER_FIRMWARE: &str = "firmware=other";
 pub(super) const BACKLIGHT_DIR: &str = "/sys/class/backlight/aml-bl";
 pub(super) const BACKLIGHT_PROGRAM: &str = "backlight";
 pub(super) const BACKLIGHT_DIM: u32 = 243;
@@ -247,6 +249,14 @@ impl Layout {
              sed -n 's/.*androidboot.slot_suffix=\\([^ ]*\\).*/{SLOT_MARK}\\1/p' {} 2>/dev/null || :",
             self.at(PROC_MOUNTS),
             self.at(PROC_CMDLINE)
+        )
+    }
+
+    fn firmware(&self) -> String {
+        format!(
+            "if [ -d {} ] && [ -f {} ]; then echo firmware=known; else echo {OTHER_FIRMWARE}; fi",
+            self.at(SPOTIFY_APP),
+            self.at(SUPERVISORD_CONF)
         )
     }
 
@@ -536,6 +546,10 @@ pub struct Boot {
     pub slot: Option<String>,
 }
 
+fn other_firmware(answer: &str) -> bool {
+    answer.lines().any(|line| line.trim() == OTHER_FIRMWARE)
+}
+
 fn parse_boot(text: &str) -> Boot {
     let mut lines = text.lines().map(str::trim);
     let mount = parse_mount(
@@ -573,6 +587,7 @@ pub enum Recovery {
     Busy,
     Recovered,
     OtherSlot(String),
+    OtherFirmware,
 }
 
 fn parse_mount(text: &str) -> Mount {
@@ -594,6 +609,20 @@ impl fmt::Display for Cancelled {
 }
 
 impl std::error::Error for Cancelled {}
+
+#[derive(Debug)]
+pub struct WrongFirmware;
+
+impl fmt::Display for WrongFirmware {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "TuxThing can't work with the firmware on this Car Thing. It needs Thing Labs 8.9.2. \
+             Nothing was changed on it.",
+        )
+    }
+}
+
+impl std::error::Error for WrongFirmware {}
 
 #[derive(Debug, Default)]
 pub struct Done {
@@ -1121,6 +1150,16 @@ impl Installer {
             enrolled,
         };
         run.check()?;
+        let firmware = run
+            .sh(
+                "check the firmware",
+                &self.layout.firmware(),
+                COMMAND_TIMEOUT,
+            )
+            .await?;
+        if other_firmware(&firmware) {
+            return Err(WrongFirmware.into());
+        }
         let boot = parse_boot(
             &run.sh(
                 "read the mount state and system slot",
@@ -1214,6 +1253,15 @@ impl Installer {
                 self.store.clear_pending(serial)?;
                 return Ok(Recovery::OtherSlot(message));
             }
+        }
+        let firmware = self
+            .adb
+            .shell(serial, &self.layout.firmware(), COMMAND_TIMEOUT)
+            .await
+            .context("checking the firmware failed")?;
+        if other_firmware(&firmware) {
+            self.store.clear_pending(serial)?;
+            return Ok(Recovery::OtherFirmware);
         }
         let (_keep, never) = watch::channel(false);
         let run = Run {

@@ -25,6 +25,7 @@ export class Backend {
   down = false;
   prompt = null;
   job = null;
+  setup = { flow: null, dismissed: true };
   saves = Promise.resolve();
   failed = [];
   help = { start: "systemctl --user enable --now tuxthing", restarts: false, logs: ["journalctl --user -u tuxthing"] };
@@ -80,8 +81,11 @@ export class Backend {
         this.failed.splice(0, at + 1);
         return null;
       }
+      if (command === "keep_setup") this.setup.flow = structuredClone(args.flow);
+      if (command === "skip_setup") this.setup.dismissed = true;
+      if (command === "leave_setup") this.setup = { flow: null, dismissed: true };
       if (this.on[command]) return structuredClone(await this.on[command](args));
-      return structuredClone(await this.desktop(command));
+      return structuredClone(await this.desktop(command, args));
     }
     const { op } = args;
     this.calls.push({ op, args: args.args });
@@ -121,7 +125,7 @@ export class Backend {
     }
   }
 
-  desktop(command) {
+  desktop(command, args) {
     switch (command) {
       case "read_status":
         if (this.down) throw OFFLINE;
@@ -130,6 +134,8 @@ export class Backend {
         return this.controls;
       case "service_help":
         return this.help;
+      case "read_setup":
+        return this.setup;
       case "take_device_prompt": {
         const { prompt } = this;
         this.prompt = null;
@@ -137,6 +143,7 @@ export class Backend {
       }
       case "take_device_job": {
         const { job } = this;
+        if (args?.setup && (job?.action !== "install" || job.serial !== args.setup)) return null;
         if (job?.reply) this.job = null;
         return job;
       }

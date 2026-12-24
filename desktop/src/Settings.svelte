@@ -34,9 +34,9 @@
   import { mdiArrowDown, mdiArrowLeft, mdiArrowUp, mdiClose, mdiPlus } from "@mdi/js";
   import Help, { hideHelp } from "./Help.svelte";
   import Icon from "./Icon.svelte";
-  import { admin, copyText, failedSaveShown, lastFailedSave, masked, readControls, readStatus, redact, saveTurn, setControls, takeDeviceJob, type Config, type Controls, type DeviceInfo, type Devices, type Discord, type Input, type Job, type Macros, type Patch, type Power, type Reply, type Saved, type Slot } from "./status";
+  import { admin, copyText, elapsed, failedSaveShown, lastFailedSave, masked, readControls, readStatus, redact, saveTurn, setControls, takeDeviceJob, type Config, type Controls, type DeviceInfo, type Devices, type Discord, type Input, type Job, type Macros, type Patch, type Power, type Reply, type Saved, type Slot } from "./status";
 
-  let { onback, prompt = null }: { onback: () => void; prompt?: { action: Power; at: number } | null } = $props();
+  let { onback, onsetup, prompt = null, carThing = false }: { onback: () => void; onsetup: (serial?: string) => void; prompt?: { action: Power; at: number } | null; carThing?: boolean } = $props();
 
   if (!untrack(() => saves)) config = undefined;
 
@@ -69,6 +69,7 @@
   let polling = false;
   let ownJob = false;
   let working = $state<string[]>([]);
+  let more = $state<string | null>(null);
   let league = $state<string | null>(null);
   let listing = $state<string[]>([]);
   let named = new Set<string>();
@@ -134,16 +135,11 @@
     say(redact(text, [serial, ...identifiers]), !reply.ok || reply.value.warnings.length > 0);
   }
 
-  function elapsed(started: number) {
-    const seconds = Math.max(0, Math.floor((now - started) / 1000));
-    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-  }
-
   function deviceState(row: { serial: string; connected: boolean; enrolled: boolean; forwarding: boolean }) {
     if (working.includes(row.serial)) return "Installing";
     if (!row.connected) return "Not connected";
     if (row.forwarding) return "In use";
-    return row.enrolled ? "Enrolled" : "Not enrolled";
+    return row.enrolled ? "Enrolled" : "Not set up";
   }
 
   const DISCORD_STATES: Record<string, string> = {
@@ -173,7 +169,16 @@
     const [settings, inputs] = await Promise.all([admin.config(), admin.mics()]);
     if (seen === changes && !saves) config = settings;
     if (inputs.ok) mics = inputs.value;
+    if (carThing) await showCarThing();
     await Promise.all([readDiscord(), readMacros(), readDevices(), readControlState(), readService()]);
+    if (carThing && document.activeElement?.id === "s-carthing") await showCarThing();
+  }
+
+  async function showCarThing() {
+    await tick();
+    const heading = document.getElementById("s-carthing");
+    heading?.focus({ preventScroll: true });
+    heading?.closest("section")?.scrollIntoView({ block: "start" });
   }
 
   function editing() {
@@ -275,13 +280,13 @@
     devices = await admin.devices();
   }
 
-  async function deviceAction(action: "enroll" | "forget", serial: string) {
+  async function forget(serial: string) {
     deviceBusy = true;
-    say(action === "enroll" ? "Enrolling…" : "Forgetting…");
+    say("Forgetting…");
     void keepFocus(serial);
-    const reply = await admin[action](serial);
+    const reply = await admin.forget(serial);
     deviceBusy = false;
-    if (reply.ok) say(action === "enroll" ? `Enrolled ${masked(serial)}.` : `Forgot ${masked(serial)}.`);
+    if (reply.ok) say(`Forgot ${masked(serial)}.`);
     else say(redact(reply.message, identifiers), true);
     await readDevices();
     await keepFocus(serial);
@@ -740,7 +745,9 @@
     void load();
     void reportMissedSave();
     void collectJob();
-    void tick().then(() => back?.focus());
+    void tick().then(() => {
+      if (document.activeElement?.id !== "s-carthing") back?.focus();
+    });
     const timer = window.setInterval(poll, POLL_MS);
     const commit = () => {
       if (editing()) (document.activeElement as HTMLInputElement).blur();
@@ -1046,11 +1053,11 @@
       </section>
 
       <section aria-labelledby="s-carthing">
-        <h2 id="s-carthing">Car Thing</h2>
+        <h2 id="s-carthing" tabindex="-1">Car Thing</h2>
         {#if job}
           <p class="field state" role="status">
             <span>{job.action === "install" ? "Installing on" : "Uninstalling from"} {masked(job.serial)}</span>
-            <strong>{elapsed(job.started)}</strong>
+            <strong>{elapsed(job.started, now)}</strong>
           </p>
           <p class="hint">Takes up to 2 minutes and keeps going if this window closes.</p>
         {/if}
@@ -1075,15 +1082,16 @@
                 {@render askPower(confirming.action, row.serial)}
               {:else}
                 <div class="pair">
-                  {#if row.connected}
-                    <button type="button" class="quiet" disabled={installBusy || deviceBusy} aria-label="Install on {masked(row.serial)}" onclick={() => runJob("install", row.serial)}>Install</button>
-                  {/if}
-                  {#if row.enrolled}
-                    <button type="button" class="quiet" disabled={installBusy || deviceBusy} aria-label="Forget {masked(row.serial)}" onclick={() => deviceAction("forget", row.serial)}>Forget</button>
+                  {#if !row.enrolled}
+                    <button type="button" disabled={installBusy || deviceBusy} aria-label="Set up {masked(row.serial)}" onclick={() => onsetup(row.serial)}>Set up</button>
+                    <button type="button" class="quiet" aria-expanded={more === row.serial} aria-label="More for {masked(row.serial)}" onclick={() => (more = more === row.serial ? null : row.serial)}>{more === row.serial ? "Less" : "More"}</button>
                   {:else}
-                    <button type="button" class="quiet" disabled={installBusy || deviceBusy} aria-label="Enroll {masked(row.serial)}" onclick={() => deviceAction("enroll", row.serial)}>Enroll</button>
+                    {#if row.connected}
+                      <button type="button" class="quiet" disabled={installBusy || deviceBusy} aria-label="Install on {masked(row.serial)}" onclick={() => runJob("install", row.serial)}>Install</button>
+                    {/if}
+                    <button type="button" class="quiet" disabled={installBusy || deviceBusy} aria-label="Forget {masked(row.serial)}" onclick={() => forget(row.serial)}>Forget</button>
                   {/if}
-                  {#if row.connected}
+                  {#if row.connected && (row.enrolled || more === row.serial)}
                     <button type="button" class="quiet" id="uninstall-{row.serial}" disabled={installBusy || deviceBusy} aria-label="Uninstall from {masked(row.serial)}" onclick={() => ask(row.serial, "uninstall")}>Uninstall</button>
                   {/if}
                 </div>
@@ -1098,6 +1106,9 @@
           {#if otherStates.length}
             <p class="hint">{otherStates.length} other adb {otherStates.length === 1 ? "device" : "devices"} ({otherStates.join(", ")})</p>
           {/if}
+        {/if}
+        {#if devices && (devices.ok || !devices.unsupported)}
+          <div class="pair"><button type="button" class="quiet" disabled={installBusy} onclick={() => onsetup()}>{rows.length ? "Set up another Car Thing" : "Set up a Car Thing"}</button></div>
         {/if}
         <div class="field">
           <div class="named">

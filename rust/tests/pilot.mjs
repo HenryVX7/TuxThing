@@ -880,6 +880,32 @@ function runDoctor(service) {
   });
 }
 
+test("setup points a first-time user to the firmware steps after a while", { skip: process.platform !== "linux" }, async (t) => {
+  const listNothing = async (home) => {
+    await mkdir(join(home, "bin"), { recursive: true });
+    await writeFile(join(home, "bin", "adb"), "#!/bin/sh\necho 'List of devices attached'\n", { mode: 0o755 });
+  };
+  const service = await startService(t, { prepare: listNothing, path: (home) => join(home, "bin") });
+  await waitForFile(service.socket);
+  const child = spawn(BINARY, ["setup"], { env: service.env, stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => child.kill("SIGKILL"));
+  let stdout = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    stdout += chunk;
+  });
+  const deadline = Date.now() + patient(30_000);
+  while (!stdout.includes("#new-car-thing")) {
+    assert.ok(Date.now() < deadline && child.exitCode === null, stdout);
+    await sleep(100);
+  }
+  const waiting = stdout.indexOf("Waiting for the Car Thing");
+  assert.ok(waiting >= 0 && waiting < stdout.indexOf("#new-car-thing"), stdout);
+  const exited = new Promise((done) => child.once("exit", done));
+  child.kill("SIGINT");
+  assert.equal(await exited, 130);
+  assert.equal(stdout.split("#new-car-thing").length, 2, "said once");
+});
+
 test("doctor checks the running service from the CLI and the admin channel", { skip: process.platform !== "linux" }, async (t) => {
   const service = await startService(t, { prepare: fakeAdb, path: (home) => join(home, "bin") });
   await waitForFile(service.socket);

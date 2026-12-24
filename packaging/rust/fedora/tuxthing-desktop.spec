@@ -1,4 +1,4 @@
-%global tag 1.0.0-alpha.6
+%global tag 1.0.0-alpha.7
 
 Name:           tuxthing-desktop
 Version:        %{lua: print((rpm.expand("%{tag}"):gsub("-", "~")))}
@@ -29,6 +29,7 @@ Requires:       tuxthing
 Requires:       webkit2gtk4.1
 Requires:       gtk3
 Requires:       hicolor-icon-theme
+Requires:       xdg-utils
 Recommends:     gtk-layer-shell
 
 %description
@@ -93,6 +94,9 @@ fi
 
 
 %changelog
+* Thu Dec 24 2026 Henry <github@henrythephan.com> - 1.0.0~alpha.7-1
+- Release 1.0.0-alpha.7
+
 * Thu Dec 24 2026 Henry <github@henrythephan.com> - 1.0.0~alpha.6-1
 - Release 1.0.0-alpha.6
 

@@ -344,6 +344,45 @@ input[type="range"]:disabled { opacity: 0.38; cursor: default; }
 .brightness .segments { float: none; }
 .brightness .segments label { border-radius: 18px; }
 
+/* ---- setup ---- */
+.setup { overflow-x: hidden; }
+.setup .top { min-height: 40px; justify-content: space-between; }
+.setup .top .leave { margin: 0 -8px 0 auto; }
+.dots { position: absolute; left: 50%; display: flex; gap: 6px; transform: translateX(-50%); }
+.dots i { width: 8px; height: 8px; border-radius: var(--shape-full); background: var(--outline-variant); transition: width var(--motion); }
+.dots .on { width: 24px; background: var(--primary); }
+.step { flex: 1; display: flex; flex-direction: column; gap: 12px; }
+.step h1:focus { outline: none; }
+.step p { color: var(--on-surface-variant); }
+.step .warn { color: var(--on-warning-container); padding: 8px 12px; }
+.step .pair { padding-top: 0; }
+.file { padding: 16px; display: flex; flex-direction: column; gap: 4px; border-radius: var(--shape-large); background: var(--surface-container); }
+.file button { margin-top: 8px; }
+.file span { color: var(--on-surface-variant); }
+.running { flex-direction: row; justify-content: space-between; }
+.slow button, .file .quiet { margin-left: -12px; }
+.file .quiet { align-self: flex-start; }
+.next { margin-left: auto; }
+button.choice {
+  width: 100%;
+  height: auto;
+  padding: 16px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  border-radius: var(--shape-large);
+  background: var(--surface-container);
+  color: var(--on-surface);
+  font: var(--body-large);
+  text-align: left;
+}
+.choice small { font: var(--body-medium); color: var(--on-surface-variant); }
+.drawing { width: 100%; height: 148px; flex-shrink: 0; }
+.drawing .body, .drawing .key { fill: var(--surface-container); stroke: var(--outline); stroke-width: 0.9; }
+.drawing .screen { fill: var(--surface); stroke: var(--outline); stroke-width: 0.9; }
+.drawing .hold, .mark circle { fill: var(--primary); }
+.mark text { fill: var(--on-primary); font: 600 6.6px var(--font); text-anchor: middle; }
+
 /* ---- macros ---- */
 .slot { margin-top: 24px; display: flex; flex-direction: column; }
 .slot legend { font: var(--title-small); }
@@ -363,7 +402,7 @@ input[type="range"]:disabled { opacity: 0.38; cursor: default; }
 /* ---- forced colors ---- */
 @media (forced-colors: active) {
   .plate, .row, .sections section, .details dl, .checks, .log, .copyable, .segments label,
-  button:not(.quiet), input[type="number"], input[type="text"], progress, .tip { border: 1px solid CanvasText; }
+  .file, button:not(.quiet), input[type="number"], input[type="text"], progress, .tip { border: 1px solid CanvasText; }
   .switch, .switch::before, .segments label, input[type="range"], progress { forced-color-adjust: none; }
   .switch { background: Canvas; border-color: ButtonText; }
   .switch::before { background: ButtonText; }

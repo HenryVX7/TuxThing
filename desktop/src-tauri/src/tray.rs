@@ -5,6 +5,7 @@ use crate::{
         allows_control, describe, fitted_height, fresh_log, old_log, restart_due, service_args,
         start_hidden, starts_with_windows, stored_control, HIDDEN,
     },
+    setup::Setup,
     Controls, Help, Status,
 };
 use serde_json::Value;
@@ -66,6 +67,7 @@ const PAPER_DARK: Color = Color(17, 19, 24, 255);
 const APP_KEY: &str = r"Software\TuxThing";
 const NAME: &str = "TuxThing";
 const ASKED: &str = "StartAtSignInSet";
+const SETUP_DISMISSED: &str = "SetupDismissed";
 const ALLOW_CONTROL: &str = "AllowControl";
 const OFFLINE: &str = "TuxThing\nService offline";
 const SWITCH_WAIT: Duration = Duration::from_secs(15);
@@ -120,7 +122,7 @@ pub fn window_event(window: &Window, event: &WindowEvent) {
         let blurred_at = Instant::now();
         std::thread::spawn(move || {
             std::thread::sleep(FOCUS_SETTLE);
-            if in_front(&window) {
+            if in_front(&window) || window.state::<Setup>().on_screen() {
                 return;
             }
             if let Some(flyout) = window.app_handle().try_state::<Flyout>() {
@@ -408,6 +410,30 @@ fn first_run() -> bool {
         .open_subkey(APP_KEY)
         .and_then(|key| key.get_value::<u32, _>(ASKED))
         .is_err()
+}
+
+pub fn setup_dismissed() -> bool {
+    stored_dismissal(APP_KEY)
+}
+
+pub fn dismiss_setup() {
+    if let Err(error) = store_dismissal(APP_KEY) {
+        eprintln!("Could not remember that the setup was closed: {error}");
+    }
+}
+
+fn stored_dismissal(key: &str) -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(key)
+        .and_then(|key| key.get_value::<u32, _>(SETUP_DISMISSED))
+        .is_ok()
+}
+
+fn store_dismissal(key: &str) -> io::Result<()> {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(key)?
+        .0
+        .set_value(SETUP_DISMISSED, &1u32)
 }
 
 #[derive(Default)]
@@ -806,6 +832,17 @@ mod tests {
         switch_start(&run, &approved, false).unwrap();
         assert!(!starts_from(&run, &approved));
         user.delete_subkey_all(&key).unwrap();
+    }
+
+    #[test]
+    fn a_closed_setup_is_remembered_in_the_registry() {
+        let key = format!(r"{APP_KEY}\Test-setup-{}", std::process::id());
+        assert!(!stored_dismissal(&key));
+        store_dismissal(&key).unwrap();
+        assert!(stored_dismissal(&key));
+        RegKey::predef(HKEY_CURRENT_USER)
+            .delete_subkey_all(&key)
+            .unwrap();
     }
 
     #[test]

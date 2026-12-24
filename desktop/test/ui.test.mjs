@@ -1,5 +1,6 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { startBrowser } from "./browser.mjs";
 import { Backend, OFFLINE, SERIAL, held, refused, teamList } from "./backend.mjs";
 
@@ -110,6 +111,572 @@ check("an install started elsewhere blocks the buttons until it ends", {}, async
   backend.status.working = [];
   await page.says("In use");
   assert.equal(await page.disabled(labelled(`Install on ${NAME}`)), false);
+});
+
+// ---- setup ----
+
+const NOTHING = { devices: [], enrolled: [], other: [] };
+const NEW = { devices: [{ serial: SERIAL, enrolled: false, forwarding: false }], enrolled: [], other: [] };
+const LOOKING = "Looking for the Car Thing…";
+const OTHER_FIRMWARE = "Service error: TuxThing can't work with the firmware on this Car Thing. It needs Thing Labs 8.9.2. Nothing was changed on it.";
+const TITLES = {
+  start: "Set up your Car Thing",
+  firmware: "Download the firmware",
+  flash: "Flash it with Terbium",
+  plug: "Plug it in",
+  install: "Found your Car Thing",
+  done: "Your Car Thing is ready",
+};
+
+function stock(devices = NOTHING, setup = { flow: null, dismissed: true }) {
+  const status = { ...new Backend().status, device: false, enrolled: [], forwarding: [] };
+  return structuredClone({ status, devices, setup });
+}
+
+const kept = (step, more = {}) => ({ flow: { step, flashing: false, serial: null, refused: null, known: null, used: [], prior: null, ...more }, dismissed: false });
+
+async function clickText(page, text) {
+  await page.until(`a button says ${text}`, (text) => {
+    const found = [...document.querySelectorAll("button")].find((button) => button.innerText.startsWith(text));
+    if (found) found.dataset.test = text;
+    return !!found;
+  }, text);
+  await page.click(`button[data-test="${text}"]`);
+}
+
+async function onStep(page, title, number) {
+  await page.until(`"${title}" has focus`, (title) => document.activeElement.id === "setup-title" && document.activeElement.innerText === title, title);
+  const at = await page.run(() => document.querySelector("#setup-at")?.textContent ?? null);
+  assert.equal(at, number ? `Step ${number} of 5` : null);
+  const room = await page.run(async () => {
+    await Promise.allSettled(document.getAnimations().map((motion) => motion.finished));
+    const main = document.querySelector("main");
+    return [main.scrollHeight <= main.clientHeight, main.scrollWidth <= main.clientWidth];
+  });
+  assert.deepEqual(room, [true, true], `${title} fits without scrolling`);
+}
+
+function pluggedIn(backend) {
+  backend.devices = structuredClone(NEW);
+}
+
+function setUp(backend) {
+  backend.devices = new Backend().devices;
+  Object.assign(backend.status, { device: true, enrolled: [SERIAL], forwarding: [SERIAL] });
+}
+
+check("a stock Car Thing goes through every step", stock(), async (page, backend) => {
+  await clickText(page, "Set up a Car Thing");
+  await onStep(page, TITLES.start, 1);
+  await clickText(page, "Yes");
+  await onStep(page, TITLES.firmware, 2);
+  await page.says("8.9.2-thinglabs.zip");
+  await clickText(page, "Next");
+  await onStep(page, TITLES.flash, 3);
+  assert.match(await page.text(), /not part of TuxThing\. Flashing wipes the Car Thing\./);
+  await clickText(page, "Next");
+  await onStep(page, "Plug it in again", 4);
+  await page.says(LOOKING);
+  pluggedIn(backend);
+  await onStep(page, TITLES.install, 5);
+  assert.equal(await page.run(() => document.querySelector(".setup > [role=status]").textContent), `Found Car Thing ${NAME}.`);
+  const install = held();
+  backend.on["device.install"] = () => install.reply;
+  await clickText(page, "Set up");
+  await onStep(page, "Setting it up…", 5);
+  await page.says("keeps going if this window closes");
+  await page.says("0:0");
+  assert.equal(await page.disabled(labelled("Back")), true);
+  assert.equal(await page.disabled(labelled("Close the setup")), true);
+  await page.key("Escape");
+  await onStep(page, "Setting it up…", 5);
+  assert.deepEqual(backend.sent("device.install"), [{ serial: SERIAL, part: "loader" }]);
+  setUp(backend);
+  install.release({ serial: SERIAL, warnings: [] });
+  await onStep(page, TITLES.done);
+  await clickText(page, "Done");
+  await page.says("Song");
+  await page.says("Connected");
+  assert.equal(backend.setup.flow, null);
+});
+
+check("a flashed Car Thing skips the firmware", stock(), async (page, backend) => {
+  await clickText(page, "Set up a Car Thing");
+  await clickText(page, "No");
+  await onStep(page, TITLES.plug, 4);
+  pluggedIn(backend);
+  await onStep(page, TITLES.install, 5);
+});
+
+check("Back goes through the steps the way they came", stock(), async (page) => {
+  const back = () => page.click(labelled("Back"));
+  await clickText(page, "Set up a Car Thing");
+  await clickText(page, "Yes");
+  await onStep(page, TITLES.firmware, 2);
+  await clickText(page, "Next");
+  await onStep(page, TITLES.flash, 3);
+  await clickText(page, "Next");
+  await onStep(page, "Plug it in again", 4);
+  await back();
+  await onStep(page, TITLES.flash, 3);
+  assert.equal(await motion(page, ".step"), "from-left");
+  await page.key("Escape");
+  await onStep(page, TITLES.firmware, 2);
+  await back();
+  await onStep(page, TITLES.start, 1);
+  await clickText(page, "No");
+  await onStep(page, TITLES.plug, 4);
+  assert.equal(await motion(page, ".step"), "from-right");
+  await back();
+  await onStep(page, TITLES.start, 1);
+  await page.key("Escape");
+  await page.says("Song");
+});
+
+check("Back from a found Car Thing does not jump forward again", stock(NEW, kept("install", { serial: SERIAL, flashing: true })), async (page) => {
+  await onStep(page, TITLES.install, 5);
+  await page.click(labelled("Back"));
+  await onStep(page, TITLES.flash, 3);
+  await pass(page);
+  await onStep(page, TITLES.flash, 3);
+  await clickText(page, "Next");
+  await onStep(page, TITLES.install, 5);
+});
+
+check("every step can be closed and is then forgotten", stock(), async (page, backend) => {
+  for (const [step, title] of Object.entries(TITLES).filter(([step]) => !["install", "done"].includes(step))) {
+    backend.setup = kept(step);
+    await page.load();
+    await onStep(page, title, Object.keys(TITLES).indexOf(step) + 1);
+    await page.click(labelled("Close the setup"));
+    await page.says("Song");
+    await page.until("focus is on the way back in", () => document.activeElement.innerText === "Set up a Car Thing");
+    assert.deepEqual(backend.setup, { flow: null, dismissed: true });
+  }
+});
+
+check("the window returns to the step it was closed on", stock(), async (page, backend) => {
+  for (const [step, title] of Object.entries(TITLES)) {
+    backend.setup = kept(step, { serial: SERIAL });
+    if (step === "install") pluggedIn(backend);
+    await page.load();
+    await onStep(page, title, step === "done" ? 0 : Object.keys(TITLES).indexOf(step) + 1);
+    if (step === "install") backend.devices = structuredClone(NOTHING);
+  }
+  await page.load();
+  await clickText(page, "Done");
+  await page.says("Song");
+});
+
+check("moving through the steps keeps each one for the next window", stock(), async (page, backend) => {
+  await clickText(page, "Set up a Car Thing");
+  await clickText(page, "Yes");
+  await clickText(page, "Next");
+  await onStep(page, TITLES.flash, 3);
+  await page.load();
+  await onStep(page, TITLES.flash, 3);
+  pluggedIn(backend);
+  await page.load();
+  await onStep(page, TITLES.install, 5);
+});
+
+check("a setup that runs or ends while the window is closed is picked up", stock(NEW), async (page, backend) => {
+  const install = held();
+  backend.on["device.install"] = () => install.reply;
+  await clickText(page, "Set up a Car Thing");
+  await onStep(page, TITLES.install, 5);
+  await clickText(page, "Set up");
+  await onStep(page, "Setting it up…", 5);
+  await page.load();
+  await onStep(page, "Setting it up…", 5);
+  setUp(backend);
+  install.release({ serial: SERIAL, warnings: ["Service error: could not clear the record"] });
+  await onStep(page, TITLES.done);
+  await page.says("could not clear the record.");
+  backend.setup = kept("install", { serial: SERIAL });
+  backend.job = { action: "install", serial: SERIAL, started: Date.now(), reply: { ok: true, value: { serial: SERIAL, warnings: [] } } };
+  await page.load();
+  await onStep(page, TITLES.done);
+});
+
+check("the setup opens by itself once", stock(NOTHING, { flow: null, dismissed: false }), async (page, backend) => {
+  await onStep(page, TITLES.start, 1);
+  await page.click(labelled("Close the setup"));
+  await page.says("Song");
+  await page.load();
+  await page.says("Set up a Car Thing");
+  await pass(page);
+  await page.says("Song");
+  assert.equal(backend.sent("leave_setup").length, 1);
+});
+
+check("the setup does not open by itself for someone who has a Car Thing", { setup: { flow: null, dismissed: false } }, async (page, backend) => {
+  await page.says("Song");
+  Object.assign(backend.status, { device: false, enrolled: [], forwarding: [] });
+  await page.says("Set up a Car Thing");
+  await pass(page);
+  await page.says("Song");
+});
+
+check("the main window offers the setup only when nothing was ever set up", {}, async (page, backend) => {
+  await page.says("Connected");
+  assert.doesNotMatch(await page.text(), /Set up a Car Thing/);
+  Object.assign(backend.status, { device: false, forwarding: [] });
+  await page.says("Car Thing not connected");
+  assert.doesNotMatch(await page.text(), /Set up a Car Thing/);
+  backend.status.enrolled = [];
+  await page.says("Set up a Car Thing");
+  backend.status.mode = "demo";
+  await page.silent("Set up a Car Thing");
+});
+
+check("a choice made before the first look is not overruled", stock(NEW), async (page, backend) => {
+  const list = held();
+  backend.on["device.list"] = () => list.reply;
+  await clickText(page, "Set up a Car Thing");
+  await clickText(page, "Yes");
+  await onStep(page, TITLES.firmware, 2);
+  list.release(structuredClone(NEW));
+  delete backend.on["device.list"];
+  await pass(page);
+  await onStep(page, TITLES.firmware, 2);
+});
+
+check("the pages open by name and their links can be copied", stock(NOTHING, kept("firmware")), async (page, backend) => {
+  await page.run(() => navigator.clipboard && (navigator.clipboard.writeText = async (text) => { window.copied = text; }));
+  const allowed = await readFile(new URL("../src-tauri/src/pages.rs", import.meta.url), "utf8");
+  const [firmware, terbium] = [...allowed.matchAll(/"(https:[^"]+)",?\s*\)/g)].map(([, address]) => address);
+  const copied = () => page.run(() => window.copied);
+  await clickText(page, "Open thingify.tools");
+  await clickText(page, "Copy link");
+  await page.says("Copied");
+  assert.equal(await copied(), firmware);
+  await clickText(page, "Next");
+  await onStep(page, TITLES.flash, 3);
+  await clickText(page, "Copy link");
+  await page.says("Copied");
+  assert.equal(await copied(), terbium);
+  backend.on.open_page = () => {
+    throw refused("Could not open the browser. Copy the link instead.");
+  };
+  await clickText(page, "Open terbium.app");
+  await page.says("Could not open the browser. Copy the link instead.");
+  assert.deepEqual(backend.sent("open_page"), [{ page: "firmware" }, { page: "terbium" }]);
+  assert.doesNotMatch(await page.text(), /https:/);
+});
+
+check("a missing adb is named instead of a search", stock(NOTHING, kept("plug")), async (page, backend) => {
+  backend.on["device.list"] = () => {
+    throw refused("Service error: adb not found. Run winget install Google.PlatformTools in a terminal");
+  };
+  await page.says("adb not found. Run winget install Google.PlatformTools in a terminal.");
+  const text = await page.text();
+  assert.doesNotMatch(text, /Service error|Looking for/);
+  delete backend.on["device.list"];
+  await page.says(LOOKING);
+});
+
+check("a long search offers help and the way to the firmware", stock(NOTHING, kept("plug")), async (page) => {
+  await page.says(LOOKING);
+  assert.doesNotMatch(await page.text(), /Nothing yet/);
+  await page.says("Nothing yet?");
+  await onStep(page, TITLES.plug, 4);
+  await clickText(page, "Get the firmware");
+  await onStep(page, TITLES.firmware, 2);
+}, { speed: 60 });
+
+check("a USB device without permission is explained", stock({ ...NOTHING, other: [{ serial: "?", state: "no permissions" }] }, kept("plug")), async (page) => {
+  await page.says("This PC can't open one of its USB devices yet.");
+});
+
+check("other firmware leads back to the download and is not found again until it was unplugged", stock(NEW, kept("install", { serial: SERIAL })), async (page, backend) => {
+  const service = await readFile(new URL("../../rust/src/device/install.rs", import.meta.url), "utf8");
+  assert.ok(service.includes("can't work with the firmware"), "the words the setup looks for");
+  backend.on["device.install"] = () => {
+    throw refused(OTHER_FIRMWARE);
+  };
+  await clickText(page, "Set up");
+  await onStep(page, "Setup didn't work", 5);
+  assert.doesNotMatch(await page.text(), /Service error|Try again/);
+  await clickText(page, "Get the firmware");
+  await onStep(page, TITLES.firmware, 2);
+  await page.load();
+  await onStep(page, TITLES.firmware, 2);
+  await clickText(page, "Next");
+  await clickText(page, "Next");
+  await onStep(page, "Plug it in again", 4);
+  await page.says("Try it again");
+  await pass(page);
+  await onStep(page, "Plug it in again", 4);
+  backend.devices = structuredClone(NOTHING);
+  await page.says(LOOKING);
+  pluggedIn(backend);
+  await onStep(page, TITLES.install, 5);
+});
+
+check("a Car Thing that was refused can be tried again without a replug", stock(NEW, kept("plug", { flashing: true, refused: SERIAL })), async (page) => {
+  await clickText(page, "Try it again");
+  await onStep(page, TITLES.install, 5);
+});
+
+check("a failed setup says why in plain words and can be tried again", stock(NEW, kept("install", { serial: SERIAL })), async (page, backend) => {
+  backend.on["device.install"] = () => {
+    throw refused(`Service error: No space left on ${SERIAL}`);
+  };
+  await clickText(page, "Set up");
+  await page.says(`No space left on ${NAME}.`);
+  assert.doesNotMatch(await page.text(), /Service error/);
+  backend.on["device.install"] = () => {
+    backend.devices = structuredClone(NOTHING);
+    throw refused(`Service error: adb: device '${SERIAL}' not found`);
+  };
+  await clickText(page, "Try again");
+  await page.says("The Car Thing was unplugged. Plug it in and try again.");
+  pluggedIn(backend);
+  backend.on["device.install"] = () => {
+    setUp(backend);
+    return { serial: SERIAL, warnings: [] };
+  };
+  await clickText(page, "Try again");
+  await onStep(page, TITLES.done);
+});
+
+check("a found Car Thing that goes away is looked for again", stock(NEW, kept("install", { serial: SERIAL })), async (page, backend) => {
+  await onStep(page, TITLES.install, 5);
+  backend.devices = structuredClone(NOTHING);
+  await onStep(page, TITLES.plug, 4);
+  assert.equal(await page.run(() => document.querySelector(".setup > [role=status]").textContent), "The Car Thing was unplugged.");
+});
+
+check("the steps can be walked with the keyboard", stock(NOTHING, kept("flash")), async (page) => {
+  await onStep(page, TITLES.flash, 3);
+  const stops = [];
+  for (let stop = 0; stop < 4; stop++) {
+    await page.key("Tab");
+    stops.push(await page.focused());
+  }
+  assert.deepEqual(stops, ["About flashing", "Open terbium.app", "Copy the link to terbium.app", "Next"]);
+  await page.key("Enter");
+  await onStep(page, TITLES.plug, 4);
+});
+
+check("Settings leads to the setup of a Car Thing and back", stock(NEW), async (page) => {
+  await openSettings(page, "Not set up");
+  assert.doesNotMatch(await page.text(), /Uninstall/);
+  await page.click(labelled(`Set up ${NAME}`));
+  await onStep(page, TITLES.install, 5);
+  await page.click(labelled("Close the setup"));
+  await page.until("the Car Thing section has focus", () => document.activeElement.id === "s-carthing");
+  await page.click(labelled(`More for ${NAME}`));
+  await page.click(labelled(`Uninstall from ${NAME}`));
+  await page.says(`Restore the stock software on ${NAME} and forget it?`);
+});
+
+check("Settings starts the setup of another Car Thing", {}, async (page) => {
+  await openSettings(page);
+  await clickText(page, "Set up another Car Thing");
+  await onStep(page, TITLES.start, 1);
+  await pass(page);
+  await onStep(page, TITLES.start, 1);
+});
+
+check("a question from the tray menu comes first and the setup stays", stock(NOTHING, kept("flash")), async (page, backend) => {
+  await onStep(page, TITLES.flash, 3);
+  backend.prompt = "reboot";
+  await page.run(() => window.dispatchEvent(new Event("device-prompt")));
+  await page.says("No enrolled Car Thing connected");
+  await page.click(labelled("Back"));
+  await onStep(page, TITLES.flash, 3);
+});
+
+const OURS = { devices: [{ serial: SERIAL, enrolled: true, forwarding: true }], enrolled: [SERIAL], other: [] };
+const UNPLUGGED = { devices: [], enrolled: [SERIAL], other: [] };
+
+function reconnects(backend, inUse) {
+  backend.devices = structuredClone(OURS);
+  Object.assign(backend.status, { device: inUse, enrolled: [SERIAL], forwarding: [SERIAL] });
+}
+
+check("a flashed Car Thing that was set up before is offered the setup again", { ...stock(UNPLUGGED, kept("plug", { flashing: true })) }, async (page, backend) => {
+  await page.says(LOOKING);
+  reconnects(backend, false);
+  await onStep(page, TITLES.install, 5);
+  await pass(page);
+  await onStep(page, TITLES.install, 5);
+  await clickText(page, "Set up");
+  await onStep(page, TITLES.done);
+  assert.equal(backend.sent("device.install").length, 1);
+});
+
+check("a Car Thing that was set up in a terminal meanwhile leads to the end", stock(NOTHING, kept("plug")), async (page, backend) => {
+  await page.says(LOOKING);
+  await readAgain(page, backend, "device.list");
+  reconnects(backend, true);
+  await onStep(page, TITLES.done);
+});
+
+check("a Car Thing the service repairs by itself is not set up twice", stock(UNPLUGGED, kept("plug", { flashing: true })), async (page, backend) => {
+  await page.says(LOOKING);
+  backend.status.working = [SERIAL];
+  reconnects(backend, false);
+  await page.says(`TuxThing is already setting up ${NAME} by itself.`);
+  assert.doesNotMatch(await page.text(), /Set up$/m);
+  backend.status.working = [];
+  backend.status.device = true;
+  await onStep(page, TITLES.done);
+});
+
+check("a Car Thing in use stays out of the way of another one and is never sent to the firmware", {}, async (page, backend) => {
+  await openSettings(page);
+  await clickText(page, "Set up another Car Thing");
+  await clickText(page, "No");
+  await onStep(page, TITLES.plug, 4);
+  await page.says(`Car Thing ${NAME} was set up before.`);
+  await pass(page, 8);
+  assert.doesNotMatch(await page.text(), /Nothing yet|firmware/);
+  backend.devices.devices.push({ serial: "8550TESTC3D4", enrolled: false, forwarding: false });
+  await onStep(page, TITLES.install, 5);
+  await page.says("Car Thing …C3D4 is connected.");
+}, { speed: 60 });
+
+check("a Car Thing in use can be set up again on request", { setup: kept("plug") }, async (page, backend) => {
+  await clickText(page, "Set it up again");
+  await onStep(page, TITLES.install, 5);
+  await pass(page);
+  await onStep(page, TITLES.install, 5);
+  await clickText(page, "Set up");
+  await onStep(page, TITLES.done);
+  assert.equal(backend.sent("device.install").length, 1);
+});
+
+check("someone who had a Car Thing is not asked after forgetting it", { setup: { flow: null, dismissed: false } }, async (page, backend) => {
+  await page.says("Connected");
+  await readAgain(page, backend, "read_status");
+  Object.assign(backend.status, { device: false, enrolled: [], forwarding: [] });
+  backend.devices = structuredClone(NEW);
+  await page.load();
+  await page.says("Set up a Car Thing");
+  await pass(page);
+  await page.says("Song");
+  assert.equal(backend.sent("skip_setup").length, 1);
+});
+
+check("an uninstall is not taken for a setup and is still reported in Settings", stock(NEW, kept("install", { serial: SERIAL })), async (page, backend) => {
+  backend.job = { action: "uninstall", serial: SERIAL, started: Date.now(), reply: { ok: true, value: { serial: SERIAL, warnings: [] } } };
+  await page.load();
+  await onStep(page, TITLES.install, 5);
+  await pass(page);
+  await onStep(page, TITLES.install, 5);
+  await page.click(labelled("Close the setup"));
+  await openSettings(page, `Uninstalled from ${NAME}.`);
+});
+
+check("a setup that lands after its answer was given up ends well", stock(NEW, kept("install", { serial: SERIAL })), async (page, backend) => {
+  backend.on["device.install"] = () => {
+    throw refused("No reply from the service in 150 s.");
+  };
+  await clickText(page, "Set up");
+  await page.says("No reply from the service in 150 s.");
+  setUp(backend);
+  await onStep(page, TITLES.done);
+});
+
+check("a window that opens again stays on the step the user went back to", stock(NEW, kept("install", { serial: SERIAL, flashing: true })), async (page) => {
+  await onStep(page, TITLES.install, 5);
+  await page.click(labelled("Back"));
+  await onStep(page, TITLES.flash, 3);
+  await page.load();
+  await onStep(page, TITLES.flash, 3);
+  await pass(page);
+  await onStep(page, TITLES.flash, 3);
+});
+
+check("the flashing step says that the firmware is not in Terbium's list", stock(NOTHING, kept("flash")), async (page) => {
+  await page.says("Terbium's own list doesn't have it");
+});
+
+const SECOND = "8550TESTC3D4";
+const both = (second) => ({ devices: [...structuredClone(OURS).devices, { serial: SECOND, forwarding: second, enrolled: second }], enrolled: second ? [SERIAL, SECOND] : [SERIAL], other: [] });
+
+check("a Car Thing in use that was replugged meanwhile does not end the setup of another one", {}, async (page, backend) => {
+  await openSettings(page);
+  await clickText(page, "Set up another Car Thing");
+  await clickText(page, "Yes");
+  await onStep(page, TITLES.firmware, 2);
+  await readAgain(page, backend, "device.list");
+  backend.devices.devices = [];
+  await readAgain(page, backend, "device.list");
+  await readAgain(page, backend, "device.list");
+  backend.devices = structuredClone(OURS);
+  await clickText(page, "Next");
+  await clickText(page, "Next");
+  await onStep(page, "Plug it in again", 4);
+  await page.says(`Car Thing ${NAME} was set up before.`);
+  await pass(page);
+  await onStep(page, "Plug it in again", 4);
+  backend.devices = both(false);
+  await page.says("Car Thing …C3D4 is connected.");
+  await clickText(page, "Set up");
+  await onStep(page, "Car Thing …C3D4 is ready");
+});
+
+check("a Car Thing that was plugged in and in use before the plug-in step is not the end", { ...stock(UNPLUGGED, kept("flash")) }, async (page, backend) => {
+  await onStep(page, TITLES.flash, 3);
+  await pass(page, 1);
+  assert.ok(backend.sent("device.list").length > 0);
+  reconnects(backend, true);
+  await clickText(page, "Next");
+  await page.says(`Car Thing ${NAME} was set up before.`);
+  await pass(page);
+  await onStep(page, TITLES.plug, 4);
+  await clickText(page, "Done");
+  await onStep(page, TITLES.done);
+});
+
+check("the last step names the Car Thing also in a new window when there are two", { setup: kept("done", { serial: SECOND }), devices: both(true) }, async (page) => {
+  await page.says("Car Thing …C3D4 is ready");
+});
+
+check("with two Car Things connected a repaired one can be finished without a second setup", { setup: kept("install", { serial: SECOND, prior: "found" }), devices: both(true) }, async (page, backend) => {
+  Object.assign(backend.status, { enrolled: [SERIAL, SECOND], forwarding: [SERIAL, SECOND], working: [SECOND] });
+  await page.says("TuxThing is already setting up …C3D4 by itself.");
+  backend.status.working = [];
+  await page.says("Car Thing …C3D4 is connected and was set up before.");
+  await clickText(page, "Done");
+  await onStep(page, "Car Thing …C3D4 is ready");
+  assert.equal(backend.sent("device.install").length, 0);
+});
+
+check("a setup refused because of the automatic repair waits for it and ends well", { ...stock(OURS, kept("install", { serial: SERIAL, prior: "found" })) }, async (page, backend) => {
+  Object.assign(backend.status, { enrolled: [SERIAL], forwarding: [SERIAL] });
+  backend.on["device.install"] = () => {
+    throw refused("Service error: another Car Thing operation is running; try again shortly");
+  };
+  await clickText(page, "Set up");
+  await page.says("another Car Thing operation is running");
+  backend.status.working = [SERIAL];
+  await page.says(`TuxThing is already setting up ${NAME} by itself.`);
+  Object.assign(backend.status, { working: [], device: true });
+  await onStep(page, TITLES.done);
+});
+
+check("a Car Thing flashed while adb was missing at first is found", stock(UNPLUGGED, kept("flash", { flashing: true })), async (page, backend) => {
+  backend.on["device.list"] = () => {
+    throw refused("Service error: adb devices timed out");
+  };
+  await page.load();
+  await onStep(page, TITLES.flash, 3);
+  await page.key("Escape");
+  await onStep(page, TITLES.firmware, 2);
+  delete backend.on["device.list"];
+  await readAgain(page, backend, "device.list");
+  await pass(page, 1);
+  assert.deepEqual(backend.setup.flow.known, []);
+});
+
+test("the Windows window stays above the browser", async () => {
+  const { app } = JSON.parse(await readFile(new URL("../src-tauri/tauri.windows.conf.json", import.meta.url), "utf8"));
+  assert.equal(app.windows[0].alwaysOnTop, true);
 });
 
 // ---- saving ----

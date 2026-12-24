@@ -1,4 +1,5 @@
 mod autostart;
+pub mod closed;
 mod detach;
 mod layer;
 
@@ -8,6 +9,7 @@ use crate::{
     admin,
     jobs::Jobs,
     resident::{self, describe, start_hidden, HIDDEN},
+    setup::Setup,
     upgrade::{self, Watch},
     Check, Status,
 };
@@ -98,8 +100,8 @@ fn become_new_copy(app: &AppHandle) {
     std::process::exit(upgrade::RESTART_EXIT_CODE);
 }
 
-fn closes_on_blur(pointer_visited: bool, visible: bool, focused: bool) -> bool {
-    pointer_visited && visible && !focused
+fn closes_on_blur(setup: bool, pointer_visited: bool, visible: bool, focused: bool) -> bool {
+    !setup && pointer_visited && visible && !focused
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -172,6 +174,7 @@ pub fn window_event(window: &Window, event: &WindowEvent) {
         std::thread::sleep(FOCUS_SETTLE);
         let flyout = window.app_handle().state::<Flyout>();
         if !closes_on_blur(
+            window.state::<Setup>().on_screen(),
             flyout.pointer_visited.load(Ordering::SeqCst),
             window.is_visible().unwrap_or(false),
             window.is_focused().unwrap_or(false),
@@ -520,10 +523,11 @@ mod tests {
 
     #[test]
     fn focus_loss_closes_only_after_the_pointer_has_visited() {
-        assert!(!closes_on_blur(false, true, false));
-        assert!(closes_on_blur(true, true, false));
-        assert!(!closes_on_blur(true, true, true));
-        assert!(!closes_on_blur(true, false, false));
+        assert!(!closes_on_blur(false, false, true, false));
+        assert!(closes_on_blur(false, true, true, false));
+        assert!(!closes_on_blur(false, true, true, true));
+        assert!(!closes_on_blur(false, true, false, false));
+        assert!(!closes_on_blur(true, true, true, false));
     }
 
     #[test]

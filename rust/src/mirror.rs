@@ -70,7 +70,7 @@ struct PlatformTools;
 impl Adb for PlatformTools {
     fn run<'a>(&'a self, args: &'a [&'a str]) -> AdbFuture<'a> {
         Box::pin(async move {
-            let mut command = Command::new("adb");
+            let mut command = Command::new(tuxthing::doctor::adb_program());
             command.args(args).stdin(Stdio::null()).kill_on_drop(true);
             #[cfg(windows)]
             command.creation_flags(0x0800_0000);

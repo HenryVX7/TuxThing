@@ -14,11 +14,11 @@ dry=${DRY_RUN:-0}
 
 files=()
 for f in dist/tuxthing-"$version".tar.gz dist/tuxthing-"$version"-vendor.tar.xz dist/tuxthing-"$version"-*-linux.tar.gz dist/SHA256SUMS \
-         windows/*.exe packages/arch/*.pkg.tar.zst packages/fedora/*.rpm; do
+         windows/*.exe packages/arch/*.pkg.tar.zst; do
   [[ -f "$f" ]] || fail "missing $f"
   files+=("$f")
 done
-sha256sum packages/arch/*.pkg.tar.zst packages/fedora/*.rpm windows/*.exe | sed -E 's|  .*/|  |' >packages/PACKAGES.SHA256SUMS
+sha256sum packages/arch/*.pkg.tar.zst windows/*.exe | sed -E 's|  .*/|  |' >packages/PACKAGES.SHA256SUMS
 files+=(packages/PACKAGES.SHA256SUMS)
 
 package_url="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/tuxthing/$version"
@@ -26,7 +26,7 @@ links='[]'
 for f in "${files[@]}"; do
   name=${f##*/}
   case "$name" in
-    *.pkg.tar.zst|*.rpm|*.exe) type=package ;;
+    *.pkg.tar.zst|*.exe) type=package ;;
     *) type=other ;;
   esac
   if [[ "$dry" == 1 ]]; then
@@ -62,7 +62,6 @@ Built and tested by pipeline ${CI_PIPELINE_URL:-(local)} from ${CI_COMMIT_SHA:-H
 - \`tuxthing-$version-vendor.tar.xz\`: vendored crates for offline builds
 - \`SHA256SUMS\`: checksums of the three files above, the set \`scripts/release.sh --publish --from-ci\` downloads
 - \`*.pkg.tar.zst\`: Arch packages, built with makepkg and installed on Arch Linux
-- \`*.rpm\`: Fedora packages and source RPMs, built with rpmbuild and installed on Fedora
 - \`TuxThing_*_x64-setup.exe\`: the Windows installer
 - \`PACKAGES.SHA256SUMS\`: checksums of the packages and the installer
 

@@ -95,6 +95,19 @@ impl Jobs {
         });
     }
 
+    pub fn collect_setup(&self, serial: &str, now: Instant) -> Option<Job> {
+        let ours = self
+            .latest()
+            .job
+            .as_ref()
+            .is_some_and(|job| job.action == "install" && job.serial == serial);
+        if ours {
+            self.collect(now)
+        } else {
+            None
+        }
+    }
+
     pub fn collect(&self, now: Instant) -> Option<Job> {
         let mut latest = self.latest();
         let job = latest.job.take()?;
@@ -160,6 +173,21 @@ mod tests {
         assert!(jobs.unread(now));
         assert!(!jobs.unread(now + RESULT_KEEP));
         assert!(jobs.collect(now + RESULT_KEEP).is_none());
+    }
+
+    #[test]
+    fn a_setup_takes_only_the_install_of_its_own_car_thing() {
+        let jobs = Jobs::default();
+        let now = Instant::now();
+        let id = jobs
+            .begin("device.uninstall", &json!({"serial": "SB1"}))
+            .unwrap();
+        jobs.finish(id, &Ok(json!({"warnings": []})), now);
+        assert!(jobs.collect_setup("SB1", now).is_none());
+        assert_eq!(jobs.collect(now).unwrap().action, "uninstall");
+        jobs.begin("device.install", &json!({"serial": "SB2"}));
+        assert!(jobs.collect_setup("SB1", now).is_none());
+        assert_eq!(jobs.collect_setup("SB2", now).unwrap().serial, "SB2");
     }
 
     #[test]

@@ -16,7 +16,7 @@ A version with a suffix (`1.0.0-alpha.2`) becomes a GitHub pre-release; a plain 
 
    `--tag` scans the tree, checks the dependencies for advisories and licences, bumps the version, commits and tags. When the check finds something it stops before the tag, so the version stays free. It needs the public identity and `.release-denylist` from [One-time setup](#one-time-setup), steps 3 and 4, and `cargo` and `npm`. `cargo-deny` is downloaded to `~/.cache/tuxthing` the first time, unless the version in `ci/cargo-deny.sh` is installed.
 
-2. Wait for the tag's pipeline. It runs every check and builds the Linux files, the Arch and Fedora packages and the signed Windows installer. `gitlab-release` puts them on the GitLab release, so you can install them before anyone else does.
+2. Wait for the tag's pipeline. It runs every check and builds the Linux files, the Arch packages and the signed Windows installer. `gitlab-release` puts them on the GitLab release, so you can install them before anyone else does.
 
 3. Start `github-release` in that pipeline. It checks and scans the files, commits the tag's tree onto GitHub's `main` and creates the GitHub release. `copr` follows by itself and builds both Fedora packages.
 
@@ -88,8 +88,8 @@ Release jobs, on a tag:
 
 - `release-artefacts`: `scripts/release.sh --artefacts` builds the source tarball, the vendored crates, the Linux binary tarball and `SHA256SUMS`, and runs `smoke.sh`. First, `ci/release-version.sh` checks that the tag matches the version in `rust/Cargo.toml`, `desktop/` and the package files.
 - `rust-e2e-release`: the `rust-e2e` tests again, against the binary in that Linux tarball.
-- `arch-packages`: builds `tuxthing` and `tuxthing-desktop` with `makepkg` on Arch Linux, running `check()`. It then installs both and runs namcap, which only reports.
-- `fedora-packages`: builds both RPMs with `rpmbuild` on Fedora. The service builds from the vendored tarball and the desktop package downloads what it needs. The job then installs both with `dnf` and runs rpmlint, which only reports.
+- `arch-service` and `arch-desktop`: build `tuxthing` and `tuxthing-desktop` with `makepkg` on Arch Linux, side by side and without `check()`, because `rust` has run the same tests. `arch-packages` then installs both on a clean Arch image and runs namcap, which only reports.
+- `fedora-service`, `fedora-desktop` and `fedora-packages`: the same with `rpmbuild` on Fedora, without tests and debug packages. They don't run on a tag, because COPR builds the RPMs that users install. They run in a `RELEASE_TEST` pipeline, and by hand on a merge request that changes `packaging/`. Start them there when you change a spec: otherwise a mistake shows only in `copr`, after GitHub has the release.
 - Both package jobs run `systemd-analyze --user verify` on the installed units.
 - `windows-build`: compiles the service and the desktop app for Windows on Linux, with `cargo-xwin` (Microsoft's SDK libraries and LLVM's linker).
 - `windows-installer`: bundles those two programs with NSIS. On a tag it signs every program, plugin and the installer with `osslsigncode`, and fails without the key or with a key other than the documented one. Anywhere else the result is unsigned, named `-unsigned.exe`, for testing.
@@ -105,7 +105,7 @@ To try the release jobs without a tag, start a pipeline on a branch with the var
 
 `.gitlab-ci.yml` names every image with its version, most of them under `variables`. Nothing updates them by itself: change the version in a merge request, and for `ARCH_IMAGE` or `FEDORA_IMAGE` start the manual package jobs in it or a `RELEASE_TEST` pipeline before the next tag.
 
-- `FEDORA_IMAGE` decides which Fedora the RPMs on the GitLab release are for. Move it when a new Fedora is out. `dnf` still installs that Fedora's current updates.
+- `FEDORA_IMAGE` is the Fedora the RPM specs are tried on. Move it when a new Fedora is out. `dnf` still installs that Fedora's current updates.
 - `ARCH_IMAGE` is only the starting point: `pacman -Syu` brings it up to date in the job, because packages for Arch must be built against its current libraries. So the compiler there can still change between two releases. Move the image when `pacman` no longer trusts new signatures, or every few months.
 - `ci/cargo-deny.sh` and `ci/windows-build.sh` name the versions of `cargo-deny` and `cargo-xwin`. The first also has the download's SHA-256.
 

@@ -9,6 +9,8 @@ Type=exec
 ExecStart=/usr/bin/tuxthing-desktop --hidden --foreground
 Restart=on-failure
 RestartSec=5
+KillMode=process
+OOMPolicy=continue
 
 [Install]
 WantedBy=graphical-session.target

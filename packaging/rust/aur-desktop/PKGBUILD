@@ -1,14 +1,14 @@
 # Maintainer: Henry <github at henrythephan dot com>
 
 pkgname=tuxthing-desktop
-_tag=1.0.0-alpha.6
+_tag=1.0.0-alpha.7
 pkgver=${_tag//-/}
 pkgrel=1
 pkgdesc="Status window for the TuxThing Car Thing service (Tauri, WebKitGTK)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/HenryVX7/TuxThing"
 license=('MIT')
-depends=('tuxthing' 'webkit2gtk-4.1' 'gtk3' 'gtk-layer-shell' 'glib2' 'cairo' 'gdk-pixbuf2' 'libsoup3' 'dbus' 'libgcc' 'glibc' 'hicolor-icon-theme')
+depends=('tuxthing' 'webkit2gtk-4.1' 'gtk3' 'gtk-layer-shell' 'glib2' 'cairo' 'gdk-pixbuf2' 'libsoup3' 'dbus' 'libgcc' 'glibc' 'hicolor-icon-theme' 'xdg-utils')
 makedepends=('cargo' 'nodejs' 'npm')
 provides=("tuxthing-rs-desktop=$pkgver")
 conflicts=('tuxthing-rs-desktop')

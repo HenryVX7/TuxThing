@@ -422,10 +422,10 @@ windows-installer:
       - windows/
     expire_in: 1 week
 
-.package:
+.package_build:
   stage: package
   interruptible: false
-  timeout: 60m
+  timeout: 90m
   needs:
     - release-artefacts
   rules:
@@ -437,24 +437,81 @@ windows-installer:
   variables:
     KUBERNETES_CPU_REQUEST: "2"
     KUBERNETES_MEMORY_REQUEST: 3Gi
-    CARGO_BUILD_JOBS: "2"
+    CARGO_BUILD_JOBS: "3"
+  artifacts:
+    paths:
+      - packages/
+    expire_in: 1 day
 
-arch-packages:
-  extends: .package
+.package_check:
+  stage: package
+  interruptible: false
+  rules:
+    - !reference [.release_rules, rules]
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *packages_changes
+      allow_failure: true
+  variables:
+    KUBERNETES_CPU_REQUEST: "1"
+    KUBERNETES_MEMORY_REQUEST: 1Gi
+
+arch-service:
+  extends: .package_build
   image: $ARCH_IMAGE
   script:
-    - ci/arch-packages.sh dist packages/arch
+    - ci/arch-packages.sh build tuxthing dist packages/arch
+
+arch-desktop:
+  extends: .package_build
+  image: $ARCH_IMAGE
+  script:
+    - ci/arch-packages.sh build tuxthing-desktop dist packages/arch
+
+arch-packages:
+  extends: .package_check
+  image: $ARCH_IMAGE
+  needs:
+    - arch-service
+    - arch-desktop
+  script:
+    - ci/arch-packages.sh check packages/arch
   artifacts:
     paths:
       - packages/arch/
     expire_in: 1 week
 
-fedora-packages:
-  extends: .package
+fedora-service:
+  extends: .package_build
   image: $FEDORA_IMAGE
-  timeout: 2h
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - !reference [.package_build, rules]
   script:
-    - ci/fedora-packages.sh dist packages/fedora
+    - ci/fedora-packages.sh build tuxthing dist packages/fedora
+
+fedora-desktop:
+  extends: .package_build
+  image: $FEDORA_IMAGE
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - !reference [.package_build, rules]
+  script:
+    - ci/fedora-packages.sh build tuxthing-desktop dist packages/fedora
+
+fedora-packages:
+  extends: .package_check
+  image: $FEDORA_IMAGE
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - !reference [.package_check, rules]
+  needs:
+    - fedora-service
+    - fedora-desktop
+  script:
+    - ci/fedora-packages.sh check packages/fedora
   artifacts:
     paths:
       - packages/fedora/
@@ -467,7 +524,6 @@ gitlab-release:
   needs:
     - release-artefacts
     - arch-packages
-    - fedora-packages
     - windows-installer
     - web
     - rust

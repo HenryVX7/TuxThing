@@ -312,6 +312,18 @@ impl Fake {
         self.reboot();
     }
 
+    pub fn other_firmware(&self) {
+        for removed in ["/usr/share/qt-superbird-app", "/etc/supervisor.d"] {
+            fs::remove_dir_all(self.path(removed)).unwrap();
+        }
+        fs::remove_file(self.path("/etc/supervisord.conf")).unwrap();
+        self.state().hook = Some(Box::new(|_, script| {
+            script
+                .contains("supervisorctl")
+                .then(|| failed("sh: supervisorctl: not found"))
+        }));
+    }
+
     pub fn reboot(&self) {
         write(
             &self.path("/proc/mounts"),
