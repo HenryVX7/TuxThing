@@ -1,7 +1,7 @@
 # Maintainer: Henry <github at henrythephan dot com>
 
 pkgname=tuxthing
-_tag=1.0.0-alpha.7
+_tag=1.0.0
 pkgver=${_tag//-/}
 pkgrel=1
 pkgdesc="Now-playing screen for a Spotify Car Thing driven by a Linux PC"

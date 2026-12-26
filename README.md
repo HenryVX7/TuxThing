@@ -50,20 +50,20 @@ To check the download, compare its SHA-256 (`sha256sum` on Linux, `Get-FileHash`
 b79282e98dcb375a9d696f0be048307b87b1c31eb544b068910b71b45a0873d3
 ```
 
-To go back to Spotify's software, flash **Factory Reset to Spotify** from Terbium's list the same way.
+Going back to Spotify's software may not be possible. Terbium lists **Factory Reset to Spotify**, but on 2026-12-24 its download was gone and Terbium stopped with "Failed to fetch" before it wrote anything.
 
 ## Install
 
-TuxThing 1.0 is in pre-release. There are packages for Arch and Fedora, and a [Windows installer](#windows).
+There are packages for Arch and Fedora, and a [Windows installer](#windows).
 
 ### Arch
 
-Download both packages of the newest version from the [releases](https://github.com/HenryVX7/TuxThing/releases). Versions after 1.0.0-alpha.2 have them, for x86_64:
+Download both packages of the newest version from the [releases](https://github.com/HenryVX7/TuxThing/releases). They are for x86_64:
 
 - `tuxthing-<version>-1-x86_64.pkg.tar.zst`: the service
 - `tuxthing-desktop-<version>-1-x86_64.pkg.tar.zst`: the tray app
 
-pacman doesn't allow a dash in a version, so 1.0.0-alpha.3 is `1.0.0alpha.3` in the file names. In the folder with the two files:
+In the folder with the two files:
 
 ```sh
 sudo pacman -U ./tuxthing-*.pkg.tar.zst

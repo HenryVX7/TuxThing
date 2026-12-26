@@ -258,7 +258,7 @@
         <div class="named">
           {@render title("Flash it with Terbium")}
           <Help label="About flashing">
-            The browser asks for the device twice: first as GX-CHIP, then under another name. If it isn't listed, open “Don't see your device?” in Terbium. “Factory Reset to Spotify” there brings back the original software.
+            The browser asks for the device twice: first as GX-CHIP, then under another name. If it isn't listed, open “Don't see your device?” in Terbium.
           </Help>
         </div>
         <p id="setup-text">Terbium is a community project, not part of TuxThing. Flashing wipes the Car Thing.</p>

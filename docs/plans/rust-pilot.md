@@ -321,7 +321,11 @@ Load of the whole Car Thing that day, over 30 s each. CPU is a share of one of i
 
 The changes made after these readings aim at the last two rows and the progress bar. Checklist step 64 repeats the readings.
 
-With those changes (`bdf14ea4`, an unsigned installer on Windows), the clock with the PC gone took 12 % and 1 process a second. The dot blinked in steps. The other four readings have not been repeated.
+With those changes (`bdf14ea4`, an unsigned installer on Windows), the clock with the PC gone took 12 % and 1 process a second. The dot blinked in steps. Dragging a finger took 140 % and 2 processes a second, so the processes were not what made it expensive. The other three readings have not been repeated.
+
+The same day the owner set the Car Thing up from scratch on Arch with v1.0.0-alpha.7: Forget, then the desktop's setup, with `8.9.2-thinglabs.zip` (the SHA-256 in the README) flashed through Terbium by its default fastboot method. It worked. The Car Thing had Thing Labs firmware before, because Terbium's "Factory Reset to Spotify" failed: its file, `files.addi.dog/8.2.5_stock.zip`, redirects to a home page. Thing Labs has the original as `8.2.5_stock.tar.xz`, which Terbium doesn't read, and warns that an update from Spotify could lock the Car Thing down.
+
+Then, with the same version: power off and a replug (step 28) passed. An unplug during `tuxthing install-loader` (step 6), about half a second after the new version was swapped in, was recovered 9 s after the replug: the service restored the previous version, and `doctor` found no problem. During that recovery `supervisorctl reread/update` failed once with `FileNotFoundError`; the sleep daemon ran afterwards.
 
 ### Windows results
 

@@ -2066,7 +2066,7 @@ dependencies = [
 
 [[package]]
 name = "tuxthing"
-version = "1.0.0-alpha.7"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",

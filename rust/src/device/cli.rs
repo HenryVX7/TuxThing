@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
+use std::{collections::BTreeSet, net::Ipv4Addr, sync::OnceLock, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -10,6 +10,7 @@ use super::{
     install::{Cancelled, Done, Installer, Kind, STOCK_DAEMONS, Timings, WrongFirmware, describe},
     store::Store,
 };
+use crate::doctor::masked;
 
 const WAIT_POLL: Duration = Duration::from_secs(1);
 const FIRST_SETUP_AFTER: Duration = Duration::from_secs(15);
@@ -26,23 +27,37 @@ pub enum Command {
     UninstallDevice { serial: Option<String> },
 }
 
-struct Out;
+#[derive(Default)]
+struct Out {
+    chosen: OnceLock<String>,
+}
 
 impl Out {
+    fn chose(&self, serial: &str) {
+        let _ = self.chosen.set(serial.to_owned());
+    }
+
+    fn shorten(&self, message: &str) -> String {
+        match self.chosen.get() {
+            Some(serial) => message.replace(serial.as_str(), &masked(serial)),
+            None => message.to_owned(),
+        }
+    }
+
     fn ok(&self, message: &str) {
-        println!("  [ OK ] {message}");
+        println!("  [ OK ] {}", self.shorten(message));
     }
 
     fn fail(&self, message: &str) {
-        println!("  [FAIL] {message}");
+        println!("  [FAIL] {}", self.shorten(message));
     }
 
     fn warn(&self, message: &str) {
-        println!("  [WARN] {message}");
+        println!("  [WARN] {}", self.shorten(message));
     }
 
     fn info(&self, message: &str) {
-        println!("         {message}");
+        println!("         {}", self.shorten(message));
     }
 }
 
@@ -298,6 +313,7 @@ async fn install(
     cancel: &watch::Receiver<bool>,
     out: &Out,
 ) -> Result<()> {
+    out.chose(serial);
     wait_for_service(serial, cancel, out).await?;
     let held = match installer.store.try_lock_install(serial)? {
         Some(held) => held,
@@ -370,7 +386,7 @@ pub async fn run(command: Command, port: u16) -> i32 {
         }
     });
     let _answer = answer_port(port).await;
-    let out = Out;
+    let out = Out::default();
     let adb = Adb::platform();
     let installer = Installer::new(adb.clone(), service_store().await, true);
     let result = async {
@@ -469,6 +485,18 @@ pub fn pick(listing: &Listing, serial: Option<&str>) -> Result<String> {
 mod tests {
     use super::*;
     use crate::device::store::tests::Scratch;
+
+    #[test]
+    fn the_serial_is_whole_until_a_car_thing_is_chosen() {
+        let out = Out::default();
+        let text = "adb -s ABCD1234EF shell: device 'ABCD1234EF' not found";
+        assert_eq!(out.shorten(text), text);
+        out.chose("ABCD1234EF");
+        assert_eq!(
+            out.shorten(text),
+            "adb -s …34EF shell: device '…34EF' not found"
+        );
+    }
 
     #[test]
     fn a_long_first_wait_points_to_the_firmware_steps() {
